@@ -48,3 +48,28 @@ TEST(NormalizeTheme, PreservesProperNamesAcronymsAndShortWords) {
 
 
 TEST(NormalizeTheme, OpaqueIdentifiersCanDisableInflection) { EXPECT_EQ(normalize_theme("HTTPS", false), "https"); EXPECT_EQ(normalize_theme("cabbages", false), "cabbages"); }
+
+
+TEST(NormalizeTheme, PreservesMixedUtf8SuffixesAndUnicodeWhitespace) {
+    EXPECT_EQ(normalize_theme("  中文AWS  "), "中文aws");
+    EXPECT_EQ(normalize_theme("\xc2\xa0中文Status\xe3\x80\x80"), "中文status");
+    EXPECT_EQ(normalize_theme("  😀Paris  "), "😀paris");
+    EXPECT_EQ(normalize_theme(" 中文Boxes "), "中文boxes");
+}
+
+
+
+#include "starling/ascii.hpp"
+TEST(AsciiUtf8, PrefixNeverSplitsCodepoints) {
+    const std::string text = "A中😀Z";
+    const std::size_t expected[] = {0, 1, 1, 1, 4, 4, 4, 4, 8, 9};
+    for (std::size_t n = 0; n < 10; ++n) {
+        EXPECT_EQ(starling::ascii::utf8_prefix_size(text, n), expected[n]);
+    }
+    for (int n = 128; n < 256; ++n) {
+        const char byte = static_cast<char>(n);
+        EXPECT_EQ(starling::ascii::lower(byte), byte);
+        EXPECT_FALSE(starling::ascii::space(byte));
+    }
+}
+
