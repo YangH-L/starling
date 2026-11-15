@@ -84,3 +84,35 @@ TEST(KnowledgeFrontierVisible, TenantIsolation) {
         "tenant-b", "alice", "2026-05-26T10:00:00Z");
     EXPECT_TRUE(v_b.empty()) << "cross-tenant must isolate";
 }
+
+
+TEST(KnowledgeFrontierVisible, GroupPrepareErrorsAreNotEmptyKnowledge) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    KnowledgeFrontier frontier(*adapter);
+    sqlite3_set_authorizer(adapter->connection().raw(),
+        [](void*, int action, const char*, const char*, const char*, const char*) {
+            return action == SQLITE_READ ? SQLITE_DENY : SQLITE_OK;
+        }, nullptr);
+    EXPECT_THROW((void)frontier.get_group_members_at("default", "alice", "2099"),
+                 starling::persistence::SqliteError);
+    EXPECT_THROW((void)frontier.group_members_at("default", "group", "2099"),
+                 starling::persistence::SqliteError);
+    sqlite3_set_authorizer(adapter->connection().raw(), nullptr, nullptr);
+}
+TEST(KnowledgeFrontierVisible, InterruptedVisibilityDoesNotReturnPartialSet) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    KnowledgeFrontier frontier(*adapter);
+    frontier.record_presence_from_statement("default", {"alice"}, "eng", "2026", adapter->connection());
+    sqlite3_progress_handler(adapter->connection().raw(), 1, [](void*) { return 1; }, nullptr);
+    EXPECT_THROW((void)frontier.visible_engrams_at("default", "alice", "2099"),
+                 starling::persistence::SqliteError);
+    sqlite3_progress_handler(adapter->connection().raw(), 0, nullptr, nullptr);
+}
+TEST(KnowledgeFrontierVisible, OversizedBindIsNotSilentlyIgnored) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    KnowledgeFrontier frontier(*adapter);
+    sqlite3_limit(adapter->connection().raw(), SQLITE_LIMIT_LENGTH, 1000);
+    EXPECT_THROW((void)frontier.visible_engrams_at(std::string(1001, 'x'), "alice", "2099"),
+                 starling::persistence::SqliteError);
+}
+
