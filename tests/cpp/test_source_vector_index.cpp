@@ -299,4 +299,25 @@ TEST(SourceVectorIndex, LatencyCurveIsRecorded) {
     EXPECT_GT(p50_10k, 0.0);
 }
 
+
+TEST(SourceVectorIndex, FortyThousandVisibleEngramsUnderLegacyVariableLimit) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    SqliteSourceVectorIndex index;
+    for (const auto& unit : {make_unit("visible", "c0", {1.0F, 0.0F}),
+                            make_unit("hidden", "c1", {0.9F, 0.1F})}) {
+        insert_meta(conn, unit);
+        index.upsert(conn, key_of(unit), meta_of(unit), unit.vec, kModel, 2);
+    }
+    const auto expected = index.search(conn, {1.0F, 0.0F}, 10, scope({"visible"}));
+    auto large = scope({"visible"});
+    for (int i = 0; i < 39999; ++i) large.visible_engrams.insert("absent-" + std::to_string(i));
+    const int previous = sqlite3_limit(conn.raw(), SQLITE_LIMIT_VARIABLE_NUMBER, 999);
+    const auto hits = index.search(conn, {1.0F, 0.0F}, 10, large);
+    ASSERT_EQ(hits.size(), expected.size());
+    EXPECT_EQ(hits[0].engram_ref, expected[0].engram_ref);
+    EXPECT_DOUBLE_EQ(hits[0].score, expected[0].score);
+    EXPECT_TRUE(index.search(conn, {1.0F, 0.0F}, 10, scope({})).empty());
+    sqlite3_limit(conn.raw(), SQLITE_LIMIT_VARIABLE_NUMBER, previous);
+}
 }  // namespace starling::vector
