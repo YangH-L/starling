@@ -378,4 +378,19 @@ TEST(RetrievalPlanner, MissingPartnerDoesNotManufactureCommonGround) {
     params.interlocutor = "carol";
     EXPECT_EQ(memoryops::converse_prepare(*rig.a, rig.semantic, params).context_pack.find("[COMMON]"), std::string::npos);
 }
+
+TEST(RetrievalPlanner, ReviewRequestedIsDisclosedInReceiptWithoutChangingContext) {
+    Rig rig;
+    insert_statement(rig.a->connection(), "review", "cog-self", "Bob", "works", "AWS");
+    auto query = rig.q(QueryIntent::FACT_LOOKUP);
+    query.subject_id = "Bob"; query.predicate = "works";
+    const auto before = rig.planner.run(query);
+    ASSERT_EQ(sqlite3_exec(rig.a->connection().raw(),
+        "UPDATE statements SET review_status='review_requested' WHERE id='review'",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    const auto after = rig.planner.run(query);
+    EXPECT_EQ(before.context_pack, after.context_pack);
+    EXPECT_TRUE(before.receipt.review_requested_ids.empty());
+    EXPECT_EQ(after.receipt.review_requested_ids, std::vector<std::string>{"review"});
+}
 }  // namespace starling::retrieval

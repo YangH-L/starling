@@ -32,6 +32,7 @@ struct RetrievalReceipt {
     std::string trace_id;
     std::string query_id;
     bool common_ground_degenerate{};
+    std::vector<std::string> review_requested_ids;
     std::vector<FilterApplied> filters_applied;
 
     struct CandidateCounts {

@@ -216,6 +216,7 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readonly("source_degraded_reason",    &starling::retrieval::RetrievalReceipt::source_degraded_reason)
         .def_readonly("source_audience_mismatch",  &starling::retrieval::RetrievalReceipt::source_audience_mismatch)
         .def_readonly("frontier_visible_engrams",  &starling::retrieval::RetrievalReceipt::frontier_visible_engrams)
+        .def_readonly("review_requested_ids", &starling::retrieval::RetrievalReceipt::review_requested_ids)
         .def_readonly("common_ground_degenerate", &starling::retrieval::RetrievalReceipt::common_ground_degenerate)
         .def_readonly("sufficiency_status",    &starling::retrieval::RetrievalReceipt::sufficiency_status)
         // P3.a1 planner 字段(纯增量;P1 路径默认空)。

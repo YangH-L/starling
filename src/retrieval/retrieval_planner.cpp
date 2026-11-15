@@ -780,6 +780,9 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         entries.push_back(PackEntry{.label = label,
                                     .statement_id = cand.row.id,
                                     .line = render_line(cand.row, label),});
+        if (cand.row.review_status == "review_requested") {
+            rc.review_requested_ids.push_back(cand.row.id);
+        }
         record_claim_link(conn, rc, cand.row);
         out.entries.push_back(PlannerEntryOut{.row = std::move(cand.row),
                                               .score = breakdown.at(i).final_score,
