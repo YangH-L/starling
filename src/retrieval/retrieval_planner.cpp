@@ -220,10 +220,14 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     PackContext pctx;
     pctx.querier = q.querier;
     const std::string cg_other = q.target.empty() ? perspective : q.target;
+    rc.common_ground_degenerate = cg_other == q.querier;
+    if (!rc.common_ground_degenerate) {
     for (const auto& e : tom::common_ground::query(adapter_, q.querier, cg_other,
                                                    q.tenant_id, q.as_of_iso8601)) {
         if (e.status == "grounded") pctx.common_ids.insert(e.statement_id);
         if (e.status == "recanted") pctx.recanted_ids.insert(e.statement_id);
+    }
+
     }
 
     // ── 3. plan:Intent→Path。────────────────────────────────────────────
