@@ -53,8 +53,6 @@ std::string normalize_theme(std::string_view surface, bool singularize_plurals) 
         while (!s.empty() && ascii::space(s.front())) { s.erase(s.begin()); trimming = true; }
         while (!s.empty() && ascii::space(s.back())) { s.pop_back(); trimming = true; }
     }
-    while (!s.empty() && ascii::space(s.front())) s.erase(s.begin());
-    while (!s.empty() && ascii::space(s.back())) s.pop_back();
     bool stripped = true;
     while (stripped) {
         stripped = false;

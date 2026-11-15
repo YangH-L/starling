@@ -17,9 +17,12 @@ namespace {
 
 
 void bind_sv(sqlite3_stmt* statement, int index, std::string_view value) {
-    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
-        sqlite3_bind_text(statement, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT) != SQLITE_OK) {
-        throw starling::persistence::SqliteError("knowledge frontier: text bind failed", SQLITE_TOOBIG);
+    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw starling::persistence::SqliteError("knowledge frontier: text too large", SQLITE_TOOBIG);
+    }
+    const int rc = sqlite3_bind_text(statement, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) {
+        throw starling::persistence::SqliteError(std::string("knowledge frontier: text bind: ") + sqlite3_errstr(rc), rc);
     }
 }
 void bind_null(sqlite3_stmt* statement, int index) {

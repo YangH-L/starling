@@ -72,4 +72,3 @@ TEST(AsciiUtf8, PrefixNeverSplitsCodepoints) {
         EXPECT_FALSE(starling::ascii::space(byte));
     }
 }
-

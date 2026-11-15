@@ -393,4 +393,29 @@ TEST(RetrievalPlanner, ReviewRequestedIsDisclosedInReceiptWithoutChangingContext
     EXPECT_TRUE(before.receipt.review_requested_ids.empty());
     EXPECT_EQ(after.receipt.review_requested_ids, std::vector<std::string>{"review"});
 }
+
+TEST(RetrievalPlanner, OptionalObservedAtUpperBoundKeepsLegacyDefault) {
+    Rig rig;
+    insert_statement(rig.a->connection(), "past", "cog-self", "Bob", "works", "past");
+    insert_statement(rig.a->connection(), "future", "cog-self", "Bob", "works", "future",
+                     "consolidated", 0.5, "2027-01-01T00:00:00Z");
+    auto query = rig.q(QueryIntent::FACT_LOOKUP);
+    query.subject_id = "Bob"; query.predicate = "works";
+    EXPECT_EQ(rig.planner.run(query).entries.size(), 2U);
+    query.bound_statements_by_as_of = true;
+    const auto result = rig.planner.run(query);
+    ASSERT_EQ(result.entries.size(), 1U);
+    EXPECT_EQ(result.entries[0].row.id, "past");
+    query.text = "where";
+    rig.idx.insert(rig.a->connection(), "past", "default", rig.emb.embed(query.text).vector);
+    rig.idx.insert(rig.a->connection(), "future", "default", rig.emb.embed(query.text).vector);
+    query.subject_id.clear(); query.predicate.clear();
+    EXPECT_EQ(rig.planner.run(query).entries.size(), 1U);
+    query.intent = QueryIntent::HISTORY;
+    ASSERT_EQ(sqlite3_exec(rig.a->connection().raw(),
+        "INSERT INTO statement_edges(id,tenant_id,src_id,dst_id,edge_kind,weight,created_at,metadata_json)"
+        " VALUES('future-edge','default','past','future','supersedes',1.0,'2026','{}')",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    EXPECT_EQ(rig.planner.run(query).entries.size(), 1U);
+}
 }  // namespace starling::retrieval

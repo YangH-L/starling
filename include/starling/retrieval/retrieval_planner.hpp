@@ -55,6 +55,7 @@ struct PlannerQuery {
     std::string predicate;               // 结构化提示(可空)
     std::string target;                  // BELIEF_OF_OTHER/META_BELIEF/COMMON_GROUND 对方
     std::string as_of_iso8601;
+    bool bound_statements_by_as_of = false;
     int k = 10;
     std::string trace_id;
     std::string query_id;

@@ -398,6 +398,7 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readwrite("predicate",     &starling::retrieval::PlannerQuery::predicate)
         .def_readwrite("target",        &starling::retrieval::PlannerQuery::target)
         .def_readwrite("as_of_iso8601", &starling::retrieval::PlannerQuery::as_of_iso8601)
+        .def_readwrite("bound_statements_by_as_of", &starling::retrieval::PlannerQuery::bound_statements_by_as_of)
         .def_readwrite("k",             &starling::retrieval::PlannerQuery::k)
         .def_readwrite("trace_id",      &starling::retrieval::PlannerQuery::trace_id)
         .def_readwrite("query_id",      &starling::retrieval::PlannerQuery::query_id)

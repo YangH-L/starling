@@ -318,6 +318,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
 }
         sql += extra_where;
         sql += kStableTail;
+        if (q.bound_statements_by_as_of) { sql += " AND (observed_at IS NULL OR observed_at = '' OR observed_at <= ?9) "; }
         sql += (q.intent == QueryIntent::HISTORY)
                    ? " ORDER BY observed_at ASC LIMIT ?5"
                    : " ORDER BY observed_at DESC LIMIT ?5";
@@ -339,7 +340,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     };
     auto fetch_by_id = [&](const std::string& id, const SemanticScored* semantic_row=nullptr) {
         sqlite3_stmt* raw = nullptr;
-        const std::string sql = std::string(kSelectCols) +
+        std::string sql = std::string(kSelectCols) +
             "WHERE id = ?1 AND tenant_id = ?2" +
             (q.intent == QueryIntent::HISTORY
                 ? " AND holder_id = ?3"
@@ -347,6 +348,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                   " AND review_status NOT IN ('rejected','pending_review')"
                   " AND (valid_from IS NULL OR valid_from = '' OR valid_from <= ?9) "
                 : kStableTail);
+        if (q.bound_statements_by_as_of) { sql += " AND (observed_at IS NULL OR observed_at = '' OR observed_at <= ?9) "; }
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
             return;
 }

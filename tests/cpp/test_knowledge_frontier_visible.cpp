@@ -115,4 +115,3 @@ TEST(KnowledgeFrontierVisible, OversizedBindIsNotSilentlyIgnored) {
     EXPECT_THROW((void)frontier.visible_engrams_at(std::string(1001, 'x'), "alice", "2099"),
                  starling::persistence::SqliteError);
 }
-
