@@ -32,3 +32,19 @@ TEST(NormalizeTheme, StripsLeadingQuantifiersAndMerges) {
     EXPECT_EQ(normalize_theme("three toy"),      "three toy");   // idempotent
     EXPECT_EQ(normalize_theme("allowance"),      "allowance");   // "all" w/o space boundary untouched
 }
+
+
+TEST(NormalizeTheme, PreservesProperNamesAcronymsAndShortWords) {
+    for (const auto& word : {"AWS", "Texas", "Paris", "Kubernetes", "status", "as", "is"}) {
+        std::string expected(word);
+        for (char& c : expected) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a'-'A')); }
+        EXPECT_EQ(normalize_theme(word), expected) << word;
+        EXPECT_EQ(normalize_theme(expected), expected) << "idempotence: " << word;
+    }
+    EXPECT_EQ(normalize_theme("the AWS"), "aws");
+    EXPECT_EQ(normalize_theme("cabbages"), "cabbage");
+    EXPECT_EQ(normalize_theme("boxes"), "box");
+}
+
+
+TEST(NormalizeTheme, OpaqueIdentifiersCanDisableInflection) { EXPECT_EQ(normalize_theme("HTTPS", false), "https"); EXPECT_EQ(normalize_theme("cabbages", false), "cabbages"); }

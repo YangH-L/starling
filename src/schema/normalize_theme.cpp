@@ -21,6 +21,7 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 6> kIrregula
 bool is_uninflected(const std::string& s) {
     // -ss, -us, -is suffixes are not plurals; explicit stoplist for ambiguous forms
     return ends_with(s, "ss") || ends_with(s, "us") || ends_with(s, "is") ||
+           s.size() <= 3 || s == "aws" || s == "texas" || s == "kubernetes" ||
            s == "bus" || s == "lens" || s == "series" || s == "species" || s == "news";
 }
 std::string singularize(const std::string& w) {
@@ -38,7 +39,7 @@ std::string singularize(const std::string& w) {
 }
 }  // namespace
 
-std::string normalize_theme(std::string_view surface) {
+std::string normalize_theme(std::string_view surface, bool singularize_plurals) {
     std::string s = to_lower(surface);
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
@@ -54,6 +55,6 @@ std::string normalize_theme(std::string_view surface) {
             }
         }
     }
-    return singularize(s);
+    return singularize_plurals ? singularize(s) : s;
 }
 }  // namespace starling::schema
