@@ -96,11 +96,9 @@ void push_filter(RetrievalScopeStep& step, std::string name, std::string value) 
 constexpr int kRrfK = 60;   // RRF 常数；用名次，不要求两路分数同分布
 
 // 从 payload 里取出该 clause 的原文；取不到返回 false（索引与 payload 错配）。
-bool unit_text_from_payload(std::string_view payload, std::string_view clause,
+bool unit_text_from_units(const nlohmann::json& units, std::string_view clause,
                             std::string* text_out) {
     try {
-        const auto units = nlohmann::json::parse(
-            extractor::claim_source_units(payload));
         for (const auto& unit : units) {
             if (unit.value("clause_id", std::string()) != clause) {
                 continue;
@@ -507,12 +505,17 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         // 的 payload 里、正文非空、且时间与 provenance 取权威元数据。
         std::vector<SourceEntryOut> verified;
         verified.reserve(source_hits.size());
-        std::string loaded_engram;
-        std::string loaded_payload;
+        struct CachedSource {
+            std::string payload;
+            nlohmann::json units;
+        };
+        // Query-scoped only: erasure/retention changes are observed on the next
+        // run. Missing or malformed payloads are cached as misses as well.
+        std::unordered_map<std::string, CachedSource> source_cache;
         for (auto& entry : source_hits) {
-            if (entry.engram_ref != loaded_engram) {
-                loaded_engram = entry.engram_ref;
-                loaded_payload.clear();
+            auto [cached, inserted] = source_cache.try_emplace(entry.engram_ref);
+            auto& loaded_payload = cached->second.payload;
+            if (inserted) {
                 sqlite3_stmt* raw = nullptr;
                 if (sqlite3_prepare_v2(db,
                         "SELECT payload_inline, created_at FROM engrams"
@@ -530,13 +533,21 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                         }
                     }
                 }
+                if (!loaded_payload.empty()) {
+                    try {
+                        cached->second.units = nlohmann::json::parse(
+                            extractor::claim_source_units(loaded_payload));
+                    } catch (const std::exception&) {
+                        cached->second.units = nullptr;
+                    }
+                }
             }
             if (loaded_payload.empty()) {
                 ++rc.source_rejected;
                 continue;
             }
             std::string text;
-            if (!unit_text_from_payload(loaded_payload, entry.clause_id, &text) || text.empty()) {
+            if (!unit_text_from_units(cached->second.units, entry.clause_id, &text) || text.empty()) {
                 ++rc.source_rejected;
                 continue;
             }
