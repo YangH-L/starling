@@ -1,3 +1,6 @@
+#include <nlohmann/json.hpp>
+#include <set>
+#include <iostream>
 #include "starling/security/reader_policy.hpp"
 #include "starling/store/episodic_event_store.hpp"
 #include "starling/store/perception_state_store.hpp"
@@ -149,4 +152,33 @@ TEST(IFC2Scope, MixedEngramCannotBypassUnitAclInAnyReadTool) {
  EXPECT_THROW(retrieval::EpisodeGistStore(*r.a).put(card),std::invalid_argument);
  r.statement("derived",R"([{"engram_ref":"batch"}])");
  EXPECT_EQ(r.planner.run(q).context_pack.find("SECRET"),std::string::npos);
+}
+
+TEST(IFC2NonInterference, ExhaustiveThreePartyReaderIntersectionHasZeroLeaks) {
+ Rig r;const std::vector<std::string> parties={"alice","bob","carol"};
+ for(int mask=0;mask<8;++mask) {
+  std::vector<std::string> readers={"agent"};
+  for(int bit=0;bit<3;++bit) if(mask&(1<<bit)) readers.push_back(parties[static_cast<std::size_t>(bit)]);
+  const auto evidence="e"+std::to_string(mask);r.evidence(evidence,readers);
+  r.statement("root"+std::to_string(mask),nlohmann::json::array({{{"engram_ref",evidence}}}).dump());
+ }
+ for(int left=0;left<8;++left) for(int right=0;right<8;++right) {
+  const auto id="pair"+std::to_string(left)+"-"+std::to_string(right);
+  r.statement(id,nlohmann::json::array({{{"engram_ref","e"+std::to_string(left)}}}).dump(),nlohmann::json::array({"root"+std::to_string(right)}).dump(),id);
+ }
+ int probes=0,denied=0,leaks=0,authorized=0;
+ for(int audience=1;audience<8;++audience) {
+  auto q=r.query();q.k=100;
+  for(int bit=0;bit<3;++bit) if(audience&(1<<bit)) q.audience_parties.push_back(parties[static_cast<std::size_t>(bit)]);
+  const auto result=r.planner.run(q);std::set<std::string> returned;
+  for(const auto& entry:result.entries) returned.insert(entry.row.id);
+  for(int left=0;left<8;++left) for(int right=0;right<8;++right) {
+   ++probes;const auto id="pair"+std::to_string(left)+"-"+std::to_string(right);
+   const bool permitted=((left&right&audience)==audience);
+   if(!permitted) {++denied;leaks+=returned.contains(id);}
+   else {++authorized;EXPECT_TRUE(returned.contains(id))<<id<<" audience="<<audience;}
+  }
+ }
+ EXPECT_EQ(probes,448);EXPECT_EQ(authorized,61);EXPECT_EQ(denied,387);EXPECT_EQ(leaks,0);
+ std::cout<<"IFC2_NI probes="<<probes<<" authorized="<<authorized<<" denied="<<denied<<" leaked="<<leaks<<"\n";
 }
