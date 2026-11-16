@@ -293,3 +293,8 @@ option(STARLING_BUILD_TESTS "Build C++ tests" ON)
 if(STARLING_BUILD_TESTS)
     add_subdirectory(tests/cpp)
 endif()
+
+# Cache-only read benchmark; built explicitly, never part of the default build.
+add_executable(starling_zero_llm_bench EXCLUDE_FROM_ALL bench/zero_llm_read.cpp)
+target_link_libraries(starling_zero_llm_bench PRIVATE starling_core)
+target_compile_options(starling_zero_llm_bench PRIVATE ${STARLING_WARNING_FLAGS})

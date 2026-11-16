@@ -823,4 +823,62 @@ TEST(PlannerSourceLane, HasFutureVisibleSourcesMatchesKnowledgeFrontierParity) {
     }
 }
 
+TEST(PlannerSourceLane, PayloadLookupIsOncePerEngramPerQueryAndNeverCrossQuery) {
+    Rig rig;
+    auto& conn = rig.adapter->connection();
+    for (const char* id : {"engram-a", "engram-b"}) {
+        seed_engram(conn, id, {{"alice", "alpha"}, {"alice", "another"}});
+        grant_presence(*rig.adapter, id, {"alice", "cog-self"});
+    }
+    class InterleavedIndex final : public vector::SourceVectorIndex {
+    public:
+        void upsert(persistence::Connection&, const vector::SourceUnitKey&, const vector::SourceUnitMeta&,
+                    const std::vector<float>&, std::string_view, int) override {}
+        void erase(persistence::Connection&, std::string_view, std::string_view) override {}
+        std::vector<vector::SourceVectorHit> search(persistence::Connection&, const std::vector<float>&,
+                                                   int, const vector::SourceSearchScope&) override {
+            std::vector<vector::SourceVectorHit> hits;
+            for (const char* clause : {"c0", "c1"}) {
+                for (const char* id : {"engram-a", "engram-b"}) {
+                    vector::SourceVectorHit hit;
+                    hit.engram_ref = id;
+                    hit.clause_id = clause;
+                    hit.score = 0.9;
+                    hit.speaker = "alice";
+                    hit.session_id = "scene-1";
+                    hits.push_back(std::move(hit));
+                }
+            }
+            return hits;
+        }
+    } index;
+    auto query = rig.query();
+    query.text = "alpha";
+    query.source_lane = rig.deps();
+    query.source_lane->index = &index;
+    int loads = 0;
+    sqlite3_trace_v2(conn.raw(), SQLITE_TRACE_STMT,
+        [](unsigned, void* ctx, void* statement, void*) {
+            const std::string sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+            if (sql.starts_with("SELECT payload_inline, created_at FROM engrams")) {
+                ++*static_cast<int*>(ctx);
+            }
+            return 0;
+        }, &loads);
+    const auto first = rig.planner.run(query);
+    ASSERT_EQ(first.source_entries.size(), 4U);
+    EXPECT_EQ(loads, 2);
+    loads = 0;
+    const auto again = rig.planner.run(query);
+    EXPECT_EQ(first.context_pack, again.context_pack);
+    EXPECT_EQ(loads, 2);
+    // An erasure between queries must not reuse any cached source text.
+    ASSERT_TRUE(exec(conn, "UPDATE engrams SET erased_at='2026-12-01' WHERE id='engram-a'"));
+    const auto erased = rig.planner.run(query);
+    EXPECT_EQ(erased.source_entries.size(), 2U);
+    for (const auto& entry : erased.source_entries) {
+        EXPECT_EQ(entry.engram_ref, "engram-b");
+    }
+    sqlite3_trace_v2(conn.raw(), 0, nullptr, nullptr);
+}
 }  // namespace starling::retrieval
