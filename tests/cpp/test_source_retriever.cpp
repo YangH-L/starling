@@ -1,3 +1,4 @@
+#include "ifc2_fixture.hpp"
 #include "starling/retrieval/source_retriever.hpp"
 #include "starling/retrieval/source_selection.hpp"
 #include "starling/crypto/sha256.hpp"
@@ -475,6 +476,8 @@ TEST_F(SourceDialogue, HybridFocusedStrategiesFuseActualStatementsWithinScopeAnd
             salience,affect_json,activation,last_accessed,provenance,consolidation_state,
             review_status,created_at,updated_at FROM statements WHERE id='visible';
     )SQL");
+    for(const auto& id:{"visible","quota-1","quota-2","quota-3","profile-stmt"})
+        ifc2_fixture::authorize(db->connection().raw(),id,"tenant",{"Alice"});
     embedding::EmbeddingWorker worker(*db,emb,idx);
     worker.tick_one_batch(db->connection(),time);
     q.mode="hybrid";q.question="Alice likes tea";q.k=4;
@@ -763,6 +766,8 @@ TEST_F(SourceCoverage, HybridHonorsMinimumSourceQuotaBeforeStatements) {
             last_accessed,provenance,consolidation_state,review_status,created_at,updated_at
         FROM statements WHERE id='quota-1';
     )SQL");
+    for(const auto& id:{"visible","quota-1","quota-2","quota-3","profile-stmt"})
+        ifc2_fixture::authorize(db->connection().raw(),id,"tenant",{"Alice"});
     embedding::EmbeddingWorker worker(*db,emb,idx);
     worker.tick_one_batch(db->connection(),time);
     q.mode="hybrid";q.question="Alice likes tea";q.k=4;q.min_source_items=3;
@@ -811,6 +816,8 @@ TEST_F(SourceProfile, PreservesEarlyAndLateWithinFinalHybridQuota) {
         'maps','profile-hash','v1','BELIEVES','POS',0.9,'2025-01-01T00:00:00Z',0.9,'{}',1.0,
         '2026-01-01T00:00:00Z','user_input','consolidated','approved','2025-01-01T00:00:00Z',
         '2025-01-01T00:00:00Z'))SQL");
+    for(const auto& id:{"visible","quota-1","quota-2","quota-3","profile-stmt"})
+        ifc2_fixture::authorize(db->connection().raw(),id,"tenant",{"Alice"});
     embedding::EmbeddingWorker worker(*db,emb,idx);worker.tick_one_batch(db->connection(),time);
     q.mode="hybrid";q.k=4;q.min_source_items=3;
     q.question="How did Alice's use of maps change over time?";

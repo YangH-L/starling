@@ -1,3 +1,4 @@
+#include "ifc2_fixture.hpp"
 // test_persona_subscriber.cpp — PersonaSubscriber materialization unit.
 //
 // Rebuilds a subject's PersonaContainer from its consolidated statements when a
@@ -53,6 +54,7 @@ void seed_statement(persistence::Connection& conn, const std::string& sid,
     persistence::detail::bind_sv(handle.get(), 6, consolidation_state);
     persistence::detail::bind_sv(handle.get(), 7, review_status);
     sqlite3_step(handle.get());
+    ifc2_fixture::authorize(conn.raw(),sid,"default",{holder,subject});
 }
 void seed_event(persistence::Connection& conn, const std::string& eid,
                 const std::string& event_type, const std::string& primary_id, int seq,

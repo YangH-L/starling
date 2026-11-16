@@ -77,6 +77,8 @@ def test_native_multi_holder_statement_selection_matches_single_scope_planner(na
          'observed_at':'2026-01-01T00:00:00Z'},
         {'holder':'Bob','subject':'Museum','predicate':'said','object':'copper lantern',
          'observed_at':'2026-01-01T00:00:00Z'}])
+    from ifc2_fixture import own_sources
+    own_sources(rt.adapter.db_path)
     emb=_core.StubEmbeddingAdapter(8);idx=_core.SqliteBlobVectorIndex()
     pipe.embed_seeded(_core,rt.adapter,emb,idx,'2026-06-01T00:00:00Z')
     semantic=_core.SemanticRetriever(rt.adapter,emb,idx)

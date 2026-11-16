@@ -1,3 +1,4 @@
+#include "ifc2_fixture.hpp"
 // #38-C Phase 1 — deterministic NORM-gist clustering (no LLM, no write).
 // Pins: K-holder threshold, T replay floor, live-state/review filtering,
 // seed-from-batch scoping, tenant isolation, idempotency, determinism.
@@ -51,6 +52,7 @@ void seed(sqlite3* db, const Row& row) {
         ADD_FAILURE() << "seed failed: " << (err ? err : "?");
         sqlite3_free(err);
     }
+    ifc2_fixture::authorize(db,row.id,row.tenant,{"alice","bob","carol","dave","everyone","a","b","c"});
 }
 
 // Insert an already-written gist (provenance='consolidation_abstract') for the

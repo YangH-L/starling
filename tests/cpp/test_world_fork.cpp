@@ -286,10 +286,10 @@ TEST(WorldFork, UpgradeSeedMigratesCopyAndKeepsOld) {
     // duplicate column（之后新加迁移时按它的形状改这里）。
     insert_statements(old_seed.db_path, old_seed.tenant, 0, 3);
     // 下面撤销的是 0040 的形状；最新迁移不是 40 就直接失败，免得将来造出形状与版本对不上的库（C2 审查 M2）。
-    ASSERT_EQ(schema_of(old_seed.db_path), 41);
+    ASSERT_EQ(schema_of(old_seed.db_path), 42);
     run_sql(old_seed.db_path, "DELETE FROM schema_migrations "
                               "WHERE version = (SELECT MAX(version) FROM schema_migrations); "
-                              "DROP TABLE left_state_supersedes; DROP TABLE left_episode_gists; ALTER TABLE replay_scheduler_state DROP COLUMN sample_cursor;");
+                              "DROP TABLE engram_ifc_labels; ALTER TABLE left_episode_gists DROP COLUMN scope_id; ALTER TABLE left_episode_gists DROP COLUMN status; ALTER TABLE left_episode_gists DROP COLUMN anchor_turn_id;");
     ASSERT_LT(schema_of(old_seed.db_path), persistence::MigrationRunner::latest_embedded_version());
     const std::string old_sha = file_sha256(old_seed.db_path);
 

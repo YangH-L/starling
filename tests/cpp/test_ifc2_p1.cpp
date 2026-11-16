@@ -11,6 +11,7 @@ using namespace starling;
 namespace {
 struct NoLLM:extractor::LLMAdapter {
  int calls=0;
+ extractor::LLMResponse extract(std::string_view,std::string_view) override {++calls;throw std::runtime_error("LLM forbidden");}
  extractor::LLMResponse generate(std::string_view) override {++calls;throw std::runtime_error("LLM forbidden");}
 };
 memoryops::RememberParams light(std::string text="花生过敏",std::string at="2026-01-01T00:00:00Z",std::vector<std::string> audience={"agent","alice"}) {
@@ -67,8 +68,8 @@ TEST(IFC2Latent, DiverseIndependentEvidencePromotesAndChangesArchive) {
  neocortex::LatentPersonaTracker t;
  for(int i=0;i<30;++i) t.observe({.9,static_cast<std::uint64_t>(i%3),0,1,false,false,neocortex::StakesDomain::Preference});
  EXPECT_GT(t.core_mean(),.5);bool changed=false;
- for(int i=0;i<30;++i) changed=changed||t.observe({-.9,static_cast<std::uint64_t>(i%3),0,1,false,false,neocortex::StakesDomain::Preference}).change_point;
- EXPECT_TRUE(changed);
+ for(int i=0;i<30;++i) {auto update=t.observe({-.9,static_cast<std::uint64_t>(i%3),0,1,false,false,neocortex::StakesDomain::Preference});changed=changed||update.change_point;}
+ EXPECT_TRUE(changed);EXPECT_LT(t.core_mean(),-.5);
  EXPECT_THROW(t.observe({2,0,0,1,false,false,neocortex::StakesDomain::Preference}),std::invalid_argument);
 }
 TEST(IFC2Perf, ReportMeasuredCelfAndLatentLatency) {
@@ -83,4 +84,20 @@ TEST(IFC2Perf, ReportMeasuredCelfAndLatentLatency) {
  const auto latent_us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count()/100000;
  std::cout<<"IFC2_PERF celf_200x32_mean_us="<<celf_us<<" latent_mean_us="<<latent_us<<" mean="<<t.core_mean()<<"\n";
  EXPECT_LT(latent_us,5);EXPECT_LT(celf_us,1000);
+}
+
+TEST(IFC2Perf, FullEmbeddingPackingIsBoundedAndDuplicateSafe) {
+ std::vector<retrieval::SubmodularCandidate> c;
+ for(int i=0;i<200;++i) {
+  std::vector<float> v(1536,0);v[static_cast<std::size_t>(i%16)]=1;
+  c.push_back({std::to_string(i),"one-session",100,.9,vector::to_blob(v)});
+ }
+ vector::NormalizedVectorCache cache;retrieval::BudgetRouter::celf(c,26000,cache);
+ const auto start=std::chrono::steady_clock::now();
+ for(int i=0;i<100;++i) retrieval::BudgetRouter::celf(c,26000,cache);
+ const auto us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count()/100;
+ const auto result=retrieval::BudgetRouter::celf(c,26000,cache);
+ EXPECT_LE(result.selected.size(),16U);
+ std::cout<<"IFC2_PERF celf_200x1536_mean_us="<<us<<" projection_dim=32\n";
+ EXPECT_LT(us,1000);
 }

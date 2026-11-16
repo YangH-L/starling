@@ -1,3 +1,4 @@
+#include "starling/security/reader_policy.hpp"
 #include "starling/replay/gist_writer.hpp"
 
 #include "starling/bus/bus.hpp"
@@ -164,6 +165,10 @@ GistWriteOutcome write_gist_proposals(persistence::SqliteAdapter& adapter,
         // is deliberate — a norm that conflicts with existing knowledge is not
         // retried.) No adapter ⇒ deterministic inert gist (Phase-2/3), never gated
         // or promoted.
+        bool authorized=!proposal.cluster.member_ids.empty()&&!proposal.cluster.holder_ids.empty();
+        security::ReaderPolicy policy(adapter,proposal.tenant_id,proposal.cluster.holder_ids,std::string(now_iso));
+        for(const auto& id:proposal.cluster.member_ids) authorized=authorized&&policy.statement(id);
+        if(!authorized) {++outcome.gated;continue;}
         GistJudgment judgment;
         if (gist_llm != nullptr) {
             // Judge + gate (confidence floor + independent entailment verify) —

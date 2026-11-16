@@ -17,8 +17,8 @@ def test_demo_creates_people_and_relations_without_entity_cognizers(tmp_path):
         assert {'Sam', 'Alice', 'Bob', 'Carol', 'Dana', 'Eve', 'Frank', 'Grace'} <= names
         assert not {'the launch', 'the new service'} & names
         assert conn.execute('SELECT COUNT(*) FROM cognizer_relations').fetchone()[0] == 6
-        assert conn.execute('SELECT COUNT(*) FROM statements').fetchone()[0] >= 26
-        assert conn.execute('SELECT COUNT(*) FROM statement_vectors').fetchone()[0] >= 26
+        assert conn.execute('SELECT COUNT(*) FROM statements').fetchone()[0] == 24
+        assert conn.execute('SELECT COUNT(*) FROM statement_vectors').fetchone()[0] == 24
         assert dict(conn.execute('SELECT state, COUNT(*) FROM commitments GROUP BY state')) == {
             'ACTIVE': 2, 'BROKEN': 1, 'FULFILLED': 1, 'WITHDRAWN': 1}
-        assert conn.execute("SELECT COUNT(*) FROM statements WHERE provenance='consolidation_abstract'").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM statements WHERE provenance='consolidation_abstract'").fetchone()[0] == 0

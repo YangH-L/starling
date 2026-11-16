@@ -45,12 +45,12 @@ def test_unconfigured_llm_recall_tick_ok_but_remember_raises(engine):
                        "projected", "dispatched", "stage_timings_ms",
                        "stages_skipped"}
     with pytest.raises(_LLMNotConfigured):
-        engine.remember("Bob owns auth")
+        engine.remember("Bob owns auth", interlocutor="Alice")
 
 
 def test_set_llm_enables_remember_offline_stub(engine):
     engine.llm = _fake()
-    r = engine.remember("Bob owns auth")
+    r = engine.remember("Bob owns auth", interlocutor="Alice")
     assert r["outcome"] in ("accepted", "idempotent")
     st = engine.tick("2026-06-01T10:00:00Z")
     assert "embedded" in st
@@ -67,7 +67,7 @@ def test_working_set_includes_affect_section(engine):
     consolidation)."""
     import sqlite3
     engine.llm = _fake()
-    engine.remember("Bob owns auth")
+    engine.remember("Bob owns auth", interlocutor="Alice")
     # Stamp affect + consolidate the extracted statement (engine connection
     # idle): vector recall only surfaces consolidated/archived rows, and fresh
     # extractions are volatile.

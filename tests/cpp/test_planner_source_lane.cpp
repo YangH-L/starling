@@ -1,3 +1,4 @@
+#include "ifc2_fixture.hpp"
 // 形态 S §4.2-§4.5：planner 的左脑原文 lane。
 //
 // 钉住七件事：
@@ -74,7 +75,7 @@ struct Turn {
     std::string speaker = "alice";
     std::string text;
     std::string observed_at = kObserved;
-    std::vector<std::string> audience{"alice"};
+    std::vector<std::string> audience{"alice","cog-self"};
 };
 
 // 写入一组原话（走真实契约，拿到真实 clause_id 与 payload）。
@@ -466,6 +467,7 @@ PlannerResult pr1a_conflict_pack(Rig& rig, bool with_source) {
             "','v1','knows','pos',0.9,'2026-06-10T00:00:00Z',0.5,'{}',0.0,'2026-06-10T00:00:00Z',"
             "'user_input','consolidated','2026-06-10T00:00:00Z','2026-06-10T00:00:00Z')");
     }
+    for(const auto* id:{"conflict-a","conflict-b"}) ifc2_fixture::authorize(conn.raw(),id,"default",{"cog-self"});
     conn.exec("INSERT INTO statement_edges(id,tenant_id,src_id,dst_id,edge_kind,weight,created_at) VALUES"
         "('actual-writer-case','default','conflict-a','conflict-b','conflicts_with',1.0,'2026-06-10T00:00:00Z')");
     auto q = rig.query(); q.subject_id = "topic"; q.predicate = "knows"; q.text = "alpha";
@@ -577,7 +579,8 @@ TEST(PlannerSourceLane, OnlineRouterReleasesCandidateAndByteLimits) {
     lane.budget_router_hard_cap=64000;q.source_lane=lane;
     const auto routed=rig.planner.run(q);
     EXPECT_EQ(routed.receipt.source_candidates,40);
-    EXPECT_GT(routed.source_entries.size(),30U);
+    EXPECT_EQ(routed.source_entries.size(),1U); // identical vectors represent one information unit
+    EXPECT_GT(routed.receipt.source_candidates,30);
     EXPECT_LE(routed.context_pack.size(),64000U);
     EXPECT_TRUE(routed.receipt.source_degraded_reason.empty());
 }

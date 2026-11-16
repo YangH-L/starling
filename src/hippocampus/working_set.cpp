@@ -1,4 +1,5 @@
 #include "starling/hippocampus/working_set.hpp"
+#include "starling/security/reader_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -98,11 +99,16 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                                retrieval::SemanticRetriever& retriever,
                                const WorkingSetParams& p) {
     std::map<std::string, std::string> sections;
+    auto audience=p.audience_parties;audience.push_back(p.agent_id);
+    if(!p.interlocutor.empty()) audience.push_back(p.interlocutor);
+    audience=security::canonical(std::move(audience));
+    const auto as_of=p.as_of_iso8601.empty()?security::utc_now():p.as_of_iso8601;
+    security::ReaderPolicy policy(adapter,p.tenant_id,audience,as_of);
 
     // persona ← Neocortex 物化容器(self 锚点仲裁结果)。
     {
         const auto pv = neocortex::PersonaContainer(adapter).read(
-            adapter.connection(), p.tenant_id, p.agent_id);
+            adapter.connection(), p.tenant_id, p.agent_id, audience, as_of);
         if (pv.found && !pv.dimensions.empty()) {
             std::string s;
             for (const auto& [k, v] : pv.dimensions) {
@@ -120,7 +126,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
             const std::string ref = schema::common_ground_ref(
                 {p.agent_id, p.interlocutor});
             const auto cg = neocortex::CommonGroundContainer(adapter).read(
-                adapter.connection(), p.tenant_id, ref);
+                adapter.connection(), p.tenant_id, ref, audience, as_of);
             if (cg.found && !cg.grounded.empty()) {
                 std::string s;
                 for (const auto& g : cg.grounded) {
@@ -142,6 +148,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
         rp.query_text         = p.goal;
         rp.k                  = p.recall_k;
         hits = retriever.vector_recall(adapter.connection(), rp).rows;
+        std::erase_if(hits,[&](const auto& h){return !policy.statement(h.row.id);});
         if (!hits.empty()) {
             std::string s;
             for (const auto& h : hits) {
@@ -159,6 +166,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
         if (!pend.empty()) {
             std::string s;
             for (const auto& c : pend) {
+                if(!policy.statement(c.stmt_id)) continue;
                 if (!s.empty()) s += "\n";
                 s += "- ";
                 if (c.fired) s += "⚠ DUE: ";

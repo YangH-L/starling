@@ -319,10 +319,10 @@ constexpr GistThresholds kGistThresholds{/*min_distinct_holders=*/3,
 int collect_tenant_gist_candidates(
     persistence::Connection& conn, vector::VectorIndex& index, std::string_view tenant_id,
     const std::vector<std::string>& seed_ids, const GistThresholds& thresholds,
-    bool do_semantic, bool do_entity, std::vector<GistProposal>* out_proposals)
+    bool do_semantic, bool do_entity, std::vector<GistProposal>* out_proposals,std::string_view as_of)
 {
     int candidates = 0;
-    const auto clusters = find_norm_gist_clusters(conn, tenant_id, seed_ids, thresholds);
+    const auto clusters = find_norm_gist_clusters(conn, tenant_id, seed_ids, thresholds,false,as_of);
     candidates += static_cast<int>(clusters.size());
     std::set<std::string> claimed;
     for (const auto& cluster : clusters) {
@@ -333,7 +333,7 @@ int collect_tenant_gist_candidates(
     }
     if (do_semantic) {
         const auto semantic = find_semantic_gist_clusters(
-            conn, index, tenant_id, seed_ids, thresholds, claimed);
+            conn, index, tenant_id, seed_ids, thresholds, claimed,as_of);
         candidates += static_cast<int>(semantic.size());
         for (const auto& cluster : semantic) {
             out_proposals->push_back({.tenant_id = std::string(tenant_id), .cluster = cluster});
@@ -341,7 +341,7 @@ int collect_tenant_gist_candidates(
     }
     if (do_entity) {
         const auto entity_clusters = find_norm_gist_clusters(
-            conn, tenant_id, seed_ids, thresholds, /*by_subject=*/true);
+            conn, tenant_id, seed_ids, thresholds, /*by_subject=*/true,as_of);
         candidates += static_cast<int>(entity_clusters.size());
         for (const auto& cluster : entity_clusters) {
             out_proposals->push_back({.tenant_id = std::string(tenant_id), .cluster = cluster});
@@ -406,7 +406,7 @@ ReplayStats do_compress_and_emit(
     for (const auto& [tenant_id, seed_ids] : seed_by_tenant) {
         stats.gist_candidates += collect_tenant_gist_candidates(
             conn, semantic_index, tenant_id, seed_ids, thresholds, do_semantic, do_entity,
-            out_proposals);
+            out_proposals,now_iso);
     }
 
     // Emit statement.derived for each compressed stmt

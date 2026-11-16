@@ -52,6 +52,7 @@ struct SourceLaneDeps {
 
 struct PlannerQuery {
     std::string tenant_id;
+    std::vector<std::string> audience_parties; // output audience, includes querier and perspective
     std::string querier;                 // 谁在问(默认 self)
     std::string perspective;             // 从谁的视角;空 = querier
     QueryIntent intent = QueryIntent::FACT_LOOKUP;
@@ -100,6 +101,8 @@ struct SourceEntryOut {
 // 左脑 lane 的配置校验；不合法即 throw std::invalid_argument。
 void validate_source_lane(const SourceLaneDeps& deps);
 
+struct RawFollowup { std::vector<SourceEntryOut> turns; std::size_t steps=0; };
+
 struct PlannerResult {
     std::vector<PlannerEntryOut> entries;
     std::vector<SourceEntryOut>  source_entries;   // 左脑 lane（lane 关闭时恒空）
@@ -120,6 +123,15 @@ class RetrievalPlanner {
 
     // 空 tenant/querier/as_of/query_id → throw std::invalid_argument。
     PlannerResult run(const PlannerQuery& q);
+    // Pure reads: no outbox, LLM, embedding service, migration or writes.
+    std::vector<SourceEntryOut> search_authorized_turns(const PlannerQuery& q,
+        std::string_view text,std::size_t limit=20);
+    std::vector<SourceEntryOut> expand_turn_window(const PlannerQuery& q,
+        std::string_view engram,std::string_view clause,int radius=2);
+    std::vector<SourceEntryOut> trace_entity_timeline(const PlannerQuery& q,
+        std::string_view entity,std::size_t limit=20);
+    RawFollowup followup_raw(const PlannerQuery& q,std::string_view text,
+        std::string_view engram={},std::string_view clause={},std::size_t limit=20);
 
  private:
     persistence::SqliteAdapter& adapter_;

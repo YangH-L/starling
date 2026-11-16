@@ -1,3 +1,4 @@
+#include "ifc2_fixture.hpp"
 // test_persona_read.cpp -- P2.e PersonaContainer.read
 #include "starling/neocortex/persona_container.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
@@ -19,7 +20,7 @@ TEST(PersonaRead, RebuildThenRead) {
         {"s1", "self_model_anchor", "traits", "concise", 0.9},
         {"s2", "self_model_anchor", "preferences", "dark mode", 0.8},
     };
-    pc.rebuild(conn, "default", "alice", sources, "2026-06-01T09:00:00Z");
+    ifc2_fixture::rebuild(pc,conn, "default", "alice", sources, "2026-06-01T09:00:00Z");
 
     PersonaView v = pc.read(conn, "default", "alice");
     EXPECT_TRUE(v.found);

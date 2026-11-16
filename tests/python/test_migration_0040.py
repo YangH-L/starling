@@ -172,7 +172,8 @@ def test_digest_is_unchanged_across_0040(tmp_path):
 
     with sqlite3.connect(str(db)) as conn:
         # Undo 0041 before 0040 so the fixture is a real version-39 database.
-        assert _core.latest_schema_version() == 41
+        assert _core.latest_schema_version() == 42
+        conn.execute("DROP TABLE engram_ifc_labels")
         conn.execute("DROP TABLE left_state_supersedes")
         conn.execute("DROP TABLE left_episode_gists")
         conn.execute("ALTER TABLE replay_scheduler_state DROP COLUMN sample_cursor")

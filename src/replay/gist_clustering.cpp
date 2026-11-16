@@ -1,3 +1,4 @@
+#include "starling/security/reader_policy.hpp"
 #include "starling/replay/gist_clustering.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
@@ -148,6 +149,8 @@ std::optional<GistCluster> build_norm_cluster(
         return std::nullopt;
     }
     cluster.holder_ids.assign(holders.begin(), holders.end());
+    // Promotion is independently checked by write_gist_proposals against the
+    // intersection of all member-source readers; private reports confer no public consent.
     return cluster;
 }
 
@@ -272,6 +275,8 @@ std::optional<GistCluster> expand_semantic_cluster(
     }
     std::ranges::sort(cluster.member_ids);
     cluster.holder_ids.assign(holders.begin(), holders.end());
+    // Promotion is independently checked by write_gist_proposals against the
+    // intersection of all member-source readers; private reports confer no public consent.
     cluster.member_objects.assign(objects.begin(), objects.end());  // varied → member-aware gate
     return cluster;
 }
@@ -311,7 +316,7 @@ std::vector<GistCluster> find_norm_gist_clusters(
     std::string_view tenant_id,
     const std::vector<std::string>& seed_stmt_ids,
     const GistThresholds& thresholds,
-    bool by_subject)
+    bool by_subject,std::string_view as_of)
 {
     std::vector<GistCluster> clusters;
     if (seed_stmt_ids.empty() || thresholds.min_distinct_holders <= 0) {
@@ -374,6 +379,8 @@ std::vector<GistCluster> find_norm_gist_clusters(
         std::optional<GistCluster> cluster = build_norm_cluster(
             db_handle, hidem.get(), hmem.get(), tenant_id, key, thresholds, by_subject);
         if (cluster.has_value()) {
+            security::ReaderPolicy policy(conn,std::string(tenant_id),cluster->holder_ids,as_of.empty()?security::utc_now():std::string(as_of));
+            if(!std::all_of(cluster->member_ids.begin(),cluster->member_ids.end(),[&](const auto& id){return policy.statement(id);})) continue;
             clusters.push_back(std::move(*cluster));
         }
     }
@@ -396,7 +403,7 @@ std::vector<GistCluster> find_semantic_gist_clusters(
     std::string_view tenant_id,
     const std::vector<std::string>& seed_stmt_ids,
     const GistThresholds& thresholds,
-    const std::set<std::string>& claimed)
+    const std::set<std::string>& claimed,std::string_view as_of)
 {
     std::vector<GistCluster> clusters;
     // Opt-in: the semantic pass is OFF unless a positive cosine floor is configured
@@ -459,6 +466,8 @@ std::vector<GistCluster> find_semantic_gist_clusters(
         for (const auto& member_id : cluster->member_ids) {
             taken.insert(member_id);  // claim so a later seed in this neighborhood won't re-emit
         }
+        security::ReaderPolicy policy(conn,std::string(tenant_id),cluster->holder_ids,as_of.empty()?security::utc_now():std::string(as_of));
+        if(!std::all_of(cluster->member_ids.begin(),cluster->member_ids.end(),[&](const auto& id){return policy.statement(id);})) continue;
         clusters.push_back(std::move(*cluster));
     }
 

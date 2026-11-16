@@ -23,7 +23,8 @@ public:
                  std::string_view cg_ref, std::string_view now_iso);
 
     CommonGroundView read(persistence::Connection& conn, std::string_view tenant_id,
-                          std::string_view cg_ref);
+                          std::string_view cg_ref,
+                          const std::vector<std::string>& audience={},std::string_view as_of={});
 
     // Python binding helper.
     persistence::Connection& connection() { return adapter_.connection(); }

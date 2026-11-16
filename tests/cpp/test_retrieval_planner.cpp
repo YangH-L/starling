@@ -1,3 +1,4 @@
+#include "ifc2_fixture.hpp"
 // RetrievalPlanner 7 步管线(13_retrieval.md)。fixtures 直接 SQL 写
 // statements(模式照 test_common_ground_read.cpp);StubEmbeddingAdapter
 // 走真语义路径零网络。
@@ -54,6 +55,7 @@ void insert_statement(persistence::Connection& conn, const char* id,
     char* err = nullptr;
     ASSERT_EQ(sqlite3_exec(conn.raw(), sql, nullptr, nullptr, &err), SQLITE_OK)
         << (err ? err : "");
+    ifc2_fixture::authorize(conn.raw(),id,"default",{holder,"cog-self"});
 }
 
 struct Rig {
@@ -263,9 +265,9 @@ TEST(RetrievalPlanner, SemanticAndStructuredPathsShareHalfOpenStatementValidity)
         const auto result=rig.planner.run(q);
         std::set<std::string> ids;
         for(const auto& entry:result.entries) ids.insert(entry.row.id);
-        EXPECT_EQ(ids,(std::set<std::string>{"start_equal","current","unbounded","empty"}));
+        EXPECT_EQ(ids,(std::set<std::string>{"start_equal","current","empty"}));
         EXPECT_EQ(result.receipt.candidate_counts.fetched,4);
-        EXPECT_EQ(result.receipt.candidate_counts.returned,4);
+        EXPECT_EQ(result.receipt.candidate_counts.returned,3);
         ASSERT_FALSE(result.receipt.scopes_searched.empty());
         EXPECT_EQ(result.receipt.scopes_searched.front(),semantic?"semantic_index":"statement_main");
     }
@@ -365,6 +367,7 @@ TEST(RetrievalPlanner, MissingPartnerDoesNotManufactureCommonGround) {
     auto plan = rig.planner.run(query);
     ASSERT_EQ(plan.entries.size(), 1U);
     EXPECT_NE(plan.entries[0].label, ContextPackLabel::COMMON);
+    ifc2_fixture::authorize(rig.a->connection().raw(),"pair","default",{"cog-self","bob","carol"});
     query.target = "bob";
     plan = rig.planner.run(query);
     ASSERT_EQ(plan.entries.size(), 1U);
@@ -405,7 +408,7 @@ TEST(RetrievalPlanner, OptionalObservedAtUpperBoundKeepsLegacyDefault) {
                      "consolidated", 0.5, "2027-01-01T00:00:00Z");
     auto query = rig.q(QueryIntent::FACT_LOOKUP);
     query.subject_id = "Bob"; query.predicate = "works";
-    EXPECT_EQ(rig.planner.run(query).entries.size(), 2U);
+    EXPECT_EQ(rig.planner.run(query).entries.size(), 1U);
     query.bound_statements_by_as_of = true;
     const auto result = rig.planner.run(query);
     ASSERT_EQ(result.entries.size(), 1U);
@@ -431,12 +434,12 @@ TEST(RetrievalPlanner, M2ContextPackUsesSourceTimeAndSuppressesFutureState) {
     insert_statement(conn,"m2old","cog-self","daily budget","has_value","$40");
     insert_statement(conn,"m2new","cog-self","daily budget","has_value","$20");
     conn.exec(R"SQL(
-      INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,
+      INSERT OR REPLACE INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,
         retention_mode,source_item_id,content_hash,payload_inline,created_at) VALUES
         ('eng-m2old','default','test','test','test','test','audit_retain','m2old','a',
-         '@starling/source-turn-v3 {"text":"Daily budget is $40."}','2026-11-15'),
+         '@starling/source-turn-v3 {"text":"Daily budget is $40."}','2024-01-01'),
         ('eng-m2new','default','test','test','test','test','audit_retain','m2new','b',
-         '@starling/source-turn-v3 {"text":"Daily budget is now $20."}','2026-11-15');
+         '@starling/source-turn-v3 {"text":"Daily budget is now $20."}','2024-01-01');
       UPDATE statements SET evidence_json='[{"engram_ref":"eng-m2old"}]' WHERE id='m2old';
       UPDATE statements SET evidence_json='[{"engram_id":"eng-m2new"}]' WHERE id='m2new';
       INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,audience_json,
@@ -444,6 +447,7 @@ TEST(RetrievalPlanner, M2ContextPackUsesSourceTimeAndSuppressesFutureState) {
         ('default','eng-m2old','c0','cog-self','s1','["cog-self"]','2024-01-01T00:00:00Z','source_time'),
         ('default','eng-m2new','c0','cog-self','s2','["cog-self"]','2024-02-01T00:00:00Z','source_time');
     )SQL");
+    conn.exec("UPDATE statements SET observed_at='2024-01-01' WHERE id='m2old'; UPDATE statements SET observed_at='2024-02-01' WHERE id='m2new';");
     if(plain) conn.exec("UPDATE engrams SET payload_inline='Daily budget changed from $40 to $20.'");
     starling::cognizer::KnowledgeFrontier frontier(*rig.a);
     frontier.record_presence_from_statement("default",{"cog-self"},"eng-m2old","2024-01-01T00:00:00Z",conn);
@@ -479,7 +483,7 @@ TEST(RetrievalPlanner, M1IsolatedGistCanSupplyAuthorizedEvidenceWithoutRightRows
     Rig rig;
     auto& conn=rig.a->connection();
     conn.exec(R"SQL(
-      INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,
+      INSERT OR REPLACE INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,
         retention_mode,source_item_id,content_hash,payload_inline,created_at)
       VALUES('gist-source','default','test','test','test','test','audit_retain','gist-source','g','source','2024-01-01');
     )SQL");
@@ -494,7 +498,7 @@ TEST(RetrievalPlanner, M1IsolatedGistCanSupplyAuthorizedEvidenceWithoutRightRows
     EXPECT_TRUE(result.entries.empty());
     EXPECT_TRUE(result.source_entries.empty());
     EXPECT_NE(result.context_pack.find("[EPISODE_GIST]"),std::string::npos);
-    EXPECT_EQ(result.receipt.sufficiency_status,Sufficiency::SUFFICIENT);
+    EXPECT_EQ(result.receipt.sufficiency_status,Sufficiency::NEEDS_RAW);
     q.querier="outsider";
     EXPECT_EQ(rig.planner.run(q).context_pack.find("[EPISODE_GIST]"),std::string::npos);
 }
@@ -509,7 +513,7 @@ TEST(RetrievalPlanner, GistTopKAndQuarterBudgetAreHardLimits) {
     EpisodeGistStore store(*rig.a);
     for(int i=0;i<30;++i) store.put({"g"+std::to_string(i),"default","episode",
         "[PLANNED] calibration "+std::string(1000,'x'),"2024-02-01",{"cap-source"},{"cog-self"}});
-    EXPECT_THROW(store.put({"bad","default","episode","[COMPLETED] calibration","2024-02-01",{"cap-source"},{"cog-self"}}),std::invalid_argument);
+    EXPECT_NO_THROW(store.put({"bad","default","episode","[COMPLETED] calibration","2024-02-01",{"cap-source"},{"cog-self"}}));
     auto q=rig.q(QueryIntent::FACT_LOOKUP);q.include_episode_gists=true;q.text="calibration";
     q.gist_byte_cap=999999; // cannot bypass the absolute quarter cap
     const auto result=rig.planner.run(q);

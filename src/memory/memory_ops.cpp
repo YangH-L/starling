@@ -1,4 +1,6 @@
 #include "starling/memory/memory_ops.hpp"
+#include "starling/security/reader_policy.hpp"
+#include "starling/extractor/claim_contract.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +21,7 @@
 #include "starling/bus/subscriber_pump.hpp"
 #include "starling/crypto/sha256.hpp"
 #include "starling/cognizer/perception_reconstructor.hpp"
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/evidence/engram.hpp"
 #include "starling/extractor/existing_ref_map.hpp"
 #include "starling/extractor/extractor.hpp"
@@ -67,6 +70,16 @@ std::string engram_source_item_id(std::string_view source_prefix,
 RememberPrepared remember_prepare(persistence::SqliteAdapter& adapter,
                                   const RememberParams& params) {
     governance::require_write_admission(adapter);   // 门前抛 = 零 DB 写
+    const bool light=params.mode==RememberMode::LightIndex;
+    auto readers=params.audience_parties;
+    if(light) {
+        readers.push_back(params.holder_id);if(!params.interlocutor.empty()) readers.push_back(params.interlocutor);
+        readers=security::canonical(std::move(readers));
+        if(params.valid_time_iso8601.empty()||params.session_id.empty()||params.turn_index<0
+           ||(params.channel_kind!="direct"&&params.channel_kind!="remote_feed"&&params.channel_kind!="occluded"&&params.channel_kind!="relay"))
+            throw std::invalid_argument("LightIndex requires valid_time/session/channel/turn");
+    }
+    persistence::TransactionGuard ingest_transaction(adapter.connection());
     evidence::EngramInput engram_input;
     engram_input.tenant_id              = params.tenant_id;
     engram_input.source.adapter_name    = params.adapter_name;
@@ -75,6 +88,8 @@ RememberPrepared remember_prepare(persistence::SqliteAdapter& adapter,
     // hash()(历史 bug:跨进程同文本不去重/碰撞静默丢记忆)。
     engram_input.source.source_item_id =
         engram_source_item_id(params.source_prefix, params.payload);
+    if(light) engram_input.source.source_item_id += ":"+crypto::sha256_hex(nlohmann::json::array({
+        params.session_id,params.turn_index,params.valid_time_iso8601,params.channel_kind,readers}).dump()).substr(0,16);
     engram_input.source.source_version = "1";
     engram_input.source.chunk_index    = 0;
     engram_input.source_kind     = schema::SourceKind::USER_INPUT;
@@ -101,6 +116,35 @@ RememberPrepared remember_prepare(persistence::SqliteAdapter& adapter,
     } else {
         prep.outcome = "rejected";
     }
+    if(!light&&!prep.engram_ref.empty()) {
+        auto audience=params.audience_parties;audience.push_back(params.holder_id);
+        if(!params.interlocutor.empty()) audience.push_back(params.interlocutor);
+        audience=security::canonical(std::move(audience));
+        cognizer::KnowledgeFrontier(adapter).record_presence_from_statement(
+            params.tenant_id,audience,prep.engram_ref,params.created_at_iso8601,adapter.connection());
+    }
+    if(light&&!prep.engram_ref.empty()) {
+        auto* db=adapter.connection().raw();
+        persistence::Stmt label(db,"INSERT INTO engram_ifc_labels(tenant_id,engram_ref,readers_json,valid_time,channel_kind,session_id,turn_index) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING");
+        label.bind(params.tenant_id,prep.engram_ref,nlohmann::json(readers).dump(),params.valid_time_iso8601,params.channel_kind,params.session_id,params.turn_index);label.step_done();
+        const auto payload=std::string(params.payload.begin(),params.payload.end());
+        const auto units=nlohmann::json::parse(extractor::claim_source_units(payload));
+        for(const auto& unit:units) {
+            const auto clause=unit.at("clause_id").get<std::string>();
+            persistence::Stmt meta(db,"INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,audience_json,turn_index,observed_at,provenance) VALUES(?,?,?,?,?,?,?,?,'source_time') ON CONFLICT DO NOTHING");
+            meta.bind(params.tenant_id,prep.engram_ref,clause,params.holder_id,params.session_id,nlohmann::json(readers).dump(),params.turn_index,params.valid_time_iso8601);meta.step_done();
+            persistence::Stmt index(db,"INSERT INTO source_unit_vectors(tenant_id,engram_ref,clause_id,status) VALUES(?,?,?,'pending') ON CONFLICT DO NOTHING");
+            index.bind(params.tenant_id,prep.engram_ref,clause);index.step_done();
+        }
+        cognizer::KnowledgeFrontier frontier(adapter);
+        frontier.record_presence_from_statement(params.tenant_id,readers,prep.engram_ref,params.valid_time_iso8601,adapter.connection());
+        for(const auto& party:readers) {
+            persistence::Stmt channel(db,"UPDATE cognizer_presence_log SET channel=? WHERE tenant_id=? AND cognizer_id=? AND engram_id=?");
+            channel.bind(params.channel_kind,params.tenant_id,party,prep.engram_ref);channel.step_done();
+        }
+        prep.should_extract=false;
+    }
+    ingest_transaction.commit();
     return prep;
 }
 
@@ -127,6 +171,7 @@ extractor::ExtractionLlmResult extract_llm(persistence::SqliteAdapter& adapter,
                                            std::string_view prompt_template,
                                            const RememberParams& params,
                                            const extractor::ValidationPolicy& policy) {
+    if(params.mode==RememberMode::LightIndex) return {};
     // store_adapter ctor 保留(persist 段做 cognizer 名归一);extract_llm 段不碰 DB。
     extractor::Extractor extr(adapter.connection(), llm, adapter,
                               std::string(prompt_template), policy);
@@ -143,6 +188,7 @@ RememberOutcome remember_commit(persistence::SqliteAdapter& adapter,
     result.holder_id = params.holder_id;
     result.outcome    = prepared.outcome;
     result.engram_ref = prepared.engram_ref;
+    result.source_preserved=!prepared.engram_ref.empty();
     if (!prepared.should_extract) {
         return result;   // no_store/rejected:未入库即不抽取、不泵(与单体早退等价)
     }
@@ -194,6 +240,7 @@ RememberOutcome remember(persistence::SqliteAdapter& adapter,
         result.holder_id = params.holder_id;
         result.outcome    = prepared.outcome;
         result.engram_ref = prepared.engram_ref;
+    result.source_preserved=!prepared.engram_ref.empty();
         return result;
     }
     const auto llm_result = extract_llm(adapter, llm, prompt_template, params, policy);
@@ -207,6 +254,7 @@ RememberLlmBundle remember_extract_all(
         const RememberPrompts& prompts,
         const extractor::ValidationPolicy& policy) {
     RememberLlmBundle out;
+    if(params.mode==RememberMode::LightIndex) return out;
     out.belief = extract_llm(adapter, llm, prompts.belief, params, policy);
 
     std::string gf_prompt = prompts.general_fact;
@@ -252,6 +300,7 @@ RememberOutcome remember_commit_all(
     out.holder_id = params.holder_id;
     out.outcome = prepared.outcome;
     out.engram_ref = prepared.engram_ref;
+    out.source_preserved=!prepared.engram_ref.empty();
     if (!prepared.should_extract) { return out;
 }
     // Cleared mid-turn: return before belief/episodic/general-fact all try to
@@ -307,7 +356,8 @@ RememberOutcome remember_all(
                 .engram_ref = prepared.engram_ref,
                 .statement_ids = {},
                 .outcome = prepared.outcome,
-                .extraction_failed = false};
+                .extraction_failed = false,
+                .source_preserved = !prepared.engram_ref.empty()};
     }
     const auto extracted = remember_extract_all(adapter, llm, params, prompts, policy);
     return remember_commit_all(adapter, llm, params, prepared, extracted, policy);
@@ -337,6 +387,7 @@ std::vector<RememberOutcome> remember_holders(
         try {
             prepared = remember_prepare(adapter, params);
             result.engram_ref = prepared.engram_ref;
+    result.source_preserved=!prepared.engram_ref.empty();
             result.outcome = prepared.outcome;
             if (!prepared.should_extract) {
                 results.push_back(std::move(result));
@@ -409,6 +460,9 @@ ConversePrepared converse_prepare(persistence::SqliteAdapter& adapter,
     retrieval::PlannerQuery query;
     query.tenant_id     = params.tenant_id;
     query.querier       = params.holder_id;
+    query.audience_parties=params.audience_parties;
+    query.audience_parties.push_back(params.holder_id);
+    if(!params.interlocutor.empty()) query.audience_parties.push_back(params.interlocutor);
     query.target        = params.interlocutor;
     query.intent        = retrieval::QueryIntent::FACT_LOOKUP;
     query.text          = params.message;
@@ -890,6 +944,7 @@ ClearTenantOutcome clear_tenant(persistence::SqliteAdapter& adapter,
         // 0037：左脑原文元数据与派生向量，均引用 engrams 故必须排在它之前。
         Step{.table = "source_unit_vectors",
              .sql = "DELETE FROM source_unit_vectors WHERE tenant_id=?1",},
+        Step{.table = "engram_ifc_labels", .sql = "DELETE FROM engram_ifc_labels WHERE tenant_id=?1"},
         Step{.table = "source_unit_meta",
              .sql = "DELETE FROM source_unit_meta WHERE tenant_id=?1",},
         Step{.table = "cognizer_group_membership",

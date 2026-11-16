@@ -51,7 +51,9 @@ public:
                  std::string_view now_iso);
 
     PersonaView read(persistence::Connection& conn, std::string_view tenant_id,
-                     std::string_view holder_id);
+                     std::string_view holder_id,
+                     const std::vector<std::string>& audience_parties = {},
+                     std::string_view as_of = {});
 
     // Python binding helper.
     persistence::Connection& connection() { return adapter_.connection(); }

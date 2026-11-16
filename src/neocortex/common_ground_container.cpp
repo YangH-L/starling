@@ -1,3 +1,5 @@
+#include "starling/security/reader_policy.hpp"
+#include <optional>
 #include "starling/neocortex/common_ground_container.hpp"
 #include "starling/neocortex/persona_container.hpp"
 
@@ -181,7 +183,7 @@ void CommonGroundContainer::rebuild(
 }
 
 CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
-        std::string_view tenant_id, std::string_view cg_ref) {
+        std::string_view tenant_id, std::string_view cg_ref, const std::vector<std::string>& audience,std::string_view as_of) {
     CommonGroundView v;
     v.tenant_id = std::string(tenant_id);
     v.cg_ref = std::string(cg_ref);
@@ -202,7 +204,10 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
     v.found = true;
     auto j = nlohmann::json::parse(content, nullptr, false);
 
+    std::optional<security::ReaderPolicy> policy;
+    if(!audience.empty()) policy.emplace(adapter_,std::string(tenant_id),audience,as_of.empty()?security::utc_now():std::string(as_of));
     auto render = [&](const std::string& sid) -> std::string {
+        if(policy&&!policy->statement(sid)) return {};
         const char* q =
             "SELECT subject_id, predicate, object_value FROM statements"
             " WHERE id=?1 AND tenant_id=?2 LIMIT 1";
@@ -221,7 +226,7 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
     auto fill = [&](const char* key, std::vector<std::string>& out) {
         if (j.is_object() && j.contains(key) && j[key].is_array())
             for (const auto& e : j[key])
-                if (e.is_string()) out.push_back(render(e.get<std::string>()));
+                if (e.is_string()) {auto text=render(e.get<std::string>());if(!text.empty()) out.push_back(std::move(text));}
     };
     fill("grounded", v.grounded);
     fill("asserted_unack", v.asserted_unack);

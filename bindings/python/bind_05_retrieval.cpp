@@ -395,6 +395,7 @@ void bind_05_retrieval(pybind11::module_& m) {
     py::class_<starling::retrieval::PlannerQuery>(m, "PlannerQuery")
         .def(py::init<>())
         .def_readwrite("tenant_id",     &starling::retrieval::PlannerQuery::tenant_id)
+        .def_readwrite("audience_parties", &starling::retrieval::PlannerQuery::audience_parties)
         .def_readwrite("querier",       &starling::retrieval::PlannerQuery::querier)
         .def_readwrite("perspective",   &starling::retrieval::PlannerQuery::perspective)
         .def_readwrite("intent",        &starling::retrieval::PlannerQuery::intent)

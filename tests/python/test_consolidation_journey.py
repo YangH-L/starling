@@ -44,6 +44,10 @@ def test_real_remember_flow_forms_gist(tmp_path):
             json.dumps(_extraction(holder, holder, "values", "code review")), True, "")
         mem.remember(f"{holder} values code review", holder=holder, now=NOW)
 
+    # This positive consolidation scenario is an explicitly shared team report.
+    # Independent private reports are rejected by IFC2Gist red-team coverage.
+    from ifc2_fixture import own_sources
+    own_sources(db,["alice","bob","carol"])
     # The settled beliefs seed the NORM scan (the fix). Pre-fix: sample_volatile is
     # empty → 0 candidates → 0 gists (the production bug this test guards).
     stats = mem._core.run_replay("sleep", now=NOW)

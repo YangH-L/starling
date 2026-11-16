@@ -36,6 +36,7 @@ namespace starling::memoryops {
 std::string engram_source_item_id(std::string_view source_prefix,
                                   std::span<const std::uint8_t> payload);
 
+enum class RememberMode { Extract, LightIndex };
 struct RememberParams {
     std::string tenant_id;
     std::string holder_id;            // agent/self
@@ -44,6 +45,12 @@ struct RememberParams {
     std::string source_prefix;        // 幂等键前缀:"mem-" / "dash-"
     std::string created_at_iso8601;   // Python 侧 datetime→ISO(签名归一)
     std::vector<std::uint8_t> payload;
+    RememberMode mode=RememberMode::Extract;
+    std::string valid_time_iso8601;
+    std::string channel_kind="direct"; // direct | remote_feed | occluded | relay
+    std::vector<std::string> audience_parties;
+    std::string session_id;
+    std::int64_t turn_index=0;
 };
 
 struct RememberOutcome {
@@ -183,6 +190,7 @@ struct ConverseParams {
     // 只持有 index/embedder 的指针，调用方须在 converse_prepare 期间持有它们。
     std::optional<retrieval::SourceLaneDeps> source_lane;
     std::optional<SummarySourceOverride> summary_source_override;
+    std::vector<std::string> audience_parties;
 };
 
 struct ConverseOutcome {

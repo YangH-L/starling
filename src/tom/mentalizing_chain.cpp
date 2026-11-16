@@ -1,3 +1,5 @@
+#include <nlohmann/json.hpp>
+#include <cmath>
 // what_does_X_think_chain — arbitrary multi-order perception ToM. Generalizes the
 // order-2 observer intersection in mentalizing_think.cpp:42-53: holder = chain.back(),
 // observers = the rest; the answer is the holder's highest-position perceived state
@@ -15,6 +17,7 @@
 #include <vector>
 #include <sqlite3.h>
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/stmt.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
 
 namespace starling::tom::mentalizing {
@@ -25,7 +28,8 @@ StateBelief what_does_X_think_chain(
     const std::vector<std::string>& chain,
     std::string_view theme,
     std::string_view tenant,
-    std::string_view as_of) {
+    std::string_view as_of, double channel_trust) {
+    if(!std::isfinite(channel_trust)||channel_trust<0||channel_trust>1) throw std::invalid_argument("relay trust must be in [0,1]");
     (void)frontier;  // parity with what_does_X_think (reserved for access checks)
     StateBelief out;
     if (chain.empty()) return out;
@@ -81,6 +85,19 @@ StateBelief what_does_X_think_chain(
             }
         }
 
+        std::set<std::string> trusted_relays;
+        if(channel_trust>=0.5) {
+            persistence::Stmt relay(conn.raw(),"SELECT s.id,e.participants_json FROM statements s JOIN episodic_events e ON e.statement_id=s.id AND e.tenant_id=s.tenant_id WHERE s.tenant_id=? AND s.predicate IN ('tell','inform') AND s.observed_at<=?");
+            relay.bind(tenant,as_of);
+            while(relay.step_row()) {
+                const auto* p=sqlite3_column_text(relay.raw(),1);
+                auto parties=nlohmann::json::parse(p?reinterpret_cast<const char*>(p):"[]",nullptr,false);
+                if(!parties.is_array()) continue;
+                bool all=true;for(const auto& who:chain_n) all=all&&std::find(parties.begin(),parties.end(),who)!=parties.end();
+                if(all) trusted_relays.insert(reinterpret_cast<const char*>(sqlite3_column_text(relay.raw(),0)));
+            }
+        }
+
         // Each observer's co-witness set: only the source_event_ids of events they
         // OBSERVED (non-hearsay). Observers reason from what they SAW, not what they
         // were told, so we exclude reported (tell/inform) rows here.
@@ -90,10 +107,11 @@ StateBelief what_does_X_think_chain(
             auto rows = ps.perceived_for_theme(tenant, chain_n[idx], theme_n, as_of);
             std::unordered_set<std::string> observed;
             for (const auto& obs_row : rows) {
-                if (!reported_ids.contains(obs_row.source_event_id)) {  // exclude hearsay
+                if (!reported_ids.contains(obs_row.source_event_id)||trusted_relays.contains(obs_row.source_event_id)) {  // exclude hearsay
                     observed.insert(obs_row.source_event_id);
                 }
             }
+            observed.insert(trusted_relays.begin(),trusted_relays.end());
             obs_sets.push_back(std::move(observed));
         }
 
@@ -113,7 +131,7 @@ StateBelief what_does_X_think_chain(
         for (auto it = h_rows.rbegin(); it != h_rows.rend(); ++it) {
             if (it->state_dim != dim) { continue; }
             // Skip hearsay rows when the holder has at least one first-hand observation.
-            if (holder_has_observation && reported_ids.contains(it->source_event_id)) { continue; }
+            if (holder_has_observation && reported_ids.contains(it->source_event_id)&&!trusted_relays.contains(it->source_event_id)) { continue; }
             bool in_all = true;
             for (const auto& observed_set : obs_sets) {
                 if (!observed_set.contains(it->source_event_id)) { in_all = false; break; }

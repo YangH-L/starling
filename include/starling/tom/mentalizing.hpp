@@ -244,7 +244,7 @@ StateBelief what_does_X_think_chain(
     const std::vector<std::string>& chain,
     std::string_view theme,
     std::string_view tenant,
-    std::string_view as_of);
+    std::string_view as_of, double channel_trust=1.0);
 
 // 7. Common knowledge among a group. X's current state is common knowledge among G
 //    iff the LATEST theme-event any member of G perceived was co-witnessed by ALL of

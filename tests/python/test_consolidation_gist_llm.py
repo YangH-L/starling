@@ -32,6 +32,8 @@ def _seed_norm_cluster(db):
                  0.9, "2026-05-27T09:00:00Z", 0.5, "{}", 0.0, "2026-05-27T09:00:00Z",
                  "user_input", 2, "volatile", "approved", 1,
                  "2026-05-27T09:00:00Z", "2026-05-27T09:00:00Z"))
+        from ifc2_fixture import authorize
+        for idx in range(3):authorize(conn,f"m{idx}","default",["alice","bob","carol"])
         conn.commit()
     finally:
         conn.close()

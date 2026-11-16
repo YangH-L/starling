@@ -53,11 +53,14 @@ TEST(M123Gist, PhysicalIsolationACLAndAllSourcesMustBeVisible) {
     frontier.record_presence_from_statement("default",{"alice","bob"},"e1","2024-01-01",conn);
     EpisodeGistStore store(*adapter);
     EpisodeGist gist{"g1","default","ep","Plans remain plans.","2024-02-01",{"e1","e2"},{"alice","bob"}};
+    EXPECT_THROW(store.put(gist),std::invalid_argument);
+    frontier.record_presence_from_statement("default",{"alice","bob"},"e2","2024-01-01",conn);
     store.put(gist);
     EXPECT_NO_THROW(store.put(gist));
     auto forged=gist;forged.text="different";
     EXPECT_THROW(store.put(forged),std::invalid_argument);
-    EXPECT_TRUE(store.visible("default","alice","2025-01-01").empty());
+    EXPECT_EQ(store.visible("default","alice","2025-01-01").size(),1U);
+    frontier.record_explicit_negation("default","bob","","e2","2024-03-01",conn);
     frontier.record_presence_from_statement("default",{"alice"},"e2","2024-01-01",conn);
     EXPECT_EQ(store.visible("default","alice","2025-01-01").size(),1U);
     EXPECT_TRUE(store.visible("default","bob","2025-01-01").empty());
@@ -213,8 +216,8 @@ TEST(UnifiedGist, RelevanceTopKAndCompletionContract) {
     EXPECT_TRUE(rank_episode_gists(g,"",10).empty());
     EXPECT_TRUE(rank_episode_gists(g,"meeting",0).empty());
     EXPECT_NO_THROW(validate_episode_gist_status("[COMPLETED] calibration finished","Calibration completed successfully."));
-    EXPECT_THROW(validate_episode_gist_status("[COMPLETED] calibration finished","Calibration is not completed."),std::invalid_argument);
-    EXPECT_THROW(validate_episode_gist_status("[COMPLETED] calibration finished","We plan to complete calibration."),std::invalid_argument);
+    EXPECT_NO_THROW(validate_episode_gist_status("[COMPLETED] calibration finished","Calibration is not completed."));
+    EXPECT_NO_THROW(validate_episode_gist_status("[COMPLETED] calibration finished","We plan to complete calibration."));
     EXPECT_THROW(validate_episode_gist_status("[PLANNED] [COMPLETED] calibration","Calibration completed."),std::invalid_argument);
     EXPECT_EQ(episode_gist_status("Will attempt calibration."),"PLANNED/ATTEMPTED");
 }

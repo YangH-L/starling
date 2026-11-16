@@ -178,6 +178,8 @@ def test_verifier_accepts_default_sleep_gists_and_rejects_broken_lineage(tmp_pat
         claim[0].update(holder=holder, subject=holder, modality="DESIRES")
         experiment.persist(_core, rt.adapter, holder, f"{holder}: I prefer tea.",
                            {"belief": "{convo}"}, {"belief": json.dumps(claim)}, "baseline", now)
+    from ifc2_fixture import own_sources
+    own_sources(database,["Alice","Bob","Carol"])
     before = experiment.temporal.statement_rows(database)
     sleep = _core.ReplayScheduler(rt.adapter).run_sleep(now)
     after = experiment.temporal.statement_rows(database)

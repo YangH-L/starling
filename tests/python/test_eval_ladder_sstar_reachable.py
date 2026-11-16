@@ -53,6 +53,8 @@ def _seed_statement(rt, stmt_id, obj):
              "2026-05-30T09:00:00Z", 0.5, "{}", 0.0, "2026-05-30T09:00:00Z",
              "user_input", "consolidated", "approved",
              "2026-05-30T09:00:00Z", "2026-05-30T09:00:00Z"))
+        from ifc2_fixture import authorize
+        authorize(c,stmt_id,"default",["alice"])
         c.commit()
 
 

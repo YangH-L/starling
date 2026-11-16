@@ -47,6 +47,8 @@ struct WorkingSetParams {
     std::string tenant_id;
     std::string agent_id;          // self/holder
     std::string interlocutor;      // 对话对象(共识配对 + 承诺过滤)
+    std::vector<std::string> audience_parties;
+    std::string as_of_iso8601; // empty defaults to current UTC
     std::string goal;              // 空 = 不做语义召回(memories/affect 两区缺省)
     int token_budget = 2000;
     int recall_k = 5;

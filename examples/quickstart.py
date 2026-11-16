@@ -57,7 +57,7 @@ def main() -> str:
     adapter = mem._rt.adapter  # the single WAL adapter for all C++ engine calls
 
     # 1) write a memory via the extractor (stub, offline)
-    mem.remember("Bob owns the auth module.")
+    mem.remember("Bob owns the auth module.", interlocutor="bob", now="2026-06-01T09:00:00Z")
 
     # 2) materialize a persona (explicit — not auto-built in P2.e)
     _core.PersonaContainer(adapter).rebuild(
@@ -71,6 +71,10 @@ def main() -> str:
     c = sqlite3.connect(db)
     c.execute("PRAGMA busy_timeout=30000")
     _seed_commit_stmt(c, "c1", "alice", "bob", "design doc")
+    c.execute("INSERT OR IGNORE INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,source_item_id,content_hash,payload_inline,retention_mode,created_at) VALUES('commit-source','default','user_input','store','whole_record','internal','commit-source','sample','Alice owes Bob the design doc.','audit_retain','2026-06-01T09:00:00Z')")
+    c.execute("UPDATE statements SET evidence_json='[{\"engram_ref\":\"commit-source\"}]' WHERE id='c1'")
+    for who in ("alice","bob"):
+        c.execute("INSERT OR IGNORE INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel) VALUES(?,'default',?,'commit-source','2026-06-01T09:00:00Z','direct')",("commit-source:"+who,who))
     c.commit()
     c.close()
 
@@ -95,7 +99,7 @@ def main() -> str:
     c.close()
 
     # 4) advance async machinery (embed pending statements + commitment tick)
-    mem.tick()
+    mem.tick("2026-06-01T10:00:00Z")
 
     # 5) render the prompt-ready working set (fired commitment → ⚠ DUE reminder)
     cb = mem.render_working_set(interlocutor="bob", goal="auth")

@@ -428,3 +428,9 @@ def test_cli_rejects_out_of_range_extract_transport_options(capsys, tmp_path, fl
     rc = ladder.main(["--benchmark", "x", "--corpus", str(corpus), "--fixture-mode", flag, value])
     assert rc == 1
     assert flag in capsys.readouterr().err
+
+@pytest.fixture(autouse=True)
+def explicit_oracle_source_consent(monkeypatch):
+    import eval_ladder_pipeline as pipe
+    from ifc2_fixture import wrap_seeds
+    wrap_seeds(monkeypatch,pipe)

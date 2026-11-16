@@ -6,6 +6,7 @@ import sqlite3
 import pytest
 
 from starling import _core, runtime
+from ifc2_fixture import authorize
 
 NOW = "2026-09-11T10:00:00Z"
 SOURCE = "Mina: 如果离开团队，我会难过。".encode()
@@ -37,13 +38,15 @@ def _seed(path, *, tenant="default", sid="same", claim=True, payload=SOURCE, obj
     with sqlite3.connect(path) as db:
         columns = {r[1] for r in db.execute("PRAGMA table_info(statements)")}
         assert "semantic_claim_json" in columns, "migration must add optional native evidence column"
-        db.execute("INSERT OR IGNORE INTO engrams(id,tenant_id,content_hash,source_kind,ingest_policy,ingest_mode,privacy_class,retention_mode,payload_inline,created_at) VALUES(?,?,?,'conversation','default','automatic','private','full',?,?)",
+        db.execute("INSERT OR IGNORE INTO engrams(id,tenant_id,content_hash,source_kind,ingest_policy,ingest_mode,privacy_class,retention_mode,payload_inline,created_at) VALUES(?,?,?,'conversation','default','automatic','private','audit_retain',?,?)",
                    ("eng-" + tenant, tenant, content_hash, payload, NOW))
         db.execute("INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,canonical_object_hash,modality,polarity,confidence,observed_at,salience,affect_json,activation,last_accessed,provenance,evidence_json,source_spans_json,consolidation_state,review_status,created_at,updated_at,semantic_claim_json) VALUES(?,?,'Mina','first_person','cognizer','Mina','feels','str',?,'hash','BELIEVES','pos',0.9,?,0.5,'{}',0.0,?,'user_input',?,?,'consolidated','approved',?,?,?)",
                    (sid, tenant, obj or "sad if leaving " + tenant, NOW, NOW,
                     json.dumps([{"engram_ref": "eng-" + tenant, "content_hash": content_hash, "status": "active"}]),
                     json.dumps([span]), NOW, NOW,
                     None if evidence is None else (evidence if isinstance(evidence, str) else json.dumps(evidence))))
+    with sqlite3.connect(path) as db:
+        authorize(db,sid,tenant,["Mina"],NOW)
     return evidence
 
 

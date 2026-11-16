@@ -328,3 +328,8 @@ def test_embed_seeded_rejects_corrupt_embedded_rows(rt, assignment):
         c.execute('UPDATE statement_vectors SET '+assignment)
     with pytest.raises(RuntimeError, match='final embedding health'):
         pipe.embed_seeded(_core, rt.adapter, emb, idx, "2026-06-01T00:00:00Z")
+
+@pytest.fixture(autouse=True)
+def explicit_oracle_source_consent(monkeypatch):
+    from ifc2_fixture import wrap_seeds
+    wrap_seeds(monkeypatch,pipe)

@@ -1,4 +1,6 @@
+#include "starling/persistence/stmt.hpp"
 #include "starling/retrieval/retrieval_planner.hpp"
+#include "starling/security/reader_policy.hpp"
 #include "starling/retrieval/budget_router.hpp"
 #include "starling/retrieval/episode_gist.hpp"
 #include "starling/retrieval/state_chain.hpp"
@@ -200,28 +202,16 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         (q.subject_id.empty() ? "" : " subject=" + q.subject_id) +
         (q.predicate.empty() ? "" : " predicate=" + q.predicate)});
 
-    // ── 2. mask:perspective ≠ querier 时取 KnowledgeFrontier 可见集。────
-    const bool need_mask = perspective != q.querier;
-    std::unordered_set<std::string> visible;
-    if (need_mask) {
-        cognizer::KnowledgeFrontier frontier(adapter_);
-        visible = frontier.visible_engrams_at(q.tenant_id, perspective,
-                                              q.as_of_iso8601);
-    }
-    // 左脑 lane 的感知过滤**无条件**生效（§3.2）：原话不按 holder 归属，
-    // 自查时若不过滤，agent 就能召回它从未听到的话。这是与右脑 planner 遮罩
-    // （只在 perspective≠querier 时套）的关键差异。
-    std::unordered_set<std::string> source_visible;
-    if (q.source_lane.has_value()) {
-        validate_source_lane(*q.source_lane);
-        cognizer::KnowledgeFrontier frontier(adapter_);
-        source_visible = frontier.visible_engrams_at(q.tenant_id, perspective,
-                                                     q.as_of_iso8601);
-        rc.frontier_visible_engrams = static_cast<std::int64_t>(source_visible.size());
-    }
-    rc.plan_steps.push_back({"mask",
-        need_mask ? "frontier visible_engrams=" + std::to_string(visible.size())
-                  : "perspective==querier, no mask"});
+    auto audience=q.audience_parties;
+    audience.push_back(q.querier);audience.push_back(perspective);
+    audience=security::canonical(std::move(audience));
+    security::ReaderPolicy policy(adapter_,q.tenant_id,audience,q.as_of_iso8601);
+    const bool need_mask=true;
+    const auto& visible=policy.frontier();
+    const auto& source_visible=visible;
+    if(q.source_lane) validate_source_lane(*q.source_lane);
+    rc.frontier_visible_engrams=static_cast<std::int64_t>(visible.size());
+    rc.plan_steps.push_back({"mask","audience intersection="+std::to_string(visible.size())});
 
     // ── ground 集预查(COMMON_GROUND intent 的 fetch 也要用,提前到这里;
     //    plan_steps 的 "ground" 行仍按管线位序在 fuse 之后写入)。──────────
@@ -566,7 +556,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             // 时间与 provenance 以权威元数据为准（索引里没有这两列）。
             sqlite3_stmt* raw = nullptr;
             if (sqlite3_prepare_v2(db,
-                    "SELECT observed_at, provenance, session_id, speaker"
+                    "SELECT observed_at, provenance, session_id, speaker, audience_json"
                     " FROM source_unit_meta WHERE tenant_id = ?1 AND engram_ref = ?2"
                     "   AND clause_id = ?3", -1, &raw, nullptr) != SQLITE_OK) {
                 ++rc.source_rejected;
@@ -586,6 +576,10 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                 return ptr != nullptr ? std::string(reinterpret_cast<const char*>(ptr))
                                       : std::string();
             };
+            const auto unit_readers=nlohmann::json::parse(text_col(4),nullptr,false);
+            if(!unit_readers.is_array()) {++rc.source_rejected;continue;}
+            try {if(!security::covers(unit_readers.get<security::Readers>(),audience)) {++rc.source_rejected;continue;}}
+            catch(const nlohmann::json::exception&) {++rc.source_rejected;continue;}
             entry.observed_at = text_col(0);
             entry.provenance = text_col(1);
             if (entry.session_id.empty()) { entry.session_id = text_col(2); }
@@ -598,20 +592,14 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         source_hits = std::move(verified);
     }
 
-    // mask 应用:rerank 之前(spec :107 位序硬约束);evidence 任一可见即可见。
+    // mask 应用:rerank 之前(spec :107 位序硬约束);all evidence and transitive parents must be authorized。
     std::int64_t masked = 0;
     const std::size_t before_mask = fetched.size();
     if (need_mask) {
         std::vector<FetchedRow> kept;
         kept.reserve(fetched.size());
         for (auto& f : fetched) {
-            bool any_visible = false;
-            for (const auto& eng : visible) {
-                if (f.row.evidence_json.find(eng) != std::string::npos) {
-                    any_visible = true; break;
-                }
-            }
-            if (any_visible) kept.push_back(std::move(f));
+            if (policy.statement(f.row.id,q.intent==QueryIntent::HISTORY)) kept.push_back(std::move(f));
             else ++masked;
         }
         fetched = std::move(kept);
@@ -748,6 +736,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             it=state_observations.emplace(key,visible_slot_observations(
                 adapter_,row,perspective,q.as_of_iso8601)).first;
         if(std::none_of(it->second.begin(),it->second.end(),[&](const auto& o){return o.id==row.id;})) return std::string();
+        std::erase_if(it->second,[&](const auto& o){return !policy.statement(o.id,true);});
         if(!type_slot(it->second).functional) return render_line(row,label);
         std::string superseded;
         for(const auto& edge:build_state_chain(it->second))
@@ -771,12 +760,44 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         source_byte_budget=routed.budget;
         rc.plan_steps.push_back({"budget_router","cap="+std::to_string(source_byte_budget)});
     }
-    const std::size_t gist_cap=std::min(source_byte_budget/4,
+    const std::size_t gist_cap=(q.source_lane&&q.source_lane->budget_router_enabled)?source_byte_budget:std::min(source_byte_budget/4,
         q.gist_byte_cap==0?source_byte_budget/4:q.gist_byte_cap);
     std::vector<EpisodeGist> episode_gists;
-    if(q.include_episode_gists && (q.intent==QueryIntent::FACT_LOOKUP||q.intent==QueryIntent::HISTORY)) {
+    if(q.include_episode_gists) {
         episode_gists=rank_episode_gists(EpisodeGistStore(adapter_).visible(
-            q.tenant_id,perspective,q.as_of_iso8601),q.text,q.gist_top_k);
+            q.tenant_id,audience,q.as_of_iso8601),q.text,q.gist_top_k);
+    }
+
+    if(q.source_lane&&q.source_lane->budget_router_enabled) {
+        std::vector<SubmodularCandidate> joint;
+        std::vector<std::vector<float>> vectors;
+        auto source_vector=[&](const std::string& engram,const std::string& clause) {
+            persistence::Stmt v(db,"SELECT index_vector FROM source_unit_vectors WHERE tenant_id=? AND engram_ref=? AND (?3='' OR clause_id=?3) AND status='embedded' ORDER BY clause_id LIMIT 1");
+            v.bind(q.tenant_id,engram,clause);
+            if(!v.step_row()) return std::vector<float>{};
+            const auto* bytes=static_cast<const char*>(sqlite3_column_blob(v.raw(),0));
+            return bytes?vector::from_blob(std::string(bytes,static_cast<std::size_t>(sqlite3_column_bytes(v.raw(),0)))):std::vector<float>{};
+        };
+        for(const auto& source:source_hits) {
+            vectors.push_back(source_vector(source.engram_ref,source.clause_id));
+            joint.push_back({source.engram_ref+":"+source.clause_id,source.session_id,render_source_line(source).size()+1,std::clamp(source.score,0.0,1.0),vector::to_blob(vectors.back())});
+        }
+        const auto source_count=source_hits.size();
+        for(const auto& gist:episode_gists) {
+            auto v=source_vector(gist.source_engrams.front(),"");
+            joint.push_back({gist.id,gist.episode_id,render_episode_gist(gist).size()+1,1.0,vector::to_blob(v)});
+        }
+        // Bound the joint pool, not two independent Top-K budgets.
+        if(joint.size()>200) joint.resize(200);
+        std::size_t fixed=0;for(const auto& cand:cands) fixed+=statement_line(cand.row,classify_with_provenance(cand.row,pctx,provenance_by_id.at(cand.row.id))).size()+1;
+        vector::NormalizedVectorCache cache;
+        const auto selected=BudgetRouter::celf(joint,fixed<source_byte_budget?source_byte_budget-fixed:0,cache);
+        std::set<std::size_t> chosen(selected.selected.begin(),selected.selected.end());
+        std::vector<SourceEntryOut> raw;std::vector<EpisodeGist> gists;
+        for(std::size_t i=0;i<source_count;++i) if(chosen.contains(i)) raw.push_back(std::move(source_hits[i]));
+        for(std::size_t i=0;i<episode_gists.size();++i) if(chosen.contains(source_count+i)) gists.push_back(std::move(episode_gists[i]));
+        source_hits=std::move(raw);episode_gists=std::move(gists);
+        rc.plan_steps.push_back({"celf","joint selected="+std::to_string(selected.selected.size())});
     }
 
     // ── 7. abstain:四条件。──────────────────────────────────────────────
@@ -925,6 +946,8 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     rc.candidate_counts.returned = static_cast<std::int64_t>(out.entries.size());
     rc.sufficiency_status = (out.entries.empty() && out.source_entries.empty() && gist_selected==0) ? Sufficiency::MISSING_INFO
                                                 : Sufficiency::SUFFICIENT;
+    if((gist_selected>0&&out.source_entries.empty())||abstain_input.unresolved_conflict)
+        rc.sufficiency_status=Sufficiency::NEEDS_RAW;
     if(temporal_view && !temporal_view->sufficient) { rc.sufficiency_status=Sufficiency::MISSING_INFO;
 }
     {   // projection lag:outbox 头 − 最慢 checkpoint(无消费者按 0)。

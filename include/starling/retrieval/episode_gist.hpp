@@ -8,12 +8,15 @@ namespace starling::retrieval {
 struct EpisodeGist {
     std::string id, tenant_id, episode_id, text, created_at;
     std::vector<std::string> source_engrams, visible_to;
+    std::string scope_id, status, anchor_turn_id;
 };
 class EpisodeGistStore {
 public:
     explicit EpisodeGistStore(persistence::SqliteAdapter& adapter): adapter_(adapter) {}
     void put(const EpisodeGist& gist);
     std::vector<EpisodeGist> visible(std::string_view tenant, std::string_view observer,
+                                     std::string_view as_of) const;
+    std::vector<EpisodeGist> visible(std::string_view tenant,const std::vector<std::string>& audience,
                                      std::string_view as_of) const;
 private:
     persistence::SqliteAdapter& adapter_;

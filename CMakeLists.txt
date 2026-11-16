@@ -60,6 +60,7 @@ add_library(starling_core STATIC)
 set_target_properties(starling_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(starling_core PUBLIC include)
 target_sources(starling_core PRIVATE
+    src/security/reader_policy.cpp
     src/preflight.cpp
     src/final_query_assertion.cpp
     src/runtime_health.cpp
@@ -118,6 +119,7 @@ target_sources(starling_core PRIVATE
     src/retrieval/episode_gist.cpp
     src/retrieval/state_chain.cpp
     src/retrieval/context_pack.cpp
+    src/retrieval/authorized_turns.cpp
     src/retrieval/retrieval_planner.cpp
     src/retrieval/source_retriever.cpp
     src/retrieval/source_selection.cpp
@@ -162,6 +164,7 @@ target_sources(starling_core PRIVATE
     src/reconsolidation/plastic_window.cpp
     src/reconsolidation/arbitration.cpp
     src/reconsolidation/reconsolidation_engine.cpp
+    src/neocortex/latent_persona_tracker.cpp
     src/neocortex/persona_container.cpp
     src/neocortex/common_ground_container.cpp
     src/hippocampus/working_set.cpp

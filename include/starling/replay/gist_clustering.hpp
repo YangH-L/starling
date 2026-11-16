@@ -89,7 +89,7 @@ struct GistThresholds {
     std::string_view tenant_id,
     const std::vector<std::string>& seed_stmt_ids,
     const GistThresholds& thresholds,
-    bool by_subject = false);
+    bool by_subject = false,std::string_view as_of = {});
 
 // #38-C v2 semantic clustering (k-NN seed expansion). Sibling to the exact pass: for
 // each seed not already in `claimed` (the exact-match members), query the vector index
@@ -108,6 +108,6 @@ struct GistThresholds {
     std::string_view tenant_id,
     const std::vector<std::string>& seed_stmt_ids,
     const GistThresholds& thresholds,
-    const std::set<std::string>& claimed);
+    const std::set<std::string>& claimed,std::string_view as_of = {});
 
 }  // namespace starling::replay

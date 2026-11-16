@@ -462,3 +462,8 @@ def test_append_journal_terminates_a_half_written_last_line_so_the_new_row_is_no
                  encoding="utf-8")                                      # 被 kill:第二行只写了一半,没有换行
     ladder.append_journal(j, {"key": "S_rag|stub|0|c", "ok": False})
     assert ladder.load_journal(j) == {"S_rag|stub|0|a": True, "S_rag|stub|0|c": False}
+
+@pytest.fixture(autouse=True)
+def explicit_oracle_source_consent(monkeypatch):
+    from ifc2_fixture import wrap_seeds
+    wrap_seeds(monkeypatch,pipe)

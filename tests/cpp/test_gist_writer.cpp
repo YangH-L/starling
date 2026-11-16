@@ -1,3 +1,4 @@
+#include "ifc2_fixture.hpp"
 // #38-C Phase 2 — write a detected NORM gist as a derived Statement through the
 // existing Bus::write pipeline. Pins: gist identity (common-ground holder,
 // generic subject), provenance/derived_from/derived_depth stamping, the inert
@@ -60,6 +61,7 @@ void seed(sqlite3* db, const Row& row) {
         ADD_FAILURE() << "seed failed: " << (err ? err : "?");
         sqlite3_free(err);
     }
+    ifc2_fixture::authorize(db,row.id,row.tenant,{"alice","bob","carol","dave","everyone","a","b","c"});
 }
 
 // Seed a default-keyed 3-holder cluster (alice/bob/carol, "likes" coffee).
@@ -214,7 +216,8 @@ TEST(GistWriter, FailedProposalCountedBatchContinues) {
     const auto outcome = write_gist_proposals(
         *adapter, {{"default", bad}, {"default", clusters[0]}}, "2026-06-27T12:00:00Z");
     EXPECT_EQ(outcome.written, 1);
-    EXPECT_EQ(outcome.failed, 1);
+    EXPECT_EQ(outcome.failed, 0);
+    EXPECT_EQ(outcome.gated, 1); // missing provenance is rejected before the write pipeline
     sqlite3* db = conn.raw();
     EXPECT_EQ(col_int(db, std::string("SELECT COUNT(*) FROM statements ") + kGistWhere), 1);
 }

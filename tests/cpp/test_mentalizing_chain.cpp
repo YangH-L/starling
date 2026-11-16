@@ -166,7 +166,7 @@ TEST(WhatDoesXThinkChain, TellDoesNotOverrideObservationInNestedBelief) {
     const char* AS = "2026-01-02T00:00:00Z";
     // J thinks K thinks H thinks ball is at ...
     // H observed L1; the tell is hearsay and must NOT override the observation.
-    auto r = what_does_X_think_chain(*a, f, {"J", "K", "H"}, "ball", T, AS);
+    auto r = what_does_X_think_chain(*a, f, {"J", "K", "H"}, "ball", T, AS, 0.0);
     EXPECT_TRUE(r.has_belief);
     EXPECT_EQ(r.state_value, "L1")
         << "H's observed L1 must win over the hearsay tell (L2)";
@@ -188,7 +188,7 @@ TEST(WhatDoesXThinkChain, HearsayFillsGapWhenHolderNeverObserved) {
     const char* AS = "2026-01-02T00:00:00Z";
     // J thinks K thinks H thinks ball is at ...
     // H has NO observation; hearsay fallback must yield L2.
-    auto r = what_does_X_think_chain(*a, f, {"J", "K", "H"}, "ball", T, AS);
+    auto r = what_does_X_think_chain(*a, f, {"J", "K", "H"}, "ball", T, AS, 0.0);
     EXPECT_TRUE(r.has_belief);
     EXPECT_EQ(r.state_value, "L2")
         << "H never observed; hearsay fallback must return L2";

@@ -43,6 +43,9 @@ def _seed_multi_holder(db_path: str) -> None:
             " VALUES('ev-bob1','default','statement.written','BOB1','BOB1',"
             "900001,'ik-bob1','{\"stmt_id\":\"BOB1\",\"engram_ref_id\":\"eng-b1\"}',?)",
             (NOW,))
+        from ifc2_fixture import authorize
+        for sid, in conn.execute("SELECT id FROM statements").fetchall():
+            authorize(conn,sid,"default",["alice","bob"])
         conn.commit()
     finally:
         conn.close()
@@ -99,6 +102,9 @@ def _seed_partner_depth2_chain(db_path: str) -> None:
             " VALUES('ev-d2','default','statement.written','D2','D2',"
             "900001,'ik-d2','{\"stmt_id\":\"D2\",\"engram_ref_id\":\"eng-D2\"}',?)",
             (NOW,))
+        from ifc2_fixture import authorize
+        for sid, in conn.execute("SELECT id FROM statements").fetchall():
+            authorize(conn,sid,"default",["alice","bob"])
         conn.commit()
     finally:
         conn.close()
@@ -136,6 +142,9 @@ def _seed_partner_depth3_chain(db_path: str) -> None:
             " VALUES('ev-t3','default','statement.written','T3','T3',"
             "900001,'ik-t3','{\"stmt_id\":\"T3\",\"engram_ref_id\":\"eng-T3\"}',?)",
             (NOW,))
+        from ifc2_fixture import authorize
+        for sid, in conn.execute("SELECT id FROM statements").fetchall():
+            authorize(conn,sid,"default",["alice","bob"])
         conn.commit()
     finally:
         conn.close()

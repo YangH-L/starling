@@ -22,6 +22,8 @@ def test_working_set_has_reminder_after_tick(tmp_path):
     # 1) seed a COMMITS statement (raw sqlite3; commit+close BEFORE any C++ write)
     c = sqlite3.connect(db); c.execute("PRAGMA busy_timeout=30000")
     _seed_commit_stmt(c, "c1", "alice", "bob", "design doc")
+    from ifc2_fixture import authorize
+    authorize(c,"c1","default",["alice","bob"])
     c.commit(); c.close()
 
     # 2) create the commitment (ACTIVE) via the engine on the SAME adapter

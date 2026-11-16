@@ -22,7 +22,7 @@ def test_remember_then_tick_populates_about_me(tmp_path):
     fake = starling.make_stub_llm(default_response=_CANNED)
     mem = starling.Memory.open(str(tmp_path / "persona.db"), agent="self",
                                tenant_id="default", llm=fake)
-    mem.remember("I am deeply curious.", now="2026-07-01T00:00:00Z")
+    mem.remember("I am deeply curious.", interlocutor="other", now="2026-07-01T00:00:00Z")
     # Ticks drive replay consolidation → statement.derived → the persona tick
     # stage (after replay_idle) rebuilds self's PersonaContainer in the SAME tick.
     # Empirically verified: 1 tick consolidates; 30 is far more than enough.

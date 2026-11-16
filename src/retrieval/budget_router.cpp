@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <queue>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 namespace starling::retrieval {
@@ -71,4 +73,55 @@ std::vector<BudgetSelection> BudgetRouter::route_all(
     for(const auto& request:requests) out.push_back(route(request,alpha,hard_cap));
     return out;
 }
+BudgetSelection BudgetRouter::celf(const std::vector<SubmodularCandidate>& c,std::size_t budget,
+ vector::NormalizedVectorCache& cache,double lambda,std::size_t protected_bytes) {
+ if(!std::isfinite(lambda)||lambda<0||c.size()>200) throw std::invalid_argument("CELF requires <=200 candidates and finite nonnegative lambda");
+ const auto n=c.size();BudgetSelection out;out.budget=budget;
+ if(n==0||budget==0) return out;
+ std::vector<std::vector<double>> normalized;normalized.reserve(n);
+ std::vector<std::string> blobs;blobs.reserve(n);
+ for(const auto& candidate:c) {
+  if(!std::isfinite(candidate.relevance)||candidate.bytes==0||candidate.vector_blob.size()%sizeof(float)) throw std::invalid_argument("invalid CELF candidate");
+  auto values=vector::from_blob(candidate.vector_blob);
+  for(float value:values) if(!std::isfinite(value)) throw std::invalid_argument("nonfinite CELF embedding");
+  // Fixed signed feature hashing bounds the joint-pool dot cost at 32 dimensions.
+  // It defines the packing geometry; original retrieval embeddings are untouched.
+  if(values.size()>32) {
+   std::vector<float> reduced(32,0);
+   for(std::size_t k=0;k<values.size();++k) {
+    auto hash=(static_cast<std::uint64_t>(k)+0x9e3779b97f4a7c15ULL)*0xbf58476d1ce4e5b9ULL;
+    hash^=hash>>30U;
+    reduced[static_cast<std::size_t>(hash&31U)]+=(hash&32U)?values[k]:-values[k];
+   }
+   values=std::move(reduced);
+  }
+  blobs.push_back(vector::to_blob(values));
+  normalized.push_back(vector::normalized_doubles(values));
+ }
+ std::vector<double> sim(n*n),covered(n,0);
+ for(std::size_t i=0;i<n;++i) for(std::size_t j=0;j<=i;++j) {
+  const double s=(i==j)?1.0:std::clamp(cache.score(normalized[i],blobs[j]),0.0,1.0);
+  sim[i*n+j]=s>=.98?1:s;sim[j*n+i]=sim[i*n+j];
+ }
+ std::set<std::string> sessions;
+ auto gain=[&](std::size_t j) {
+  double value=sessions.contains(c[j].session)?0:.05;
+  for(std::size_t i=0;i<n;++i) value+=std::max(0.0,sim[i*n+j]-covered[i])*std::clamp(c[i].relevance,0.0,1.0);
+  return value;
+ };
+ struct Node {double density;std::size_t i,round;};
+ auto cmp=[&](const Node& a,const Node& b){if(a.density!=b.density) return a.density<b.density;if(c[a.i].id!=c[b.i].id) return c[a.i].id>c[b.i].id;return a.i>b.i;};
+ std::priority_queue<Node,std::vector<Node>,decltype(cmp)> heap(cmp);
+ for(std::size_t i=0;i<n;++i) heap.push({gain(i)/static_cast<double>(c[i].bytes),i,0});
+ while(!heap.empty()) {
+  auto node=heap.top();heap.pop();
+  if(c[node.i].bytes>budget-out.used_bytes) continue;
+  if(node.round!=out.selected.size()) {node.density=gain(node.i)/static_cast<double>(c[node.i].bytes);node.round=out.selected.size();heap.push(node);continue;}
+  if(node.density<=1e-12||(out.used_bytes>=protected_bytes&&node.density<lambda)) break;
+  out.selected.push_back(node.i);out.used_bytes+=c[node.i].bytes;sessions.insert(c[node.i].session);
+  for(std::size_t i=0;i<n;++i) covered[i]=std::max(covered[i],sim[i*n+node.i]);
+ }
+ return out;
+}
+
 }

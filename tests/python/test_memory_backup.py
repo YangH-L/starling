@@ -54,6 +54,7 @@ def _downgrade_to_0037(path):
     # 造一份"0038 之前的 Starling 写下的库":去掉 events 表与 0038 起的全部迁移记录
     # (0039 重建的也是 events,只删 38 会让表形与迁移记录对不上)。
     with sqlite3.connect(str(path)) as c:
+        c.execute("DROP TABLE engram_ifc_labels")
         c.execute("DROP TABLE left_state_supersedes")
         c.execute("DROP TABLE left_episode_gists")
         c.execute("ALTER TABLE replay_scheduler_state DROP COLUMN sample_cursor")

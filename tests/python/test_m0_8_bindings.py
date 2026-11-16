@@ -18,7 +18,7 @@ def adapter(tmp_path):
     return _core.SqliteAdapter.open(str(tmp_path / "m0_8.db"))
 
 
-def _seed_statement(adapter, stmt_id, tenant="default"):
+def _seed_statement(adapter, stmt_id, tenant="default",holder="alice",subject="bob"):
     with sqlite3.connect(str(adapter.db_path)) as conn:
         conn.execute(
             "INSERT INTO statements("
@@ -26,9 +26,9 @@ def _seed_statement(adapter, stmt_id, tenant="default"):
             "predicate,object_kind,object_value,canonical_object_hash,modality,"
             "polarity,confidence,observed_at,salience,affect_json,activation,"
             "last_accessed,provenance,created_at,updated_at) "
-            "VALUES(?,?,?,'first_person','cognizer','bob','knows','str','x',?,"
+            "VALUES(?,?,?,'first_person','cognizer',?,'knows','str','x',?,"
             "'believes','pos',0.9,?,0.5,'{}',0.0,?,'user_input',?,?)",
-            (stmt_id, tenant, "alice", f"h-{tenant}-{stmt_id}", NOW, NOW, NOW, NOW),
+            (stmt_id, tenant, holder, subject, f"h-{tenant}-{stmt_id}", NOW, NOW, NOW, NOW),
         )
 
 
@@ -194,6 +194,11 @@ class TestPersonaContainer:
             value="curious",
             confidence=0.9,
         )
+        _seed_statement(adapter,"s1",holder="holder-001",subject="holder-001")
+        with sqlite3.connect(str(adapter.db_path)) as conn:
+            conn.execute("UPDATE statements SET predicate='traits',object_value='curious',consolidation_state='consolidated' WHERE id='s1'")
+            from ifc2_fixture import authorize
+            authorize(conn,"s1","default",["holder-001"])
         pc.rebuild("default", "holder-001", [a], "2026-05-30T10:00:00Z")
         view = pc.read("default", "holder-001")
         assert view.dimensions == {"traits": "curious"}
