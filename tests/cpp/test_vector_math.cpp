@@ -22,3 +22,14 @@ TEST(VectorMath, NormalizeUnitLength) {
     EXPECT_NEAR(n[0], 0.6, 1e-6);
     EXPECT_NEAR(n[1], 0.8, 1e-6);
 }
+
+TEST(VectorMath, PreparedCacheMatchesLegacyCosineAndBlobChangesInvalidateByContent) {
+    NormalizedVectorCache cache;
+    const std::vector<float> q{3,-4,2},a{5,1,-7},b{1,8,2};
+    const auto prepared=normalized_doubles(q);
+    EXPECT_NEAR(cache.score(prepared,to_blob(a)),cosine(q,a),1e-12);
+    EXPECT_NEAR(cache.score(prepared,to_blob(b)),cosine(q,b),1e-12);
+    EXPECT_NEAR(cache.score(prepared,to_blob(a)),cosine(q,a),1e-12);
+    EXPECT_EQ(cache.score(prepared,to_blob({0,0,0})),0);
+    EXPECT_EQ(cache.score(prepared,to_blob({1,2})),0);
+}

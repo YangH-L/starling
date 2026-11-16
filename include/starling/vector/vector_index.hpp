@@ -1,5 +1,6 @@
 // include/starling/vector/vector_index.hpp
 #pragma once
+#include "starling/vector/vector_math.hpp"
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,6 +35,7 @@ public:
 
 // 后端 = statement_vectors.index_vector (BLOB) + 暴力 cosine。
 class SqliteBlobVectorIndex : public VectorIndex {
+    NormalizedVectorCache normalized_cache_;
 public:
     void insert(persistence::Connection&, std::string_view stmt_id,
                 std::string_view tenant_id, const std::vector<float>& vec) override;

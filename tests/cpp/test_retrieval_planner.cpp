@@ -3,6 +3,9 @@
 // 走真语义路径零网络。
 #include "starling/retrieval/retrieval_planner.hpp"
 #include "starling/memory/memory_ops.hpp"
+#include "starling/cognizer/knowledge_frontier.hpp"
+#include "starling/retrieval/state_chain.hpp"
+#include "starling/retrieval/episode_gist.hpp"
 
 #include "starling/embedding/embedding_adapter.hpp"
 #include "starling/persistence/migration_runner.hpp"
@@ -12,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdio>
+#include <sstream>
 #include <memory>
 #include <set>
 #include <string>
@@ -417,5 +421,107 @@ TEST(RetrievalPlanner, OptionalObservedAtUpperBoundKeepsLegacyDefault) {
         " VALUES('future-edge','default','past','future','supersedes',1.0,'2026','{}')",
         nullptr, nullptr, nullptr), SQLITE_OK);
     EXPECT_EQ(rig.planner.run(query).entries.size(), 1U);
+}
+
+TEST(RetrievalPlanner, M2ContextPackUsesSourceTimeAndSuppressesFutureState) {
+    for(bool plain:{false,true}) {
+    SCOPED_TRACE(plain?"plain_source":"framed_source");
+    Rig rig;
+    auto& conn=rig.a->connection();
+    insert_statement(conn,"m2old","cog-self","daily budget","has_value","$40");
+    insert_statement(conn,"m2new","cog-self","daily budget","has_value","$20");
+    conn.exec(R"SQL(
+      INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,
+        retention_mode,source_item_id,content_hash,payload_inline,created_at) VALUES
+        ('eng-m2old','default','test','test','test','test','audit_retain','m2old','a',
+         '@starling/source-turn-v3 {"text":"Daily budget is $40."}','2026-11-15'),
+        ('eng-m2new','default','test','test','test','test','audit_retain','m2new','b',
+         '@starling/source-turn-v3 {"text":"Daily budget is now $20."}','2026-11-15');
+      UPDATE statements SET evidence_json='[{"engram_ref":"eng-m2old"}]' WHERE id='m2old';
+      UPDATE statements SET evidence_json='[{"engram_id":"eng-m2new"}]' WHERE id='m2new';
+      INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,audience_json,
+        observed_at,provenance) VALUES
+        ('default','eng-m2old','c0','cog-self','s1','["cog-self"]','2024-01-01T00:00:00Z','source_time'),
+        ('default','eng-m2new','c0','cog-self','s2','["cog-self"]','2024-02-01T00:00:00Z','source_time');
+    )SQL");
+    if(plain) conn.exec("UPDATE engrams SET payload_inline='Daily budget changed from $40 to $20.'");
+    starling::cognizer::KnowledgeFrontier frontier(*rig.a);
+    frontier.record_presence_from_statement("default",{"cog-self"},"eng-m2old","2024-01-01T00:00:00Z",conn);
+    frontier.record_presence_from_statement("default",{"cog-self"},"eng-m2new","2024-02-01T00:00:00Z",conn);
+    auto q=rig.q(QueryIntent::HISTORY);
+    q.subject_id="daily budget";q.predicate="has_value";q.annotate_state_chains=true;
+    q.as_of_iso8601="2024-01-15T00:00:00Z";
+    auto early=rig.planner.run(q);
+    EXPECT_NE(early.context_pack.find("[CURRENT]"),std::string::npos);
+    EXPECT_EQ(early.context_pack.find("$20"),std::string::npos);
+    q.as_of_iso8601="2024-03-01T00:00:00Z";
+    auto late=rig.planner.run(q);
+    EXPECT_NE(late.context_pack.find("[SUPERSEDED valid_to=2024-02-01T00:00:00Z]"),std::string::npos);
+    EXPECT_NE(late.context_pack.find("[CURRENT]"),std::string::npos);
+    ASSERT_EQ(late.entries.size(),2U);
+    const auto observations=visible_slot_observations(*rig.a,late.entries.front().row,
+        "cog-self",q.as_of_iso8601);
+    ASSERT_EQ(observations.size(),2U);
+    for(const auto& o:observations) EXPECT_FALSE(o.source_text.empty());
+    project_state_chain(conn,observations);
+    project_state_chain(conn,observations);
+    sqlite3_stmt* check=nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(conn.raw(),"SELECT count(*) FROM left_state_supersedes",-1,&check,nullptr),SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(check),SQLITE_ROW);EXPECT_EQ(sqlite3_column_int(check,0),1);sqlite3_finalize(check);
+    ASSERT_EQ(sqlite3_prepare_v2(conn.raw(),"SELECT count(*) FROM statements WHERE consolidation_state='archived'",-1,&check,nullptr),SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(check),SQLITE_ROW);EXPECT_EQ(sqlite3_column_int(check,0),0);sqlite3_finalize(check);
+
+    }
+}
+
+
+TEST(RetrievalPlanner, M1IsolatedGistCanSupplyAuthorizedEvidenceWithoutRightRows) {
+    Rig rig;
+    auto& conn=rig.a->connection();
+    conn.exec(R"SQL(
+      INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,
+        retention_mode,source_item_id,content_hash,payload_inline,created_at)
+      VALUES('gist-source','default','test','test','test','test','audit_retain','gist-source','g','source','2024-01-01');
+    )SQL");
+    starling::cognizer::KnowledgeFrontier frontier(*rig.a);
+    frontier.record_presence_from_statement("default",{"cog-self"},"gist-source","2024-01-01",conn);
+    EpisodeGistStore store(*rig.a);
+    store.put({"gist","default","episode","An attempt remained an attempt.","2024-02-01",{"gist-source"},{"cog-self"}});
+    auto q=rig.q(QueryIntent::FACT_LOOKUP);
+    q.text="summarize the attempt";q.include_episode_gists=true;
+    auto result=rig.planner.run(q);
+    EXPECT_FALSE(result.abstained);
+    EXPECT_TRUE(result.entries.empty());
+    EXPECT_TRUE(result.source_entries.empty());
+    EXPECT_NE(result.context_pack.find("[EPISODE_GIST]"),std::string::npos);
+    EXPECT_EQ(result.receipt.sufficiency_status,Sufficiency::SUFFICIENT);
+    q.querier="outsider";
+    EXPECT_EQ(rig.planner.run(q).context_pack.find("[EPISODE_GIST]"),std::string::npos);
+}
+
+
+TEST(RetrievalPlanner, GistTopKAndQuarterBudgetAreHardLimits) {
+    Rig rig;auto& conn=rig.a->connection();
+    conn.exec("INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,retention_mode,source_item_id,content_hash,payload_inline,created_at) "
+              "VALUES('cap-source','default','test','test','test','test','audit_retain','cap-source','hash','Calibration is not completed.','2024-01-01')");
+    starling::cognizer::KnowledgeFrontier frontier(*rig.a);
+    frontier.record_presence_from_statement("default",{"cog-self"},"cap-source","2024-01-01",conn);
+    EpisodeGistStore store(*rig.a);
+    for(int i=0;i<30;++i) store.put({"g"+std::to_string(i),"default","episode",
+        "[PLANNED] calibration "+std::string(1000,'x'),"2024-02-01",{"cap-source"},{"cog-self"}});
+    EXPECT_THROW(store.put({"bad","default","episode","[COMPLETED] calibration","2024-02-01",{"cap-source"},{"cog-self"}}),std::invalid_argument);
+    auto q=rig.q(QueryIntent::FACT_LOOKUP);q.include_episode_gists=true;q.text="calibration";
+    q.gist_byte_cap=999999; // cannot bypass the absolute quarter cap
+    const auto result=rig.planner.run(q);
+    std::size_t bytes=0,count=0;
+    std::istringstream lines(result.context_pack);std::string line;
+    while(std::getline(lines,line)) if(line.starts_with("[EPISODE_GIST]")) {bytes+=line.size()+1;++count;}
+    EXPECT_GT(count,0U);EXPECT_LE(count,10U);EXPECT_LE(bytes,8000U);
+    q.gist_top_k=2;
+    const auto two=rig.planner.run(q);count=0;std::size_t at=0;
+    while((at=two.context_pack.find("[EPISODE_GIST]",at))!=std::string::npos) {++count;++at;}
+    EXPECT_EQ(count,2U);
+    q.gist_byte_cap=1;
+    EXPECT_EQ(rig.planner.run(q).context_pack.find("[EPISODE_GIST]"),std::string::npos);
 }
 }  // namespace starling::retrieval

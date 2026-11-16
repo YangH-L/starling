@@ -560,6 +560,7 @@ void exec_script(persistence::Connection& conn, const char* sql) {
 std::unique_ptr<persistence::SqliteAdapter> make_adapter_at_0038() {
     auto adapter = make_adapter();
     auto& conn = adapter->connection();
+    exec_script(conn, "DROP TABLE left_state_supersedes; DROP TABLE left_episode_gists; ALTER TABLE replay_scheduler_state DROP COLUMN sample_cursor;");
     exec_script(conn, "DROP TABLE events");
     exec_script(conn, kEvents0038Ddl);
     exec_script(conn, "DELETE FROM schema_migrations WHERE version >= 39");

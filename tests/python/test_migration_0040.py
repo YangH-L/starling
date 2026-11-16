@@ -119,7 +119,8 @@ def test_0040_adds_only_the_column_and_old_rows_read_blank(tmp_path):
 
     mem = _mem(db)                                        # 打开即迁移到最新
     mem.close()
-    assert _schema_version(db) == 40 == _core.latest_schema_version()
+    assert _schema_version(db) == _core.latest_schema_version()
+    assert _schema_version(db) >= 40
     after_info, after_indexes = _table_shape(db)
     # 只多了末尾一列:TEXT NOT NULL DEFAULT '',不在主键里;原有列、主键、索引都不变。
     assert after_info[:-1] == before_info
@@ -170,8 +171,13 @@ def test_digest_is_unchanged_across_0040(tmp_path):
     failing.close()
 
     with sqlite3.connect(str(db)) as conn:
+        # Undo 0041 before 0040 so the fixture is a real version-39 database.
+        assert _core.latest_schema_version() == 41
+        conn.execute("DROP TABLE left_state_supersedes")
+        conn.execute("DROP TABLE left_episode_gists")
+        conn.execute("ALTER TABLE replay_scheduler_state DROP COLUMN sample_cursor")
         conn.execute("ALTER TABLE events DROP COLUMN incarnation")
-        conn.execute("DELETE FROM schema_migrations WHERE version = 40")
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 40")
     conn.close()
     reference = tmp_path / "ref39.db"
     _library_at_39(reference)
@@ -185,7 +191,7 @@ def test_digest_is_unchanged_across_0040(tmp_path):
     mem = _mem(db)                                        # 迁到 40
     after = mem.digest()
     mem.close()
-    assert _schema_version(db) == 40
+    assert _schema_version(db) == _core.latest_schema_version()
     assert _rows(db, COLUMNS_39) == rows_before
     assert after == before == _read_only_digest(db)
     assert before != hashlib.sha256(b'{"events":[],"statement_vectors":[],"statements":[]}').hexdigest()

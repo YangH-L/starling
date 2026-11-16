@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <utility>
+#include <tuple>
 #include <ranges>
 #include <cstddef>
 #include <string>
@@ -159,6 +160,7 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
         }
     }
 
+    const auto normalized_query=normalized_doubles(query);
     std::vector<SourceVectorHit> hits;
     int rc = SQLITE_OK;
     while ((rc = sqlite3_step(handle.get())) == SQLITE_ROW) {
@@ -170,8 +172,8 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
 
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
         const auto* bytes = reinterpret_cast<const char*>(blob);
-        const std::vector<float> vec = from_blob(std::string(bytes, static_cast<std::size_t>(blob_bytes)));
-        if (vec.size() != query.size()) {
+        const std::string vector_blob(bytes,static_cast<std::size_t>(blob_bytes));
+        if (vector_blob.size() != query.size()*sizeof(float)) {
             continue;
         }
 
@@ -180,18 +182,19 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
         hit.clause_id = column_text(handle.get(), 1);
         hit.speaker = column_text(handle.get(), 2);
         hit.session_id = column_text(handle.get(), 3);
-        hit.score = cosine(query, vec);
+        hit.score = normalized_cache_.score(normalized_query,vector_blob);
         hits.push_back(std::move(hit));
     }
 
     if (rc != SQLITE_DONE) { throw make_sqlite_error(conn.raw(), "source search step"); }
 
-    std::ranges::sort(hits, [](const SourceVectorHit& lhs, const SourceVectorHit& rhs) {
-        return lhs.score > rhs.score;
-    });
-    if (std::cmp_greater(hits.size(), top_k)) {
-        hits.resize(static_cast<std::size_t>(top_k));
-    }
+    const auto count=std::min(hits.size(),static_cast<std::size_t>(top_k));
+    std::partial_sort(hits.begin(),hits.begin()+static_cast<std::ptrdiff_t>(count),hits.end(),
+        [](const SourceVectorHit& a,const SourceVectorHit& b) {
+            if(a.score!=b.score) return a.score>b.score;
+            return std::tie(a.engram_ref,a.clause_id)<std::tie(b.engram_ref,b.clause_id);
+        });
+    hits.resize(count);
     return hits;
 }
 

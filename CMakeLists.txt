@@ -114,6 +114,9 @@ target_sources(starling_core PRIVATE
     src/retrieval/semantic_retriever.cpp
     src/retrieval/affect_reranker.cpp
     src/retrieval/abstention.cpp
+    src/retrieval/budget_router.cpp
+    src/retrieval/episode_gist.cpp
+    src/retrieval/state_chain.cpp
     src/retrieval/context_pack.cpp
     src/retrieval/retrieval_planner.cpp
     src/retrieval/source_retriever.cpp
@@ -296,3 +299,8 @@ endif()
 add_executable(starling_zero_llm_bench EXCLUDE_FROM_ALL bench/zero_llm_read.cpp)
 target_link_libraries(starling_zero_llm_bench PRIVATE starling_core)
 target_compile_options(starling_zero_llm_bench PRIVATE ${STARLING_WARNING_FLAGS})
+option(STARLING_BUILD_M123_EVAL "Build offline M1/M2/M3 evaluator" OFF)
+if(STARLING_BUILD_M123_EVAL)
+    add_executable(starling_m123_offline bench/m123_offline.cpp)
+    target_link_libraries(starling_m123_offline PRIVATE starling_core)
+endif()

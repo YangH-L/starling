@@ -559,4 +559,26 @@ TEST(PlannerSourceLane, PayloadLookupIsOncePerEngramPerQueryAndNeverCrossQuery) 
     for (const auto& entry : erased.source_entries) EXPECT_EQ(entry.engram_ref, "engram-b");
     sqlite3_trace_v2(conn.raw(), 0, nullptr, nullptr);
 }
+
+TEST(PlannerSourceLane, OnlineRouterReleasesCandidateAndByteLimits) {
+    Rig rig;auto& conn=rig.adapter->connection();
+    std::vector<Turn> turns;
+    for(int i=0;i<40;++i) turns.push_back({"alice","alpha "+std::to_string(i)+" "+std::string(1000,'z')});
+    seed_engram(conn,"router-source",turns);
+    const auto query_embedding=rig.embedder.embed("alpha").vector;
+    embed_engram(conn,rig.source_index,"router-source",query_embedding);
+    cognizer::KnowledgeFrontier frontier(*rig.adapter);
+    frontier.record_presence_from_statement("default",{"cog-self"},"router-source","2026-01-01T00:00:00Z",conn);
+    auto q=rig.query();q.text="alpha";auto lane=rig.deps();
+    lane.k_source=30;lane.k_max=40;lane.chunk_byte_budget=32000;
+    q.source_lane=lane;const auto baseline=rig.planner.run(q);
+    EXPECT_LE(baseline.source_entries.size(),30U);
+    lane.budget_router_enabled=true;lane.budget_router_alpha=100000;
+    lane.budget_router_hard_cap=64000;q.source_lane=lane;
+    const auto routed=rig.planner.run(q);
+    EXPECT_EQ(routed.receipt.source_candidates,40);
+    EXPECT_GT(routed.source_entries.size(),30U);
+    EXPECT_LE(routed.context_pack.size(),64000U);
+    EXPECT_TRUE(routed.receipt.source_degraded_reason.empty());
+}
 }  // namespace starling::retrieval

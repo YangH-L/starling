@@ -56,6 +56,11 @@ ContextPackLabel classify(const StatementRow& row, const PackContext& ctx);
 
 // "[LABEL] subject predicate object (conf 0.93, holder Alice)"
 std::string render_line(const StatementRow& row, ContextPackLabel label);
+// State-chain rendering preserves the existing epistemic label alongside the
+// temporal state. A future observation is not rendered before its source time.
+std::string render_state_line(const StatementRow& row, ContextPackLabel label,
+                              std::string_view superseded_at, std::string_view as_of);
+
 // 整包渲染;abstention_reason 非空时输出单行 "[ABSTAIN] 无可靠记忆(reason)"。
 std::string render_pack(const std::vector<PackEntry>& entries,
                         std::string_view abstention_reason);

@@ -20,6 +20,8 @@
 #include <format>
 #include <iterator>
 #include <map>
+#include <cmath>
+#include <limits>
 #include <optional>
 #include <random>
 #include <set>
@@ -162,70 +164,103 @@ std::vector<StmtRow> sample_consolidated(sqlite3* db_handle, int limit) {
     return rows;
 }
 
-std::vector<StmtRow> sample_volatile(sqlite3* db, int limit, std::string_view now_iso) {
+std::vector<StmtRow> sample_volatile(sqlite3* db, int limit, std::string_view now_iso,
+                                      const ReplaySamplingConfig& config) {
+    // Bucket the whole eligible history BEFORE filtering volatile. op_compress
+    // removes candidates but must not move the decile boundaries each round.
     const char* sql =
-        "SELECT id, holder_id, tenant_id, salience, last_replayed, "
-        "       affect_json, provenance, replay_count, derived_depth "
-        "FROM statements "
-        "WHERE consolidation_state='volatile' "
-        "  AND provenance IN ('user_input','tom_inferred') "
-        "LIMIT 200";  // over-fetch then weight-sort
-    sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)
-        return {};
+        "WITH history AS (SELECT *, NTILE(?1) OVER (ORDER BY rowid) AS decile "
+        "FROM statements WHERE provenance IN ('user_input','tom_inferred')) "
+        "SELECT id,holder_id,tenant_id,salience,last_replayed,affect_json,"
+        "provenance,replay_count,derived_depth,decile,subject_id,predicate,object_value "
+        "FROM history WHERE consolidation_state='volatile'";
+    sqlite3_stmt* raw=nullptr;
+    if(sqlite3_prepare_v2(db,sql,-1,&raw,nullptr)!=SQLITE_OK)
+        throw make_sqlite_error(db,"replay bucket prepare");
     StmtHandle h(raw);
-
+    sqlite3_bind_int(raw,1,config.time_buckets);
     std::vector<StmtRow> rows;
-    SamplerConfig cfg;
-    while (sqlite3_step(h.get()) == SQLITE_ROW) {
+    std::vector<int> buckets;
+    std::vector<std::set<std::string>> terms;
+    std::map<std::pair<std::string,std::string>,std::size_t> df;
+    std::map<std::string,std::size_t> tenant_size;
+    int rc=SQLITE_OK;
+    while((rc=sqlite3_step(raw))==SQLITE_ROW) {
         StmtRow r;
-        r.id    = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
-        r.holder_id = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 1));
-        r.tenant_id = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 2));
-        r.salience  = sqlite3_column_double(h.get(), 3);
-        const auto* lr = sqlite3_column_text(h.get(), 4);
-        if (lr) r.last_replayed = reinterpret_cast<const char*>(lr);
-        // P2.c: affect_json → AffectVector → 优先级重放权重 (spec §8)
-        // 高 affect 用 salience() 覆盖 column salience,arousal 喂 sample_weight
-        // 的 (1 + arousal_bonus·affect_arousal) 乘子;空/{} 时保留 column 行为。
-        const auto* aj = sqlite3_column_text(h.get(), 5);
-        const std::string affect_json_str = aj ? reinterpret_cast<const char*>(aj) : "";
-        if (!affect_json_str.empty() && affect_json_str != "{}") {
-            const affect::AffectVector av = affect::parse_affect_json(affect_json_str);
-            r.salience       = affect::salience(av);  // 覆盖 column salience
-            r.affect_arousal = av.arousal;
-        } else {
-            r.affect_arousal = 0.0;  // 保留 column salience + arousal=0(原行为)
+        r.id=col_text(raw,0);r.holder_id=col_text(raw,1);r.tenant_id=col_text(raw,2);
+        r.salience=sqlite3_column_double(raw,3);r.last_replayed=col_text(raw,4);
+        const auto av=affect::parse_affect_json(col_text(raw,5));
+        r.salience=std::max(r.salience,affect::salience(av));
+        r.affect_arousal=av.arousal;r.provenance=col_text(raw,6);
+        r.replay_count=sqlite3_column_int64(raw,7);r.derived_depth=sqlite3_column_int(raw,8);
+        buckets.push_back(sqlite3_column_int(raw,9)-1);
+        std::set<std::string> words;
+        std::string token;
+        const auto text=col_text(raw,10)+" "+col_text(raw,11)+" "+col_text(raw,12);
+        for(unsigned char c:text) {
+            if(c>=128 || (c>='a'&&c<='z') || (c>='0'&&c<='9') || (c>='A'&&c<='Z')) {
+                token+=static_cast<char>(c>='A'&&c<='Z'?c+32:c);
+            } else if(!token.empty()) {words.insert(token);token.clear();}
         }
-        r.provenance  = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 6));
-        r.replay_count = sqlite3_column_int64(h.get(), 7);
-        r.derived_depth = sqlite3_column_int(h.get(), 8);
-        rows.push_back(std::move(r));
+        if(!token.empty()) words.insert(token);
+        for(const auto& word:words) ++df[{r.tenant_id,word}];
+        ++tenant_size[r.tenant_id];
+        terms.push_back(std::move(words)); rows.push_back(std::move(r));
     }
-
-    // Weight-sort descending, take top `limit` with weight > 0
-    std::vector<std::pair<double, std::size_t>> weighted;
-    for (std::size_t i = 0; i < rows.size(); ++i) {
+    if(rc!=SQLITE_DONE) throw make_sqlite_error(db,"replay bucket step");
+    sqlite3_stmt* state_raw=nullptr;
+    if(sqlite3_prepare_v2(db,"SELECT sample_cursor FROM replay_scheduler_state WHERE id=1",-1,&state_raw,nullptr)!=SQLITE_OK)
+        throw make_sqlite_error(db,"replay cursor prepare");
+    StmtHandle state(state_raw);
+    if(sqlite3_step(state_raw)!=SQLITE_ROW) throw make_sqlite_error(db,"replay cursor missing");
+    const auto serial=sqlite3_column_int64(state_raw,0);
+    int cursor=static_cast<int>(serial%config.time_buckets);
+    std::mt19937_64 rng(config.seed+static_cast<std::uint64_t>(serial));
+    std::uniform_real_distribution<double> uniform(std::numeric_limits<double>::min(),1.0);
+    std::vector<std::vector<std::pair<double,std::size_t>>> queues(
+        static_cast<std::size_t>(config.time_buckets));
+    SamplerConfig cfg;
+    cfg.w_min=0.000001;
+    for(std::size_t i=0;i<rows.size();++i) {
+        double novelty=0;
+        for(const auto& word:terms[i])
+            novelty+=std::log1p(static_cast<double>(tenant_size[rows[i].tenant_id])
+                /static_cast<double>(df.at({rows[i].tenant_id,word})));
+        if(!terms[i].empty()) novelty/=static_cast<double>(terms[i].size());
         SamplerInputs in;
-        in.salience          = rows[i].salience;
-        in.last_replayed_iso = rows[i].last_replayed;
-        in.has_conflict      = false;
-        in.affect_arousal    = rows[i].affect_arousal;
-        in.goal_relevant     = false;
-        in.provenance        = rows[i].provenance;
-        in.replay_count      = rows[i].replay_count;
-        in.derived_depth     = rows[i].derived_depth;
-        const double w = sample_weight(in, cfg, now_iso);
-        if (w > 0.0) weighted.emplace_back(w, i);
+        // A nonzero floor plus lexical surprise prevents the observed constant
+        // affect/salience data from collapsing priority to rowid order.
+        in.salience=0.05+std::clamp(rows[i].salience,0.0,1.0)+0.2*novelty;
+        in.last_replayed_iso=rows[i].last_replayed;
+        in.affect_arousal=rows[i].affect_arousal;in.provenance=rows[i].provenance;
+        in.replay_count=rows[i].replay_count;in.derived_depth=rows[i].derived_depth;
+        const double w=sample_weight(in,cfg,now_iso);
+        if(!std::isfinite(w)||w<=0) continue;
+        const double key=-std::log(uniform(rng))/(config.priority_weighting?w:1.0);
+        queues[static_cast<std::size_t>(buckets[i])].emplace_back(key,i);
     }
-    std::sort(weighted.begin(), weighted.end(),
-              [](const auto& a, const auto& b){ return a.first > b.first; });
-
+    for(auto& q:queues)
+        std::sort(q.begin(),q.end(),[](const auto& a,const auto& b){return a>b;});
     std::vector<StmtRow> out;
-    const std::size_t take = static_cast<std::size_t>(limit);
-    for (std::size_t i = 0; i < weighted.size() && i < take; ++i) {
-        out.push_back(rows[weighted[i].second]);
+    int empty=0;
+    while(out.size()<static_cast<std::size_t>(limit) && empty<config.time_buckets) {
+        auto& q=queues[static_cast<std::size_t>(cursor)];
+        if(!q.empty()) {
+            out.push_back(rows[q.back().second]);q.pop_back();empty=0;
+        } else ++empty;
+        cursor=(cursor+1)%config.time_buckets;
     }
+    // Store the actual next cursor, including skipped empty buckets; the epoch
+    // also changes the reproducible random stream across rounds/restarts.
+    const auto next=serial+static_cast<sqlite3_int64>(out.size())+config.time_buckets
+        +((cursor-static_cast<int>((serial+static_cast<sqlite3_int64>(out.size()))%config.time_buckets)
+           +config.time_buckets)%config.time_buckets);
+    sqlite3_stmt* update_raw=nullptr;
+    if(sqlite3_prepare_v2(db,"UPDATE replay_scheduler_state SET sample_cursor=? WHERE id=1",-1,&update_raw,nullptr)!=SQLITE_OK)
+        throw make_sqlite_error(db,"replay cursor update prepare");
+    StmtHandle update(update_raw);
+    sqlite3_bind_int64(update_raw,1,next);
+    if(sqlite3_step(update_raw)!=SQLITE_DONE) throw make_sqlite_error(db,"replay cursor update");
     return out;
 }
 
@@ -405,8 +440,9 @@ ReplayStats do_compress_and_emit(
 
 }  // namespace
 
-ReplayScheduler::ReplayScheduler(persistence::SqliteAdapter& adapter)
-    : adapter_(adapter) {
+ReplayScheduler::ReplayScheduler(persistence::SqliteAdapter& adapter, ReplaySamplingConfig config)
+    : adapter_(adapter), sampling_config_(config) {
+    if(config.time_buckets<1 || config.time_buckets>100) throw std::invalid_argument("invalid replay bucket count");
     (void)adapter_;  // held for future use (background-thread mode, M0.9+)
 }
 
@@ -622,6 +658,11 @@ int ReplayScheduler::run_decay(persistence::Connection& conn,
     return archived;
 }
 
+ReplayStats ReplayScheduler::run_batch(persistence::Connection& conn, int limit, std::string_view now_iso) {
+    if(limit<1 || limit>10000) throw std::invalid_argument("invalid replay batch size");
+    return do_compress_and_emit(conn, sample_volatile(conn.raw(),limit,now_iso,sampling_config_),"idle",now_iso);
+}
+
 ReplayStats ReplayScheduler::tick_online(persistence::Connection& conn,
                                           std::string_view now_iso) {
     sqlite3* db = conn.raw();
@@ -665,7 +706,7 @@ ReplayStats ReplayScheduler::tick_online(persistence::Connection& conn,
     }
 
     // Sample 1-3 volatile stmts
-    auto rows = sample_volatile(db, 3, now_iso);
+    auto rows = sample_volatile(db, 3, now_iso, sampling_config_);
     return do_compress_and_emit(conn, rows, "online", now_iso);
 }
 
@@ -674,7 +715,7 @@ ReplayStats ReplayScheduler::run_idle(persistence::Connection& conn,
                                        extractor::LLMAdapter* gist_llm,
                                        const GistThresholds& gist_cfg) {
     sqlite3* db = conn.raw();
-    auto rows = sample_volatile(db, 30, now_iso);
+    auto rows = sample_volatile(db, 30, now_iso, sampling_config_);
 
     // Update scheduler state
     {
@@ -713,7 +754,7 @@ ReplayStats ReplayScheduler::run_sleep(persistence::Connection& conn,
                                         extractor::LLMAdapter* gist_llm,
                                         const GistThresholds& gist_cfg) {
     sqlite3* db = conn.raw();
-    auto rows = sample_volatile(db, 200, now_iso);
+    auto rows = sample_volatile(db, 200, now_iso, sampling_config_);
 
     // Update scheduler state
     {

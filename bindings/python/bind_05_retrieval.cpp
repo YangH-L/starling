@@ -384,6 +384,11 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readonly("model",             &starling::retrieval::SourceLaneDeps::model)
         .def_readonly("tau_source",        &starling::retrieval::SourceLaneDeps::tau_source)
         .def_readonly("k_max",             &starling::retrieval::SourceLaneDeps::k_max)
+        .def_readwrite("budget_router_enabled", &starling::retrieval::SourceLaneDeps::budget_router_enabled)
+        .def_readwrite("budget_router_alpha", &starling::retrieval::SourceLaneDeps::budget_router_alpha)
+        .def_readwrite("budget_router_b_min", &starling::retrieval::SourceLaneDeps::budget_router_b_min)
+        .def_readwrite("budget_router_b_max", &starling::retrieval::SourceLaneDeps::budget_router_b_max)
+        .def_readwrite("budget_router_hard_cap", &starling::retrieval::SourceLaneDeps::budget_router_hard_cap)
         .def_readonly("chunk_byte_budget", &starling::retrieval::SourceLaneDeps::chunk_byte_budget)
         .def_readonly("k_source",          &starling::retrieval::SourceLaneDeps::k_source);
 
@@ -399,6 +404,10 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readwrite("target",        &starling::retrieval::PlannerQuery::target)
         .def_readwrite("as_of_iso8601", &starling::retrieval::PlannerQuery::as_of_iso8601)
         .def_readwrite("bound_statements_by_as_of", &starling::retrieval::PlannerQuery::bound_statements_by_as_of)
+        .def_readwrite("include_episode_gists", &starling::retrieval::PlannerQuery::include_episode_gists)
+        .def_readwrite("gist_top_k", &starling::retrieval::PlannerQuery::gist_top_k)
+        .def_readwrite("gist_byte_cap", &starling::retrieval::PlannerQuery::gist_byte_cap)
+        .def_readwrite("annotate_state_chains", &starling::retrieval::PlannerQuery::annotate_state_chains)
         .def_readwrite("k",             &starling::retrieval::PlannerQuery::k)
         .def_readwrite("trace_id",      &starling::retrieval::PlannerQuery::trace_id)
         .def_readwrite("query_id",      &starling::retrieval::PlannerQuery::query_id)

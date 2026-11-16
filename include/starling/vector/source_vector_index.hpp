@@ -9,6 +9,7 @@
 // speaker/session_id/observed_at 等权威元数据在 source_unit_meta。检索因此是一次
 // JOIN，而不是从单表取。
 #pragma once
+#include "starling/vector/vector_math.hpp"
 
 #include "starling/persistence/connection.hpp"
 
@@ -85,6 +86,7 @@ public:
 // SQLite 后端：全量扫描 + 排序。与 SqliteBlobVectorIndex 同构，是已知的
 // 扩展性上限——延迟随 unit 数线性增长，验收时必须记录曲线（§5.2）。
 class SqliteSourceVectorIndex : public SourceVectorIndex {
+    NormalizedVectorCache normalized_cache_;
 public:
     void upsert(persistence::Connection& conn, const SourceUnitKey& key,
                 const SourceUnitMeta& meta, const std::vector<float>& vec,

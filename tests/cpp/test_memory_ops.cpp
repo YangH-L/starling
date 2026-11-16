@@ -983,3 +983,38 @@ TEST(BackupTo, CopyOfCopyIsStable) {
 }
 
 }  // namespace starling::memoryops
+
+namespace starling::memoryops {
+TEST(ClearTenant, RemovesLeftGistsAndStateEdgesWithoutTouchingOtherTenant) {
+    auto adapter=make_adapter();
+    extractor::FakeLLMAdapter llm;
+    const char* second=R"JSON([{"holder":"self","holder_perspective":"FIRST_PERSON","subject":"Bob","predicate":"responsible_for","object":"billing","modality":"BELIEVES","polarity":"POS","nesting_depth":0}])JSON";
+    for(const std::string tenant:{"default","other"}) {
+        llm.set_default_response(extractor::LLMResponse{.raw_xml=kCannedJson,.ok=true});
+        const auto old=remember(*adapter,llm,"",tenant_params(tenant,"Bob owns auth"));
+        llm.set_default_response(extractor::LLMResponse{.raw_xml=second,.ok=true});
+        const auto newer=remember(*adapter,llm,"",tenant_params(tenant,"Bob owns billing"));
+        ASSERT_EQ(old.statement_ids.size(),1U);ASSERT_EQ(newer.statement_ids.size(),1U);
+        persistence::Stmt gist(adapter->connection().raw(),R"SQL(
+            INSERT INTO left_episode_gists(tenant_id,id,episode_id,text,source_engrams,visible_to,created_at)
+            VALUES(?1,'g','episode','fixture',?2,'["cog-self"]','2026-06-11T10:00:00Z')
+        )SQL");
+        const auto sources=std::string("[\"")+old.engram_ref+"\"]";
+        gist.bind(tenant,sources);gist.step_done();
+        persistence::Stmt edge(adapter->connection().raw(),R"SQL(
+            INSERT INTO left_state_supersedes(tenant_id,newer_id,older_id,effective_at,slot_dimension)
+            VALUES(?1,?2,?3,'2026-06-11T10:00:00Z','fixture')
+        )SQL");
+        edge.bind(tenant,newer.statement_ids.front(),old.statement_ids.front());edge.step_done();
+    }
+    const auto out=clear_tenant(*adapter,"default");
+    EXPECT_EQ(out.deleted.at("left_episode_gists"),1);
+    EXPECT_EQ(out.deleted.at("left_state_supersedes"),1);
+    for(const std::string table:{"left_episode_gists","left_state_supersedes"}) {
+        EXPECT_EQ(count_rows(adapter->connection(),"SELECT COUNT(*) FROM "+table+" WHERE tenant_id='default'"),0);
+        EXPECT_EQ(count_rows(adapter->connection(),"SELECT COUNT(*) FROM "+table+" WHERE tenant_id='other'"),1);
+    }
+    persistence::Stmt fk(adapter->connection().raw(),"PRAGMA foreign_key_check");
+    EXPECT_FALSE(fk.step_row());
+}
+}

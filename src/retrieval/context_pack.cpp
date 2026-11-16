@@ -2,6 +2,7 @@
 #include "starling/retrieval/claim_evidence.hpp"
 
 #include <sstream>
+#include "starling/retrieval/state_chain.hpp"
 
 namespace starling::retrieval {
 
@@ -105,6 +106,12 @@ std::string render_line(const StatementRow& row, ContextPackLabel label) {
         }
     }
     return os.str();
+}
+
+std::string render_state_line(const StatementRow& row, ContextPackLabel label,
+                              std::string_view superseded_at, std::string_view as_of) {
+    const auto marker=state_marker(row.observed_at,superseded_at,as_of);
+    return marker.empty()?std::string():marker+" "+render_line(row,label);
 }
 
 std::string render_pack(const std::vector<PackEntry>& entries,

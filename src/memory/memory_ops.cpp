@@ -880,6 +880,9 @@ ClearTenantOutcome clear_tenant(persistence::SqliteAdapter& adapter,
     // idempotency_inbox 无租户列,按本租户事件的幂等键删,故须排在 bus_events 之前。
     // 新增租户作用域表必须加进来——ClearTenant.CoversEveryTenantScopedTable 会拦。
     static constexpr std::array kSteps{
+        // 0039: left-brain derived data must leave with its tenant, before parent statements.
+        Step{.table = "left_state_supersedes", .sql = "DELETE FROM left_state_supersedes WHERE tenant_id=?1"},
+        Step{.table = "left_episode_gists", .sql = "DELETE FROM left_episode_gists WHERE tenant_id=?1"},
         Step{.table = "episodic_events", .sql = "DELETE FROM episodic_events WHERE tenant_id=?1"},
         Step{.table = "source_documents", .sql = "DELETE FROM source_documents WHERE tenant_id=?1"},
         // 0038:写入收据。engram_ref 只是文本列,无外键,排在哪里都不影响删除顺序。

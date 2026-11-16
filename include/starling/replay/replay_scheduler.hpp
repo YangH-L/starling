@@ -3,6 +3,7 @@
 #include "starling/replay/consolidation_ops.hpp"
 #include "starling/replay/gist_clustering.hpp"   // GistThresholds (K/T/min_confidence)
 #include <compare>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,9 +28,18 @@ struct DecayCandidate {
     auto operator<=>(const DecayCandidate&) const = default;
 };
 
+struct ReplaySamplingConfig {
+    int time_buckets=10;
+    bool priority_weighting=true;
+    std::uint64_t seed=20261115;
+};
+
 class ReplayScheduler {
 public:
-    explicit ReplayScheduler(persistence::SqliteAdapter& adapter);
+    explicit ReplayScheduler(persistence::SqliteAdapter& adapter, ReplaySamplingConfig config={});
+
+    // Deterministic zero-LLM bounded batch, also used by offline evaluation.
+    ReplayStats run_batch(persistence::Connection& conn, int limit, std::string_view now_iso);
 
     // Online: SubscriberPump 调用. online_trigger_counter+1; 达 N=3 跑采样窗口(批1-3).
     ReplayStats tick_online(persistence::Connection& conn, std::string_view now_iso);
@@ -58,6 +68,7 @@ public:
 
 private:
     persistence::SqliteAdapter& adapter_;
+    ReplaySamplingConfig sampling_config_;
     static constexpr int kOnlineTrigger=3;
     static constexpr int kMaxConsolidationAttempts=5;
     static constexpr int kVolatileTtlDays=7;

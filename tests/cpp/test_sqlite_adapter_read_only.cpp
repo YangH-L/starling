@@ -100,11 +100,11 @@ int make_library(const fs::path& db, bool schema_behind) {
     if (schema_behind) {
         // 下面撤销的是 0040 的形状。将来再加迁移时这里要跟着改，否则造出的库形状与记录的版本对不上，测试却照样绿
         // （C2 审查 M2）：最新迁移不是 40 就直接失败。
-        if (max_applied_version(writer->connection()) != 40) {
-            throw std::logic_error("make_library undoes migration 0040 only; update it for the newest migration");
+        if (max_applied_version(writer->connection()) != 41) {
+            throw std::logic_error("make_library undoes migration 0041 only; update it for the newest migration");
         }
         drop_newest_migration_row(writer->connection());
-        writer->connection().exec("ALTER TABLE events DROP COLUMN incarnation");
+        writer->connection().exec("DROP TABLE left_state_supersedes; DROP TABLE left_episode_gists; ALTER TABLE replay_scheduler_state DROP COLUMN sample_cursor;");
     }
     const int version = max_applied_version(writer->connection());
     writer->close();
