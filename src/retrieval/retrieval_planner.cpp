@@ -155,10 +155,11 @@ void validate_source_lane(const SourceLaneDeps& deps) {
             "source lane: tau_source must be calibrated (> 0) before enabling");
     }
     if(deps.budget_router_enabled) {
-        if(!std::isfinite(deps.budget_router_alpha)||deps.budget_router_alpha<0
-            ||deps.budget_router_hard_cap<deps.budget_router_b_min
-            ||deps.budget_router_b_max>16U*1024U*1024U)
+        if (!std::isfinite(deps.budget_router_alpha) || deps.budget_router_alpha < 0 ||
+            deps.budget_router_hard_cap < deps.budget_router_b_min ||
+            deps.budget_router_b_max > std::size_t{16} * 1024U * 1024U) {
             throw std::invalid_argument("source lane: invalid online router parameters");
+        }
         (void)BudgetRouter({deps.budget_router_b_min,deps.budget_router_b_max});
     }
     if (deps.k_max <= 0 || deps.chunk_byte_budget <= 0) {
@@ -741,20 +742,36 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     // in the same tenant/holder/slot and never mutates right-brain statements.
     std::map<std::string,std::vector<SlotObservation>> state_observations;
     auto statement_line = [&](const StatementRow& row, ContextPackLabel label) {
-        if(!q.annotate_state_chains) return render_line(row,label);
+        if (!q.annotate_state_chains) {
+            return render_line(row, label);
+        }
         const auto key=nlohmann::json::array({row.tenant_id,row.holder_id,row.subject_id,row.predicate}).dump();
-        auto it=state_observations.find(key);
-        if(it==state_observations.end())
-            it=state_observations.emplace(key,visible_slot_observations(
-                adapter_,row,perspective,q.as_of_iso8601)).first;
-        if(std::none_of(it->second.begin(),it->second.end(),[&](const auto& o){return o.id==row.id;})) return std::string();
-        if(!type_slot(it->second).functional) return render_line(row,label);
+        auto slot_entries = state_observations.find(key);
+        if (slot_entries == state_observations.end()) {
+            slot_entries = state_observations
+                               .emplace(key, visible_slot_observations(adapter_, row, perspective,
+                                                                       q.as_of_iso8601))
+                               .first;
+        }
+        if (std::none_of(slot_entries->second.begin(), slot_entries->second.end(),
+                         [&](const auto& observation) { return observation.id == row.id; })) {
+            return std::string();
+        }
+        if (!type_slot(slot_entries->second).functional) {
+            return render_line(row, label);
+        }
         std::string superseded;
-        for(const auto& edge:build_state_chain(it->second))
-            if(edge.older_id==row.id && (superseded.empty()||edge.effective_at<superseded))
+        for (const auto& edge : build_state_chain(slot_entries->second)) {
+            if (edge.older_id == row.id && (superseded.empty() || edge.effective_at < superseded)) {
                 superseded=edge.effective_at;
+            }
+        }
         auto source_row=row;
-        for(const auto& o:it->second) if(o.id==row.id) source_row.observed_at=o.observed_at;
+        for (const auto& observation : slot_entries->second) {
+            if (observation.id == row.id) {
+                source_row.observed_at = observation.observed_at;
+            }
+        }
         return render_state_line(source_row,label,superseded,q.as_of_iso8601);
     };
     std::size_t source_byte_budget=q.source_lane
@@ -762,10 +779,17 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     if(q.source_lane && q.source_lane->budget_router_enabled) {
         BudgetRequest request;
         request.question=q.text;
-        for(const auto& cand:cands) request.fixed_bytes+=statement_line(
-            cand.row,classify_with_provenance(cand.row,pctx,provenance_by_id.at(cand.row.id))).size()+1;
-        for(const auto& source:source_hits) request.candidates.push_back(
-            {source.score,source.session_id,render_source_line(source).size()+1});
+        for (const auto& cand : cands) {
+            request.fixed_bytes +=
+                statement_line(cand.row, classify_with_provenance(cand.row, pctx,
+                                                                  provenance_by_id.at(cand.row.id)))
+                    .size() +
+                1;
+        }
+        for (const auto& source : source_hits) {
+            request.candidates.push_back(
+                {source.score, source.session_id, render_source_line(source).size() + 1});
+        }
         const auto routed=BudgetRouter({q.source_lane->budget_router_b_min,q.source_lane->budget_router_b_max}).route(
             request,q.source_lane->budget_router_alpha,q.source_lane->budget_router_hard_cap);
         source_byte_budget=routed.budget;
@@ -808,9 +832,15 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         && renderable_source_evidence;
 
     std::size_t statement_cost=0;
-    if(!episode_gists.empty()) for(const auto& cand:cands) {
-        const auto line=statement_line(cand.row,classify_with_provenance(cand.row,pctx,provenance_by_id.at(cand.row.id)));
-        if(!line.empty()) statement_cost+=line.size()+1;
+    if (!episode_gists.empty()) {
+        for (const auto& cand : cands) {
+            const auto line = statement_line(
+                cand.row,
+                classify_with_provenance(cand.row, pctx, provenance_by_id.at(cand.row.id)));
+            if (!line.empty()) {
+                statement_cost += line.size() + 1;
+            }
+        }
     }
     const bool gist_is_evidence=!episode_gists.empty() && statement_cost<=source_byte_budget
         && std::any_of(episode_gists.begin(),episode_gists.end(),[&](const auto& gist){
@@ -852,7 +882,9 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         const auto label = classify_with_provenance(
             cand.row, pctx, provenance_by_id.at(cand.row.id));
         auto line=statement_line(cand.row,label);
-        if(line.empty()) continue;
+        if (line.empty()) {
+            continue;
+        }
         entries.push_back(PackEntry{.label = label,
                                     .statement_id = cand.row.id,
                                     .line = std::move(line),});
@@ -868,12 +900,17 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     std::size_t gist_selected=0;
     if(!episode_gists.empty()) {
         std::size_t used=0;
-        for(const auto& entry:entries) used+=entry.line.size()+1;
+        for (const auto& entry : entries) {
+            used += entry.line.size() + 1;
+        }
         std::size_t gist_used=0;
         for(const auto& gist:episode_gists) {
             auto line=render_episode_gist(gist);
             const auto cost=line.size()+1;
-            if(cost>gist_cap-gist_used || used>source_byte_budget || cost>source_byte_budget-used) continue;
+            if (cost > gist_cap - gist_used || used > source_byte_budget ||
+                cost > source_byte_budget - used) {
+                continue;
+            }
             used+=cost;gist_used+=cost;
             entries.push_back({ContextPackLabel::SOURCE,gist.id,std::move(line)});
             ++gist_selected;

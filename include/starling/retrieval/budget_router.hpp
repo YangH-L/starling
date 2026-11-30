@@ -25,12 +25,13 @@ public:
     explicit BudgetRouter(BudgetRouterConfig config={});
     static BudgetFeatures features(const BudgetRequest& request);
     static BudgetSelection first_fit(const BudgetRequest& request, std::size_t budget);
-    BudgetSelection route(const BudgetRequest& request, double alpha, std::size_t hard_cap) const;
+    [[nodiscard]] BudgetSelection route(const BudgetRequest& request, double alpha,
+                                        std::size_t hard_cap) const;
     // Convenience map of independent online decisions with caller-frozen parameters.
-    std::vector<BudgetSelection> route_all(const std::vector<BudgetRequest>& requests,
-                                          double alpha, std::size_t hard_cap) const;
+    [[nodiscard]] std::vector<BudgetSelection> route_all(const std::vector<BudgetRequest>& requests,
+                                                         double alpha, std::size_t hard_cap) const;
 
-private:
+   private:
     BudgetRouterConfig config_;
 };
 }

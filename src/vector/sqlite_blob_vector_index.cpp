@@ -57,7 +57,9 @@ std::vector<ScoredId> SqliteBlobVectorIndex::search_topk(
     int k,
     const SearchScope& scope)
 {
-    if(k<=0||query.empty()) return {};
+    if (k <= 0 || query.empty()) {
+        return {};
+    }
     const auto normalized_query=normalized_doubles(query);
     const char* sql =
         "SELECT v.stmt_id, v.index_vector"
@@ -99,11 +101,13 @@ std::vector<ScoredId> SqliteBlobVectorIndex::search_topk(
     }
 
     const auto count=std::min(results.size(),static_cast<std::size_t>(k));
-    std::partial_sort(results.begin(),results.begin()+static_cast<std::ptrdiff_t>(count),results.end(),
-        [](const ScoredId& a,const ScoredId& b) {
-            if(a.score!=b.score) return a.score>b.score;
-            return a.stmt_id<b.stmt_id;
-        });
+    std::partial_sort(results.begin(), results.begin() + static_cast<std::ptrdiff_t>(count),
+                      results.end(), [](const ScoredId& left, const ScoredId& right) {
+                          if (left.score != right.score) {
+                              return left.score > right.score;
+                          }
+                          return left.stmt_id < right.stmt_id;
+                      });
     results.resize(count);
 
     return results;
