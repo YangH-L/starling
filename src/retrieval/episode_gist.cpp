@@ -67,8 +67,13 @@ std::map<std::string,double> terms(std::string_view text) {
     std::map<std::string,double> out;
     std::string token;
     auto flush=[&] {if(!token.empty()) {++out[token];token.clear();}};
-    for(unsigned char c:lowercase(text)) {
-        if(std::isalnum(c)||c>=128) token+=static_cast<char>(c); else flush();
+    for (const char character : lowercase(text)) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (std::isalnum(byte) != 0 || byte >= 128) {
+            token += character;
+        } else {
+            flush();
+        }
     }
     flush();return out;
 }
