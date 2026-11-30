@@ -20,9 +20,9 @@ void bind_sv(sqlite3_stmt* statement, int index, std::string_view value) {
     if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         throw starling::persistence::SqliteError("knowledge frontier: text too large", SQLITE_TOOBIG);
     }
-    const int rc = sqlite3_bind_text(statement, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
-    if (rc != SQLITE_OK) {
-        throw starling::persistence::SqliteError(std::string("knowledge frontier: text bind: ") + sqlite3_errstr(rc), rc);
+    const int bind_result = sqlite3_bind_text(statement, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
+    if (bind_result != SQLITE_OK) {
+        throw starling::persistence::SqliteError(std::string("knowledge frontier: text bind: ") + sqlite3_errstr(bind_result), bind_result);
     }
 }
 void bind_null(sqlite3_stmt* statement, int index) {
@@ -102,10 +102,16 @@ void insert_frontier_fact(
     bind_sv(h.get(), 1, syn_id);
     bind_sv(h.get(), 2, tenant_id);
     bind_sv(h.get(), 3, cognizer_id);
-    if (statement_id) bind_sv(h.get(), 4, *statement_id);
-    else              bind_null(h.get(), 4);
-    if (source_engram_id) bind_sv(h.get(), 5, *source_engram_id);
-    else                  bind_null(h.get(), 5);
+    if (statement_id) {
+        bind_sv(h.get(), 4, *statement_id);
+    } else {
+        bind_null(h.get(), 4);
+    }
+    if (source_engram_id) {
+        bind_sv(h.get(), 5, *source_engram_id);
+    } else {
+        bind_null(h.get(), 5);
+    }
     bind_sv(h.get(), 6, fact_kind);
     bind_sv(h.get(), 7, asserted_at);
     bind_sv(h.get(), 8, metadata_json);
@@ -200,21 +206,21 @@ std::unordered_set<std::string> KnowledgeFrontier::get_group_members_at(
         " WHERE tenant_id = ?1 AND cognizer_id = ?2 "
         "   AND joined_at <= ?3 "
         "   AND (left_at IS NULL OR left_at > ?3)";
-    auto* db = adapter_.connection().raw();
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        throw make_sqlite_error(db, "group membership query prepare");
+    auto* database = adapter_.connection().raw();
+    if (sqlite3_prepare_v2(database, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        throw make_sqlite_error(database, "group membership query prepare");
     }
     StmtHandle handle(stmt);
     bind_sv(stmt, 1, tenant_id);
     bind_sv(stmt, 2, cognizer_id);
     bind_sv(stmt, 3, as_of_iso8601);
-    int rc = SQLITE_OK;
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    int step_result = SQLITE_OK;
+    while ((step_result = sqlite3_step(stmt)) == SQLITE_ROW) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
         const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
         groups.emplace(text);
     }
-    if (rc != SQLITE_DONE) { throw make_sqlite_error(db, "group membership step"); }
+    if (step_result != SQLITE_DONE) { throw make_sqlite_error(database, "group membership step"); }
     return groups;
 }
 
@@ -230,21 +236,21 @@ std::unordered_set<std::string> KnowledgeFrontier::group_members_at(
         " WHERE tenant_id = ?1 AND group_id = ?2 "
         "   AND joined_at <= ?3 "
         "   AND (left_at IS NULL OR left_at > ?3)";
-    auto* db = adapter_.connection().raw();
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        throw make_sqlite_error(db, "group membership query prepare");
+    auto* database = adapter_.connection().raw();
+    if (sqlite3_prepare_v2(database, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        throw make_sqlite_error(database, "group membership query prepare");
     }
     StmtHandle handle(stmt);
     bind_sv(stmt, 1, tenant_id);
     bind_sv(stmt, 2, group_id);
     bind_sv(stmt, 3, as_of_iso8601);
-    int rc = SQLITE_OK;
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    int step_result = SQLITE_OK;
+    while ((step_result = sqlite3_step(stmt)) == SQLITE_ROW) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
         const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
         members.emplace(text);
     }
-    if (rc != SQLITE_DONE) { throw make_sqlite_error(db, "group membership step"); }
+    if (step_result != SQLITE_DONE) { throw make_sqlite_error(database, "group membership step"); }
     return members;
 }
 
@@ -294,13 +300,13 @@ std::unordered_set<std::string> KnowledgeFrontier::visible_engrams_at(
     bind_sv(h.get(), 3, as_of_iso8601);
 
     std::unordered_set<std::string> out;
-    int rc = SQLITE_OK;
-    while ((rc = sqlite3_step(h.get())) == SQLITE_ROW) {
+    int step_result = SQLITE_OK;
+    while ((step_result = sqlite3_step(h.get())) == SQLITE_ROW) {
         if (sqlite3_column_type(h.get(), 0) != SQLITE_NULL) {
             out.insert(reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0)));
         }
     }
-    if (rc != SQLITE_DONE) { throw make_sqlite_error(db, "visible_engrams_at step"); }
+    if (step_result != SQLITE_DONE) { throw make_sqlite_error(db, "visible_engrams_at step"); }
     return out;
 }
 
