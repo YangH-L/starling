@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "starling/extractor/statement_validator.hpp"
@@ -113,12 +114,13 @@ void bind_13_memory_ops(pybind11::module_& m) {
         .def_readwrite("source_prefix",      &starling::memoryops::RememberParams::source_prefix)
         .def_readwrite("created_at_iso8601", &starling::memoryops::RememberParams::created_at_iso8601)
         .def_property("payload",
-            [](const starling::memoryops::RememberParams& p) {
-                return py::bytes(reinterpret_cast<const char*>(p.payload.data()), p.payload.size());
+            [](const starling::memoryops::RememberParams& params) {
+                const void* payload_data = params.payload.data();
+                return py::bytes(static_cast<const char*>(payload_data), params.payload.size());
             },
-            [](starling::memoryops::RememberParams& p, const py::bytes& b) {
-                const std::string raw = b;
-                p.payload.assign(raw.begin(), raw.end());
+            [](starling::memoryops::RememberParams& params, const py::bytes& payload_bytes) {
+                const std::string raw = payload_bytes;
+                params.payload.assign(raw.begin(), raw.end());
             })
         .def_readwrite("mode",               &starling::memoryops::RememberParams::mode)
         .def_readwrite("valid_time_iso8601", &starling::memoryops::RememberParams::valid_time_iso8601)
@@ -159,10 +161,12 @@ void bind_13_memory_ops(pybind11::module_& m) {
                   const std::string raw = payload;
                   p.payload.assign(raw.begin(), raw.end());
               }
+              // A Python thread can mutate the policy once this thread releases the GIL.
+              const auto policy_snapshot = std::move(policy);
               starling::memoryops::RememberOutcome r;
               {
                   py::gil_scoped_release release;
-                  r = starling::memoryops::remember(adapter, llm, prompt_template, p, policy);
+                  r = starling::memoryops::remember(adapter, llm, prompt_template, p, policy_snapshot);
               }
               return py::dict("engram_ref"_a = r.engram_ref,
                               "statement_ids"_a = r.statement_ids,

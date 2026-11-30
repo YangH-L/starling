@@ -31,22 +31,32 @@ SeparationResult separate(
     std::vector<std::vector<double>> basis;
     basis.reserve(neighbors.size());
     for (const auto& [id, nv] : neighbors) {
-        if (nv.size() != dim) continue;
-        std::vector<double> u(dim);
-        for (std::size_t i = 0; i < dim; ++i) {
-            u[i] = static_cast<double>(nv[i]);
+        if (nv.size() != dim) {
+            continue;
         }
-        for (const auto& b : basis) {
+        std::vector<double> direction(dim);
+        for (std::size_t i = 0; i < dim; ++i) {
+            direction[i] = static_cast<double>(nv[i]);
+        }
+        for (const auto& basis_vector : basis) {
             double proj = 0.0;
-            for (std::size_t i = 0; i < dim; ++i) proj += u[i] * b[i];
-            for (std::size_t i = 0; i < dim; ++i) u[i] -= proj * b[i];
+            for (std::size_t i = 0; i < dim; ++i) {
+                proj += direction[i] * basis_vector[i];
+            }
+            for (std::size_t i = 0; i < dim; ++i) {
+                direction[i] -= proj * basis_vector[i];
+            }
         }
         double norm_sq = 0.0;
-        for (double x : u) norm_sq += x * x;
+        for (double component : direction) {
+            norm_sq += component * component;
+        }
         if (norm_sq > 1e-18) {
             const double inv = 1.0 / std::sqrt(norm_sq);
-            for (double& x : u) x *= inv;
-            basis.push_back(std::move(u));
+            for (double& component : direction) {
+                component *= inv;
+            }
+            basis.push_back(std::move(direction));
         }
     }
 
@@ -55,10 +65,14 @@ SeparationResult separate(
     for (std::size_t i = 0; i < dim; ++i) {
         v_perp[i] = static_cast<double>(e[i]);
     }
-    for (const auto& b : basis) {
+    for (const auto& basis_vector : basis) {
         double proj = 0.0;
-        for (std::size_t i = 0; i < dim; ++i) proj += v_perp[i] * b[i];
-        for (std::size_t i = 0; i < dim; ++i) v_perp[i] -= proj * b[i];
+        for (std::size_t i = 0; i < dim; ++i) {
+            proj += v_perp[i] * basis_vector[i];
+        }
+        for (std::size_t i = 0; i < dim; ++i) {
+            v_perp[i] -= proj * basis_vector[i];
+        }
     }
 
     std::vector<float> offset(dim);

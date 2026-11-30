@@ -380,7 +380,11 @@ std::vector<GistCluster> find_norm_gist_clusters(
             db_handle, hidem.get(), hmem.get(), tenant_id, key, thresholds, by_subject);
         if (cluster.has_value()) {
             security::ReaderPolicy policy(conn,std::string(tenant_id),cluster->holder_ids,as_of.empty()?security::utc_now():std::string(as_of));
-            if(!std::all_of(cluster->member_ids.begin(),cluster->member_ids.end(),[&](const auto& id){return policy.statement(id);})) continue;
+            if (!std::all_of(
+                    cluster->member_ids.begin(), cluster->member_ids.end(),
+                    [&](const auto& statement_id) { return policy.statement(statement_id); })) {
+                continue;
+            }
             clusters.push_back(std::move(*cluster));
         }
     }
@@ -467,7 +471,11 @@ std::vector<GistCluster> find_semantic_gist_clusters(
             taken.insert(member_id);  // claim so a later seed in this neighborhood won't re-emit
         }
         security::ReaderPolicy policy(conn,std::string(tenant_id),cluster->holder_ids,as_of.empty()?security::utc_now():std::string(as_of));
-        if(!std::all_of(cluster->member_ids.begin(),cluster->member_ids.end(),[&](const auto& id){return policy.statement(id);})) continue;
+        if (!std::all_of(
+                cluster->member_ids.begin(), cluster->member_ids.end(),
+                [&](const auto& statement_id) { return policy.statement(statement_id); })) {
+            continue;
+        }
         clusters.push_back(std::move(*cluster));
     }
 

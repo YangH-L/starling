@@ -380,7 +380,9 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
     if (retrying_pending) {
         auto readers = params.audience_parties;
         readers.push_back(params.holder_id);
-        if (!params.interlocutor.empty()) readers.push_back(params.interlocutor);
+        if (!params.interlocutor.empty()) {
+            readers.push_back(params.interlocutor);
+        }
         readers = security::canonical(std::move(readers));
         const std::vector<std::string> candidate_source_ids = {
             engram_scoped_source_item_id(params.source_prefix, params.payload, readers, params.channel_kind),

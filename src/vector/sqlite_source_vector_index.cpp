@@ -203,11 +203,14 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
     if (step_result != SQLITE_DONE) { throw make_sqlite_error(conn.raw(), "source search step"); }
 
     const auto count=std::min(hits.size(),static_cast<std::size_t>(top_k));
-    std::partial_sort(hits.begin(),hits.begin()+static_cast<std::ptrdiff_t>(count),hits.end(),
-        [](const SourceVectorHit& a,const SourceVectorHit& b) {
-            if(a.score!=b.score) return a.score>b.score;
-            return std::tie(a.engram_ref,a.clause_id)<std::tie(b.engram_ref,b.clause_id);
-        });
+    std::partial_sort(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(count), hits.end(),
+                      [](const SourceVectorHit& left, const SourceVectorHit& right) {
+                          if (left.score != right.score) {
+                              return left.score > right.score;
+                          }
+                          return std::tie(left.engram_ref, left.clause_id) <
+                                 std::tie(right.engram_ref, right.clause_id);
+                      });
     hits.resize(count);
     return hits;
 }

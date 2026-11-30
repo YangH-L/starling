@@ -220,16 +220,22 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
         conn, std::string(tenant_id), std::move(effective_audience),
         as_of.empty() ? security::utc_now() : std::string(as_of));
     auto render = [&](const std::string& sid) -> std::string {
-        if (!policy.statement(sid)) return {};
+        if (!policy.statement(sid)) {
+            return {};
+        }
         const char* q =
             "SELECT subject_id, predicate, object_value FROM statements"
             " WHERE id=?1 AND tenant_id=?2 LIMIT 1";
         sqlite3_stmt* sr = nullptr;
-        if (sqlite3_prepare_v2(db, q, -1, &sr, nullptr) != SQLITE_OK) return {};
+        if (sqlite3_prepare_v2(db, q, -1, &sr, nullptr) != SQLITE_OK) {
+            return {};
+        }
         StmtHandle sh{sr};
         bind_sv(sr, 1, sid);
         bind_sv(sr, 2, tenant_id);
-        if (sqlite3_step(sr) != SQLITE_ROW) return {};
+        if (sqlite3_step(sr) != SQLITE_ROW) {
+            return {};
+        }
         auto t = [sr](int i) {
             const unsigned char* c = sqlite3_column_text(sr, i);
             return c ? std::string(reinterpret_cast<const char*>(c)) : std::string();
@@ -239,7 +245,12 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
     auto fill = [&](const char* key, std::vector<std::string>& out) {
         if (j.is_object() && j.contains(key) && j[key].is_array())
             for (const auto& e : j[key])
-                if (e.is_string()) {auto text=render(e.get<std::string>());if(!text.empty()) out.push_back(std::move(text));}
+                if (e.is_string()) {
+                    auto text = render(e.get<std::string>());
+                    if (!text.empty()) {
+                        out.push_back(std::move(text));
+                    }
+                }
     };
     fill("grounded", v.grounded);
     fill("asserted_unack", v.asserted_unack);

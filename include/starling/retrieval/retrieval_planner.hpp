@@ -124,13 +124,13 @@ class RetrievalPlanner {
     // 空 tenant/querier/as_of/query_id → throw std::invalid_argument。
     PlannerResult run(const PlannerQuery& q);
     // Pure reads: no outbox, LLM, embedding service, migration or writes.
-    std::vector<SourceEntryOut> search_authorized_turns(const PlannerQuery& q,
+    std::vector<SourceEntryOut> search_authorized_turns(const PlannerQuery& query,
         std::string_view text,std::size_t limit=20);
-    std::vector<SourceEntryOut> expand_turn_window(const PlannerQuery& q,
+    std::vector<SourceEntryOut> expand_turn_window(const PlannerQuery& query,
         std::string_view engram,std::string_view clause,int radius=2);
-    std::vector<SourceEntryOut> trace_entity_timeline(const PlannerQuery& q,
+    std::vector<SourceEntryOut> trace_entity_timeline(const PlannerQuery& query,
         std::string_view entity,std::size_t limit=20);
-    RawFollowup followup_raw(const PlannerQuery& q,std::string_view text,
+    RawFollowup followup_raw(const PlannerQuery& query,std::string_view text,
         std::string_view engram={},std::string_view clause={},std::size_t limit=20);
 
  private:

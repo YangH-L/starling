@@ -100,7 +100,9 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                                const WorkingSetParams& p) {
     std::map<std::string, std::string> sections;
     auto audience=p.audience_parties;audience.push_back(p.agent_id);
-    if(!p.interlocutor.empty()) audience.push_back(p.interlocutor);
+    if (!p.interlocutor.empty()) {
+        audience.push_back(p.interlocutor);
+    }
     audience=security::canonical(std::move(audience));
     const auto as_of=p.as_of_iso8601.empty()?security::utc_now():p.as_of_iso8601;
     security::ReaderPolicy policy(adapter,p.tenant_id,audience,as_of);
@@ -148,7 +150,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
         rp.query_text         = p.goal;
         rp.k                  = p.recall_k;
         hits = retriever.vector_recall(adapter.connection(), rp).rows;
-        std::erase_if(hits,[&](const auto& h){return !policy.statement(h.row.id);});
+        std::erase_if(hits, [&](const auto& hit) { return !policy.statement(hit.row.id); });
         if (!hits.empty()) {
             std::string s;
             for (const auto& h : hits) {
@@ -166,7 +168,9 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
         if (!pend.empty()) {
             std::string s;
             for (const auto& c : pend) {
-                if(!policy.statement(c.stmt_id)) continue;
+                if (!policy.statement(c.stmt_id)) {
+                    continue;
+                }
                 if (!s.empty()) s += "\n";
                 s += "- ";
                 if (c.fired) s += "⚠ DUE: ";

@@ -85,11 +85,15 @@ RememberPrepared remember_prepare(persistence::SqliteAdapter& adapter,
     }
     auto readers = params.audience_parties;
     readers.push_back(params.holder_id);
-    if (!params.interlocutor.empty()) readers.push_back(params.interlocutor);
+    if (!params.interlocutor.empty()) {
+        readers.push_back(params.interlocutor);
+    }
     readers = security::canonical(std::move(readers));
     if (light) {
-        if (params.valid_time_iso8601.empty() || params.session_id.empty() || params.turn_index < 0)
+        if (params.valid_time_iso8601.empty() || params.session_id.empty() ||
+            params.turn_index < 0) {
             throw std::invalid_argument("LightIndex requires valid_time/session/channel/turn");
+}
     }
     persistence::TransactionGuard ingest_transaction(adapter.connection());
     evidence::EngramInput engram_input;
@@ -136,31 +140,38 @@ RememberPrepared remember_prepare(persistence::SqliteAdapter& adapter,
     if (!light && !prep.engram_ref.empty()) {
         cognizer::KnowledgeFrontier(adapter).record_presence_from_statement(
             params.tenant_id, readers, prep.engram_ref, params.created_at_iso8601, adapter.connection());
-        auto* db = adapter.connection().raw();
+        auto* database = adapter.connection().raw();
         for (const auto& party : readers) {
             persistence::Stmt channel(
-                db, "UPDATE cognizer_presence_log SET channel=? WHERE tenant_id=? AND cognizer_id=? AND engram_id=?");
+                database,
+                                      "UPDATE cognizer_presence_log SET channel=? WHERE tenant_id=? AND cognizer_id=? AND engram_id=?");
             channel.bind(params.channel_kind, params.tenant_id, party, prep.engram_ref);
             channel.step_done();
         }
     }
     if(light&&!prep.engram_ref.empty()) {
-        auto* db=adapter.connection().raw();
-        persistence::Stmt label(db,"INSERT INTO engram_ifc_labels(tenant_id,engram_ref,readers_json,valid_time,channel_kind,session_id,turn_index) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING");
+        auto* database = adapter.connection().raw();
+        persistence::Stmt label(
+            database,
+            "INSERT INTO engram_ifc_labels(tenant_id,engram_ref,readers_json,valid_time,channel_kind,session_id,turn_index) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING");
         label.bind(params.tenant_id,prep.engram_ref,nlohmann::json(readers).dump(),params.valid_time_iso8601,params.channel_kind,params.session_id,params.turn_index);label.step_done();
         const auto payload=std::string(params.payload.begin(),params.payload.end());
         const auto units=nlohmann::json::parse(extractor::claim_source_units(payload));
         for(const auto& unit:units) {
             const auto clause=unit.at("clause_id").get<std::string>();
-            persistence::Stmt meta(db,"INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,audience_json,turn_index,observed_at,provenance) VALUES(?,?,?,?,?,?,?,?,'source_time') ON CONFLICT DO NOTHING");
+            persistence::Stmt meta(database,
+                                   "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,audience_json,turn_index,observed_at,provenance) VALUES(?,?,?,?,?,?,?,?,'source_time') ON CONFLICT DO NOTHING");
             meta.bind(params.tenant_id,prep.engram_ref,clause,params.holder_id,params.session_id,nlohmann::json(readers).dump(),params.turn_index,params.valid_time_iso8601);meta.step_done();
-            persistence::Stmt index(db,"INSERT INTO source_unit_vectors(tenant_id,engram_ref,clause_id,status) VALUES(?,?,?,'pending') ON CONFLICT DO NOTHING");
+            persistence::Stmt index(
+                database,
+                "INSERT INTO source_unit_vectors(tenant_id,engram_ref,clause_id,status) VALUES(?,?,?,'pending') ON CONFLICT DO NOTHING");
             index.bind(params.tenant_id,prep.engram_ref,clause);index.step_done();
         }
         cognizer::KnowledgeFrontier frontier(adapter);
         frontier.record_presence_from_statement(params.tenant_id,readers,prep.engram_ref,params.valid_time_iso8601,adapter.connection());
         for(const auto& party:readers) {
-            persistence::Stmt channel(db,"UPDATE cognizer_presence_log SET channel=? WHERE tenant_id=? AND cognizer_id=? AND engram_id=?");
+            persistence::Stmt channel(database,
+                                      "UPDATE cognizer_presence_log SET channel=? WHERE tenant_id=? AND cognizer_id=? AND engram_id=?");
             channel.bind(params.channel_kind,params.tenant_id,party,prep.engram_ref);channel.step_done();
         }
         prep.should_extract=false;
@@ -192,7 +203,9 @@ extractor::ExtractionLlmResult extract_llm(persistence::SqliteAdapter& adapter,
                                            std::string_view prompt_template,
                                            const RememberParams& params,
                                            const extractor::ValidationPolicy& policy) {
-    if(params.mode==RememberMode::LightIndex) return {};
+    if (params.mode == RememberMode::LightIndex) {
+        return {};
+    }
     // store_adapter ctor 保留(persist 段做 cognizer 名归一);extract_llm 段不碰 DB。
     extractor::Extractor extr(adapter.connection(), llm, adapter,
                               std::string(prompt_template), policy);
@@ -275,7 +288,9 @@ RememberLlmBundle remember_extract_all(
         const RememberPrompts& prompts,
         const extractor::ValidationPolicy& policy) {
     RememberLlmBundle out;
-    if(params.mode==RememberMode::LightIndex) return out;
+    if (params.mode == RememberMode::LightIndex) {
+        return out;
+    }
     out.belief = extract_llm(adapter, llm, prompts.belief, params, policy);
 
     std::string gf_prompt = prompts.general_fact;
@@ -483,7 +498,9 @@ ConversePrepared converse_prepare(persistence::SqliteAdapter& adapter,
     query.querier       = params.holder_id;
     query.audience_parties=params.audience_parties;
     query.audience_parties.push_back(params.holder_id);
-    if(!params.interlocutor.empty()) query.audience_parties.push_back(params.interlocutor);
+    if (!params.interlocutor.empty()) {
+        query.audience_parties.push_back(params.interlocutor);
+    }
     query.target        = params.interlocutor;
     query.intent        = retrieval::QueryIntent::FACT_LOOKUP;
     query.text          = params.message;

@@ -143,7 +143,9 @@ int PersonaSubscriber::tick_one_batch(persistence::SqliteAdapter& adapter,
                 sources.push_back(std::move(anchor));
             }
         }
-        if(sources.empty()) continue;
+        if (sources.empty()) {
+            continue;
+        }
         container.rebuild(conn, tenant, subject, sources, now_iso);
     }
 

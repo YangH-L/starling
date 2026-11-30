@@ -1,6 +1,7 @@
 #pragma once
 #include "starling/persistence/sqlite_adapter.hpp"
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -13,13 +14,21 @@ struct EpisodeGist {
 class EpisodeGistStore {
 public:
     explicit EpisodeGistStore(persistence::SqliteAdapter& adapter): adapter_(adapter) {}
+    EpisodeGistStore(const EpisodeGistStore&) = default;
+    EpisodeGistStore(EpisodeGistStore&&) noexcept = default;
+    EpisodeGistStore& operator=(const EpisodeGistStore&) = delete;
+    EpisodeGistStore& operator=(EpisodeGistStore&&) = delete;
+    ~EpisodeGistStore() = default;
     void put(const EpisodeGist& gist);
-    std::vector<EpisodeGist> visible(std::string_view tenant, std::string_view observer,
+    [[nodiscard]] std::vector<EpisodeGist> visible(std::string_view tenant,
+                                                   std::string_view observer,
+                                                   std::string_view as_of) const;
+
+    [[nodiscard]] std::vector<EpisodeGist> visible(std::string_view tenant,const std::vector<std::string>& audience,
                                      std::string_view as_of) const;
-    std::vector<EpisodeGist> visible(std::string_view tenant,const std::vector<std::string>& audience,
-                                     std::string_view as_of) const;
-private:
-    persistence::SqliteAdapter& adapter_;
+
+   private:
+    std::reference_wrapper<persistence::SqliteAdapter> adapter_;
 };
 // Untagged legacy cards are conservatively treated as planned/attempted.
 std::string episode_gist_status(std::string_view text);

@@ -30,7 +30,9 @@ StateBelief what_does_X_think_chain(
     std::string_view theme,
     std::string_view tenant,
     std::string_view as_of, double channel_trust) {
-    if(!std::isfinite(channel_trust)||channel_trust<0||channel_trust>1) throw std::invalid_argument("relay trust must be in [0,1]");
+    if (!std::isfinite(channel_trust) || channel_trust < 0 || channel_trust > 1) {
+        throw std::invalid_argument("relay trust must be in [0,1]");
+    }
     (void)frontier;  // parity with what_does_X_think (reserved for access checks)
     StateBelief out;
     if (chain.empty()) return out;
@@ -110,17 +112,25 @@ StateBelief what_does_X_think_chain(
             relay.bind(tenant, as_of);
             while (relay.step_row()) {
                 const auto* id_ptr = sqlite3_column_text(relay.raw(), 0);
-                if (id_ptr == nullptr) continue;
+                if (id_ptr == nullptr) {
+                    continue;
+                }
                 // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
                 const std::string stmt_id(reinterpret_cast<const char*>(id_ptr));
-                if (!relay_policy.statement(stmt_id)) continue;
-                const auto* p = sqlite3_column_text(relay.raw(), 1);
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                auto parties = nlohmann::json::parse(p ? reinterpret_cast<const char*>(p) : "[]", nullptr, false);
-                if (!parties.is_array()) continue;
+                if (!relay_policy.statement(stmt_id)) {
+                    continue;
+                }
+                const void* bytes = sqlite3_column_text(relay.raw(), 1);
+                auto parties = nlohmann::json::parse(
+                    bytes != nullptr ? static_cast<const char*>(bytes) : "[]", nullptr, false);
+                if (!parties.is_array()) {
+                    continue;
+                }
                 std::unordered_set<std::string> normalized_parties;
                 for (const auto& item : parties) {
-                    if (!item.is_string()) continue;
+                    if (!item.is_string()) {
+                        continue;
+                    }
                     const auto resolved = cognizer::resolve_cognizer(hub, tenant, item.get<std::string>());
                     normalized_parties.insert(cognizer::fold_internal_spaces(resolved));
                 }
@@ -128,7 +138,9 @@ StateBelief what_does_X_think_chain(
                 for (const auto& who : chain_folded) {
                     if (!normalized_parties.contains(who)) { all = false; break; }
                 }
-                if (all) trusted_relays.insert(stmt_id);
+                if (all) {
+                    trusted_relays.insert(stmt_id);
+                }
             }
         }
 

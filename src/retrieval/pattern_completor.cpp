@@ -197,8 +197,9 @@ CompletionResult PatternCompletor::complete(persistence::Connection& conn,
                         ++out.receipt.candidate_counts.fetched;
                         const auto reason = claim_evidence_error(conn, row);
                         allowed = reason.empty();
-                        if (!allowed)
+                        if (!allowed) {
                             record_claim_exclusion(out.receipt, row.tenant_id, row.id, reason);
+}
                     }
                 }
                 checked = eligible.emplace(e.target_id, allowed).first;

@@ -167,7 +167,9 @@ GistWriteOutcome write_gist_proposals(persistence::SqliteAdapter& adapter,
         // or promoted.
         bool authorized=!proposal.cluster.member_ids.empty()&&!proposal.cluster.holder_ids.empty();
         security::ReaderPolicy policy(adapter,proposal.tenant_id,proposal.cluster.holder_ids,std::string(now_iso));
-        for(const auto& id:proposal.cluster.member_ids) authorized=authorized&&policy.statement(id);
+        for (const auto& statement_id : proposal.cluster.member_ids) {
+            authorized = authorized && policy.statement(statement_id);
+        }
         if(!authorized) {++outcome.gated;continue;}
         GistJudgment judgment;
         if (gist_llm != nullptr) {

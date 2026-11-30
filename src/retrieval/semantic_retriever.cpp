@@ -93,19 +93,25 @@ SemanticResult SemanticRetriever::vector_recall(persistence::Connection& conn,
     constexpr int kMaxOverfetch = 100000;
     while (static_cast<int>(result.rows.size()) < params.k) {
         auto scored = index_.search_topk(conn, q, want, scope);
-        for (const auto& s : scored) {
-            if (static_cast<int>(result.rows.size()) >= params.k) break;
-            if (!seen_ids.insert(s.stmt_id).second) continue;
-            if (policy && !policy->statement(s.stmt_id, params.historical,
+        for (const auto& scored_row : scored) {
+            if (static_cast<int>(result.rows.size()) >= params.k) {
+                break;
+            }
+            if (!seen_ids.insert(scored_row.stmt_id).second) {
+                continue;
+            }
+            if (policy && !policy->statement(scored_row.stmt_id, params.historical,
                                              params.bound_statements_by_as_of)) {
                 continue;
             }
-            store::StatementFilter f;
-            f.tenant_id = params.tenant_id;
-            f.id_in = {s.stmt_id};
-            f.consolidation_states = states;
-            const auto rows = meta.query_statements(f);
-            if (rows.empty()) continue;
+            store::StatementFilter statement_filter;
+            statement_filter.tenant_id = params.tenant_id;
+            statement_filter.id_in = {scored_row.stmt_id};
+            statement_filter.consolidation_states = states;
+            const auto rows = meta.query_statements(statement_filter);
+            if (rows.empty()) {
+                continue;
+            }
             ++result.receipt.candidate_counts.fetched;
             const auto reason = claim_evidence_error(conn, rows.front());
             if (!reason.empty()) {
@@ -113,7 +119,7 @@ SemanticResult SemanticRetriever::vector_recall(persistence::Connection& conn,
                 continue;
             }
             record_claim_link(conn, result.receipt, rows.front());
-            result.rows.push_back(SemanticScored{rows.front(), s.score});
+            result.rows.push_back(SemanticScored{rows.front(), scored_row.score});
         }
         if (!policy || static_cast<int>(scored.size()) < want || want >= kMaxOverfetch) {
             break;

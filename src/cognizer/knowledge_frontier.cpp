@@ -86,10 +86,15 @@ void insert_frontier_fact(
     id_oss << cognizer_id << ":" << fact_kind << ":";
     const bool has_stmt = statement_id && !statement_id->empty();
     const bool has_eng = source_engram_id && !source_engram_id->empty();
-    if (has_stmt && has_eng) id_oss << *statement_id << ":" << *source_engram_id;
-    else if (has_stmt) id_oss << *statement_id;
-    else if (has_eng) id_oss << *source_engram_id;
-    else id_oss << random_hex_32();
+    if (has_stmt && has_eng) {
+        id_oss << *statement_id << ":" << *source_engram_id;
+    } else if (has_stmt) {
+        id_oss << *statement_id;
+    } else if (has_eng) {
+        id_oss << *source_engram_id;
+    } else {
+        id_oss << random_hex_32();
+    }
     const std::string syn_id = id_oss.str();
 
     sqlite3_stmt* raw = nullptr;
