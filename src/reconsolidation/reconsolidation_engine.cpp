@@ -116,6 +116,36 @@ struct EventRow {
     int         outbox_sequence = 0;
 };
 
+// A window's arbitration (or fallback), status, and evidence cleanup commit
+// together. SAVEPOINT also works inside the post-write subscriber savepoint.
+class DueCloseSavepoint {
+public:
+    explicit DueCloseSavepoint(persistence::Connection& conn) : conn_(conn) {
+        conn_.exec("SAVEPOINT reconsolidation_close");
+    }
+    ~DueCloseSavepoint() {
+        if (committed_) {
+            return;
+        }
+        sqlite3_exec(conn_.raw(), "ROLLBACK TO reconsolidation_close", nullptr, nullptr, nullptr);
+        sqlite3_exec(conn_.raw(), "RELEASE reconsolidation_close", nullptr, nullptr, nullptr);
+    }
+    DueCloseSavepoint(const DueCloseSavepoint&) = delete;
+    DueCloseSavepoint& operator=(const DueCloseSavepoint&) = delete;
+    DueCloseSavepoint(DueCloseSavepoint&&) = delete;
+    DueCloseSavepoint& operator=(DueCloseSavepoint&&) = delete;
+
+    void reset() { conn_.exec("ROLLBACK TO reconsolidation_close"); }
+    void commit() {
+        conn_.exec("RELEASE reconsolidation_close");
+        committed_ = true;
+    }
+
+private:
+    persistence::Connection& conn_;
+    bool committed_ = false;
+};
+
 }  // namespace
 
 // ── Constructor ─────────────────────────────────────────────────────────────
@@ -227,41 +257,51 @@ int ReconsolidationEngine::close_due_windows(
         const std::string& stmt_id = window.stmt_id;
         const std::string& tenant = window.tenant_id;
 
-        // TC-A5-002 double-layer fallback:
-        // Try arbitration; on any failure, reset stmt to consolidated.
         try {
-            Aggregated agg = aggregate_evidence(conn, stmt_id, tenant);
-            if (agg.path == ArbitrationPath::Supports) {
-                apply_supports(conn, stmt_id, tenant, agg, now_iso);
-            } else if (agg.path == ArbitrationPath::MildContradict) {
-                apply_mild_contradict(conn, stmt_id, tenant, agg, now_iso);
-            } else {
-                apply_severe_contradict(conn, stmt_id, tenant, agg, now_iso);
-            }
-        } catch (...) {
-            // Fallback: ensure stmt is not stuck in replaying_reconsolidating.
-            // Best-effort; ignore if stmt was deleted.
+            DueCloseSavepoint savepoint(conn);
             try {
-                // P3.b1 phase 2:写收编进 StatementStore;异常被本 catch 吞(best-effort 保留)。
+                const Aggregated agg = aggregate_evidence(conn, stmt_id, tenant);
+                if (agg.path == ArbitrationPath::Supports) {
+                    apply_supports(conn, stmt_id, tenant, agg, now_iso);
+                } else if (agg.path == ArbitrationPath::MildContradict) {
+                    apply_mild_contradict(conn, stmt_id, tenant, agg, now_iso);
+                } else {
+                    apply_severe_contradict(conn, stmt_id, tenant, agg, now_iso);
+                }
+            } catch (...) {
+                // TC-A5-002 fallback: discard partial arbitration. Restore only
+                // replaying_reconsolidating; missing or terminal rows are no-ops.
+                savepoint.reset();
                 store::SqliteStatementStore(conn).restore_consolidated(stmt_id, tenant);
-            } catch (...) {}
-        }
+            }
 
-        // ALWAYS mark the window closed, regardless of arbitration outcome.
-        {
-            const char* sql =
-                "UPDATE reconsolidation_windows SET status='closed' "
-                "WHERE stmt_id=? AND tenant_id=?";
-            sqlite3_stmt* raw = nullptr;
-            if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) == SQLITE_OK) {
+            {
+                const char* sql =
+                    "UPDATE reconsolidation_windows SET status='closed' "
+                    "WHERE stmt_id=? AND tenant_id=? AND status='open' AND close_deadline<=?";
+                sqlite3_stmt* raw = nullptr;
+                if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK) {
+                    throw make_sqlite_error(conn.raw(), "close_due_windows: prepare UPDATE");
+                }
                 StmtHandle h(raw);
                 bind_sv(h.get(), 1, stmt_id);
                 bind_sv(h.get(), 2, tenant);
-                sqlite3_step(h.get());
+                bind_sv(h.get(), 3, now_iso);
+                if (sqlite3_step(h.get()) != SQLITE_DONE) {
+                    throw make_sqlite_error(conn.raw(), "close_due_windows: UPDATE step");
+                }
+                if (sqlite3_changes(conn.raw()) != 1) {
+                    continue;
+                }
             }
+            clear_pending_evidence(conn, stmt_id, tenant);
+            savepoint.commit();
+        } catch (...) {
+            // An unsuccessful finalization leaves the open window and all its
+            // evidence available for the next due pass.
+            continue;
         }
-        clear_pending_evidence(conn, stmt_id, tenant);
-        closed++;
+        ++closed;
     }
 
     return closed;
