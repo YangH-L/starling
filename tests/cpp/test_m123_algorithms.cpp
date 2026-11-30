@@ -216,8 +216,8 @@ TEST(UnifiedGist, RelevanceTopKAndCompletionContract) {
     EXPECT_TRUE(rank_episode_gists(g,"",10).empty());
     EXPECT_TRUE(rank_episode_gists(g,"meeting",0).empty());
     EXPECT_NO_THROW(validate_episode_gist_status("[COMPLETED] calibration finished","Calibration completed successfully."));
-    EXPECT_NO_THROW(validate_episode_gist_status("[COMPLETED] calibration finished","Calibration is not completed."));
-    EXPECT_NO_THROW(validate_episode_gist_status("[COMPLETED] calibration finished","We plan to complete calibration."));
+    EXPECT_THROW(validate_episode_gist_status("[COMPLETED] calibration finished","Calibration is not completed."),std::invalid_argument);
+    EXPECT_THROW(validate_episode_gist_status("[COMPLETED] calibration finished","We plan to complete calibration."),std::invalid_argument);
     EXPECT_THROW(validate_episode_gist_status("[PLANNED] [COMPLETED] calibration","Calibration completed."),std::invalid_argument);
     EXPECT_EQ(episode_gist_status("Will attempt calibration."),"PLANNED/ATTEMPTED");
 }

@@ -107,7 +107,7 @@ TEST(IFC2Persona, ScopedVersionsPreserveHistoryAndSourceRevocation) {
  EXPECT_TRUE(pc.read(r.a->connection(),"default","agent",{"agent","bob"},now).dimensions.empty());
 }
 TEST(IFC2Gist, MixedAudienceCardsAndEscalatedACLRejected) {
- Rig r;r.evidence("pub",{"agent","alice","bob"});r.evidence("dm",{"agent","alice"});
+ Rig r;r.evidence("pub",{"agent","alice","bob"},"任务已完成");r.evidence("dm",{"agent","alice"},"任务已完成");
  retrieval::EpisodeGistStore store(*r.a);
  retrieval::EpisodeGist mixed{"mix","default","session","[COMPLETED] 已完成",now,{"pub","dm"},{"agent","alice"}};
  EXPECT_THROW(store.put(mixed),std::invalid_argument);
@@ -125,17 +125,17 @@ TEST(IFC2Gist, SeparatePrivateReportsCannotBecomeCommonGround) {
  EXPECT_EQ(out.written,0);EXPECT_EQ(out.gated,1);
 }
 TEST(IFC2Relay, ExplicitSubgroupRelayUpdatesSecondOrderButNotAbsentObservers) {
- Rig r;r.statement("relay","[]");r.a->connection().exec("UPDATE statements SET predicate='tell',modality='occurred' WHERE id='relay'");
+ Rig r;r.evidence("relay-ev",{"alice","bob"});r.statement("relay",R"([{"engram_ref":"relay-ev"}])");r.a->connection().exec("UPDATE statements SET predicate='tell',modality='occurred' WHERE id='relay'");
  store::EpisodicEventRow event;event.statement_id="relay";event.tenant_id="default";event.seq=2;event.participants_json=R"(["alice","bob"])";event.location="B";event.action_raw="tell";
  store::EpisodicEventStore(r.a->connection()).upsert(event);
  store::PerceptionStateStore ps(r.a->connection());
  for(const auto& who:{"alice","bob","carol"}) ps.upsert({"default",who,"ball","location","A","2026-01-01",1,"old"});
  ps.upsert({"default","bob","ball","location","B","2026-01-02",2,"relay"});
  cognizer::KnowledgeFrontier f(*r.a);
- const auto relay=tom::mentalizing::what_does_X_think_chain(*r.a,f,{"alice","bob"},"ball","default",now);
+ const auto relay=tom::mentalizing::what_does_X_think_chain(*r.a,f,{"alice","bob"},"ball","default",now,1.0);
  EXPECT_TRUE(relay.has_belief);EXPECT_EQ(relay.state_value,"B");
- EXPECT_EQ(tom::mentalizing::what_does_X_think_chain(*r.a,f,{"alice","bob"},"ball","default",now,0).state_value,"A");
- EXPECT_EQ(tom::mentalizing::what_does_X_think_chain(*r.a,f,{"carol","bob"},"ball","default",now).state_value,"A");
+ EXPECT_EQ(tom::mentalizing::what_does_X_think_chain(*r.a,f,{"alice","bob"},"ball","default",now).state_value,"A");
+ EXPECT_EQ(tom::mentalizing::what_does_X_think_chain(*r.a,f,{"carol","bob"},"ball","default",now,1.0).state_value,"A");
 }
 
 TEST(IFC2Scope, MixedEngramCannotBypassUnitAclInAnyReadTool) {

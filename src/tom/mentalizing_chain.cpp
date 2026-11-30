@@ -8,6 +8,7 @@
 #include "starling/cognizer/cognizer_hub.hpp"
 #include "starling/cognizer/name_resolver.hpp"
 #include "starling/schema/normalize_theme.hpp"
+#include "starling/security/reader_policy.hpp"
 #include "starling/store/perception_state_store.hpp"
 
 #include <optional>
@@ -86,15 +87,48 @@ StateBelief what_does_X_think_chain(
         }
 
         std::set<std::string> trusted_relays;
-        if(channel_trust>=0.5) {
-            persistence::Stmt relay(conn.raw(),"SELECT s.id,e.participants_json FROM statements s JOIN episodic_events e ON e.statement_id=s.id AND e.tenant_id=s.tenant_id WHERE s.tenant_id=? AND s.predicate IN ('tell','inform') AND s.observed_at<=?");
-            relay.bind(tenant,as_of);
-            while(relay.step_row()) {
-                const auto* p=sqlite3_column_text(relay.raw(),1);
-                auto parties=nlohmann::json::parse(p?reinterpret_cast<const char*>(p):"[]",nullptr,false);
-                if(!parties.is_array()) continue;
-                bool all=true;for(const auto& who:chain_n) all=all&&std::find(parties.begin(),parties.end(),who)!=parties.end();
-                if(all) trusted_relays.insert(reinterpret_cast<const char*>(sqlite3_column_text(relay.raw(),0)));
+        if (channel_trust >= 0.5) {
+            security::ReaderPolicy relay_policy(conn, std::string(tenant), chain_n, std::string(as_of));
+            std::vector<std::string> chain_folded;
+            chain_folded.reserve(chain_n.size());
+            for (const auto& who : chain_n) {
+                chain_folded.push_back(cognizer::fold_internal_spaces(who));
+            }
+            persistence::Stmt relay(
+                conn.raw(),
+                "SELECT s.id, e.participants_json "
+                "  FROM statements s "
+                "  JOIN episodic_events e ON e.statement_id = s.id AND e.tenant_id = s.tenant_id "
+                " WHERE s.tenant_id = ?1 "
+                "   AND s.modality = 'occurred' "
+                "   AND s.predicate IN ('tell','inform') "
+                "   AND s.consolidation_state IN ('consolidated','archived') "
+                "   AND s.review_status NOT IN ('rejected','pending_review') "
+                "   AND (s.valid_from IS NULL OR s.valid_from = '' OR s.valid_from <= ?2) "
+                "   AND (s.valid_to   IS NULL OR s.valid_to   = '' OR s.valid_to   >  ?2) "
+                "   AND (s.observed_at IS NULL OR s.observed_at = '' OR s.observed_at <= ?2)");
+            relay.bind(tenant, as_of);
+            while (relay.step_row()) {
+                const auto* id_ptr = sqlite3_column_text(relay.raw(), 0);
+                if (id_ptr == nullptr) continue;
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+                const std::string stmt_id(reinterpret_cast<const char*>(id_ptr));
+                if (!relay_policy.statement(stmt_id)) continue;
+                const auto* p = sqlite3_column_text(relay.raw(), 1);
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+                auto parties = nlohmann::json::parse(p ? reinterpret_cast<const char*>(p) : "[]", nullptr, false);
+                if (!parties.is_array()) continue;
+                std::unordered_set<std::string> normalized_parties;
+                for (const auto& item : parties) {
+                    if (!item.is_string()) continue;
+                    const auto resolved = cognizer::resolve_cognizer(hub, tenant, item.get<std::string>());
+                    normalized_parties.insert(cognizer::fold_internal_spaces(resolved));
+                }
+                bool all = true;
+                for (const auto& who : chain_folded) {
+                    if (!normalized_parties.contains(who)) { all = false; break; }
+                }
+                if (all) trusted_relays.insert(stmt_id);
             }
         }
 

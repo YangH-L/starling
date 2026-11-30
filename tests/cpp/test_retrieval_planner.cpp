@@ -513,7 +513,7 @@ TEST(RetrievalPlanner, GistTopKAndQuarterBudgetAreHardLimits) {
     EpisodeGistStore store(*rig.a);
     for(int i=0;i<30;++i) store.put({"g"+std::to_string(i),"default","episode",
         "[PLANNED] calibration "+std::string(1000,'x'),"2024-02-01",{"cap-source"},{"cog-self"}});
-    EXPECT_NO_THROW(store.put({"bad","default","episode","[COMPLETED] calibration","2024-02-01",{"cap-source"},{"cog-self"}}));
+    EXPECT_THROW(store.put({"bad","default","episode","[COMPLETED] calibration","2024-02-01",{"cap-source"},{"cog-self"}}),std::invalid_argument);
     auto q=rig.q(QueryIntent::FACT_LOOKUP);q.include_episode_gists=true;q.text="calibration";
     q.gist_byte_cap=999999; // cannot bypass the absolute quarter cap
     const auto result=rig.planner.run(q);

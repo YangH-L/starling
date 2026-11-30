@@ -4,6 +4,8 @@
 #include "starling/persistence/sqlite_helpers.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <array>
+#include <regex>
 #include <stdexcept>
 #include "starling/security/reader_policy.hpp"
 #include <map>
@@ -80,9 +82,48 @@ std::string episode_gist_status(std::string_view text) {
     return completed?"COMPLETED":"PLANNED/ATTEMPTED";
 }
 void validate_episode_gist_status(std::string_view text,std::string_view source_text) {
-    (void)source_text; // raw language is not a completion-status classifier
-    (void)episode_gist_status(text); // reject contradictory status tags only
+    if(episode_gist_status(text)!="COMPLETED") return;
+    std::vector<std::string> clauses;
+    std::string cur;
+    auto flush=[&] {
+        if(!cur.empty()) {clauses.push_back(std::move(cur)); cur.clear();}
+    };
+    for(std::size_t i=0;i<source_text.size();) {
+        const char ch=source_text[i];
+        if(ch=='\n'||ch=='\r'||ch=='.'||ch=='!'||ch=='?'||ch==';') {
+            flush(); ++i;
+        } else if(i+3<=source_text.size()&&(
+            source_text.substr(i,3)=="。"||source_text.substr(i,3)=="！"
+            ||source_text.substr(i,3)=="？"||source_text.substr(i,3)=="；")) {
+            flush(); i+=3;
+        } else {
+            cur.push_back(ch); ++i;
+        }
+    }
+    flush();
 
+    static const std::regex en_pending(
+        R"(\b(not|never|unable|failed|pending|planned|attempted|will|would|could|should|might|plan|planning|intend|intends|try|trying|attempt)\b)");
+    static const std::regex en_done(
+        R"(\b(completed|finished|done|succeeded)\b)");
+    static const std::array<std::string_view,6> zh_done={
+        "完成","做完","搞定","已部署","已上线","成功"};
+    static const std::array<std::string_view,10> zh_pending={
+        "未","没有","没","不","尚未","计划","打算","准备","尝试","失败"};
+
+    auto has_any=[](const std::string& hay,const auto& needles) {
+        for(const auto& n:needles) if(hay.find(n)!=std::string::npos) return true;
+        return false;
+    };
+
+    for(const auto& raw_clause:clauses) {
+        const auto clause=lowercase(raw_clause);
+        const bool is_done=std::regex_search(clause,en_done)||has_any(clause,zh_done);
+        if(!is_done) continue;
+        const bool is_pending=std::regex_search(clause,en_pending)||has_any(clause,zh_pending);
+        if(!is_pending) return;
+    }
+    throw std::invalid_argument("completed gist requires explicit non-negated source completion");
 }
 std::vector<EpisodeGist> rank_episode_gists(std::vector<EpisodeGist> gists,
                                          std::string_view query,std::size_t top_k) {
@@ -137,10 +178,11 @@ void EpisodeGistStore::put(const EpisodeGist& g) {
     }
     const auto status=g.status.empty()?episode_gist_status(g.text):g.status;
     if(status!="COMPLETED"&&status!="PLANNED/ATTEMPTED") throw std::invalid_argument("invalid gist status metadata");
-    validate_episode_gist_status(g.text,status_sources);
     const auto tagged=lowercase(g.text);
     const bool explicit_tag=tagged.find("[completed]")!=std::string::npos||tagged.find("[planned")!=std::string::npos||tagged.find("[attempted]")!=std::string::npos;
     if(explicit_tag&&episode_gist_status(g.text)!=status) throw std::invalid_argument("gist metadata/tag conflict");
+    validate_episode_gist_status(
+        status=="COMPLETED"&&!explicit_tag?("[COMPLETED] "+g.text):g.text, status_sources);
     std::string scope;
     for(const auto& source:g.source_engrams) {
         const auto readers=security::engram_readers(adapter_,g.tenant_id,source,g.created_at);
@@ -161,7 +203,6 @@ void EpisodeGistStore::put(const EpisodeGist& g) {
         }
         if(!anchored) throw std::invalid_argument("gist anchor not in source turns");
     }
-    validate_episode_gist_status(g.text,status_sources);
     auto st=prepare(db,"INSERT INTO left_episode_gists "
         "(tenant_id,id,episode_id,text,source_engrams,visible_to,created_at,scope_id,status,anchor_turn_id) VALUES(?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(tenant_id,id) DO NOTHING");
@@ -224,7 +265,8 @@ std::vector<EpisodeGist> EpisodeGistStore::visible(
                     if(!domain.empty()&&domain!=current) throw std::invalid_argument("mixed gist source domains");
                     domain=current;
                 }
-                validate_episode_gist_status(g.text,status_sources);
+                const bool needs_tag=g.status=="COMPLETED"&&episode_gist_status(g.text)!="COMPLETED";
+                validate_episode_gist_status(needs_tag?("[COMPLETED] "+g.text):g.text,status_sources);
             }
             catch(const std::invalid_argument&) {continue;}
             out.push_back(std::move(g));
