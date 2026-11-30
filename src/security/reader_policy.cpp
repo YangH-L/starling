@@ -71,7 +71,7 @@ ReaderPolicy::ReaderPolicy(persistence::Connection& conn, std::string tenant, Re
     for (const auto& party : audience_) {
         std::unordered_set<std::string> party_frontier;
         Stmt frontier(
-            conn_.raw(),
+            conn_.get().raw(),
             "SELECT engram_id FROM cognizer_presence_log WHERE tenant_id=?1 AND cognizer_id=?2 AND "
             "observed_at<=?3 AND COALESCE(channel,'')!='occluded' UNION SELECT source_engram_id "
             "FROM cognizer_frontier_facts WHERE tenant_id=?1 AND cognizer_id=?2 AND "
@@ -99,14 +99,14 @@ bool ReaderPolicy::engram(const std::string& engram_id) const {
     if (!visible_.contains(engram_id)) {
         return false;
     }
-    Stmt statement(conn_.raw(),
+    Stmt statement(conn_.get().raw(),
                    "SELECT created_at FROM engrams WHERE tenant_id=? AND id=? AND erased_at IS "
                    "NULL AND retention_mode='audit_retain'");
     statement.bind(tenant_, engram_id);
     if (!statement.step_row() || col(statement.raw(), 0) > as_of_) {
         return false;
     }
-    Stmt light(conn_.raw(),
+    Stmt light(conn_.get().raw(),
                "SELECT readers_json,valid_time,channel_kind FROM engram_ifc_labels WHERE "
                "tenant_id=? AND engram_ref=?");
     light.bind(tenant_, engram_id);
@@ -135,7 +135,7 @@ bool ReaderPolicy::visit(const std::string& statement_id, std::unordered_set<std
     }
     --fuel;
     Stmt statement_query(
-        conn_.raw(),
+        conn_.get().raw(),
         "SELECT "
         "evidence_json,derived_from_json,valid_from,valid_to,observed_at,consolidation_state,"
         "review_status FROM statements WHERE tenant_id=? AND id=?");
@@ -175,7 +175,7 @@ bool ReaderPolicy::visit(const std::string& statement_id, std::unordered_set<std
         if (!engram(source)) {
             return false;
         }
-        Stmt units(conn_.raw(),
+        Stmt units(conn_.get().raw(),
                    "SELECT audience_json,observed_at FROM source_unit_meta WHERE tenant_id=? AND "
                    "engram_ref=?");
         units.bind(tenant_, source);

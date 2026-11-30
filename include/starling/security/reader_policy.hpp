@@ -1,5 +1,6 @@
 #pragma once
 #include "starling/persistence/sqlite_adapter.hpp"
+#include <functional>
 #include <string>
 #include <vector>
 #include <unordered_set>
@@ -15,12 +16,17 @@ class ReaderPolicy {
 public:
  ReaderPolicy(persistence::SqliteAdapter& adapter,std::string tenant,Readers audience,std::string as_of);
  ReaderPolicy(persistence::Connection& conn,std::string tenant,Readers audience,std::string as_of);
+ ReaderPolicy(const ReaderPolicy&) = default;
+ ReaderPolicy(ReaderPolicy&&) = default;
+ ReaderPolicy& operator=(const ReaderPolicy&) = delete;
+ ReaderPolicy& operator=(ReaderPolicy&&) = delete;
+ ~ReaderPolicy() = default;
  bool engram(const std::string& engram_id) const;
  bool statement(const std::string& statement_id,bool historical=false,bool bound_observed_at=true) const;
  const std::unordered_set<std::string>& frontier() const {return visible_;}
 private:
  bool visit(const std::string& statement_id,std::unordered_set<std::string>& path,std::size_t& fuel,bool historical,bool bound_observed_at) const;
- persistence::Connection& conn_;
+ std::reference_wrapper<persistence::Connection> conn_;
  std::string tenant_,as_of_;
  Readers audience_;
  std::unordered_set<std::string> visible_;

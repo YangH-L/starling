@@ -14,9 +14,9 @@ class LatentPersonaTracker {
 public:
  LatentPersonaTracker();
  PersonaUpdate observe(const PersonaObservation& observation);
- double core_mean() const {return core_mean_;}
- std::size_t core_samples() const {return samples_;}
- std::size_t archived_segments() const {return archived_;}
+ [[nodiscard]] double core_mean() const {return core_mean_;}
+ [[nodiscard]] std::size_t core_samples() const {return samples_;}
+ [[nodiscard]] std::size_t archived_segments() const {return archived_;}
 private:
  static constexpr std::size_t runs=32;
  std::array<double,runs> probability_{},mean_{},count_{};
