@@ -163,8 +163,8 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
 
     const auto normalized_query=normalized_doubles(query);
     std::vector<SourceVectorHit> hits;
-    int rc = SQLITE_OK;
-    while ((rc = sqlite3_step(handle.get())) == SQLITE_ROW) {
+    int step_result = SQLITE_OK;
+    while ((step_result = sqlite3_step(handle.get())) == SQLITE_ROW) {
         if (!scope.audience.empty()) {
             const auto unit_readers = nlohmann::json::parse(column_text(handle.get(), 6), nullptr, false);
             if (!unit_readers.is_array()) {
@@ -200,7 +200,7 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
         hits.push_back(std::move(hit));
     }
 
-    if (rc != SQLITE_DONE) { throw make_sqlite_error(conn.raw(), "source search step"); }
+    if (step_result != SQLITE_DONE) { throw make_sqlite_error(conn.raw(), "source search step"); }
 
     const auto count=std::min(hits.size(),static_cast<std::size_t>(top_k));
     std::partial_sort(hits.begin(),hits.begin()+static_cast<std::ptrdiff_t>(count),hits.end(),
