@@ -163,6 +163,14 @@ TEST(ClaimBatching, LaterFailureStopsRequestsAndPersistsZeroClaimsButAllCosts) {
         EXPECT_FALSE(r.attempts[0].parse.statements.empty());
         auto stored=ex.persist(prepared.engram_ref,"Mina","default","",r);
         EXPECT_EQ(stored.status,ExtractionRunResult::Status::FAILED);
+        const auto& channel = stored.channel_outcome;
+        EXPECT_EQ(channel.status, "failed");
+        EXPECT_EQ(channel.stored_count, 0u);
+        EXPECT_FALSE(channel.failure_kind.empty());
+        ASSERT_EQ(channel.attempts.size(), 2u);
+        EXPECT_EQ(channel.attempts[0].status, "candidates");
+        EXPECT_EQ(channel.attempts[1].status, "failed");
+        EXPECT_FALSE(channel.attempts[0].retry_scheduled); // next call is another batch
         EXPECT_EQ(scalar(*db,"SELECT count(*) FROM statements"),0);
         EXPECT_EQ(scalar(*db,"SELECT sum(total_tokens) FROM extraction_attempt"),kind==2 ? 20 : 15);
     }

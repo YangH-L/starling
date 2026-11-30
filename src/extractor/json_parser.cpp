@@ -89,6 +89,7 @@ ParseResult parse_extractor_json(
         return result;
     }
 
+    result.candidate_count = arr.size();
     for (const auto& el : arr) {
         if (!el.is_object()) continue;  // lenient: skip non-objects
         try {

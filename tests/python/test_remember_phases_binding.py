@@ -1,6 +1,12 @@
 """remember 三相绑定冒烟(MemoryCore 转发):remember_prepare → remember_extract
 → remember_commit 组合的 dict shape 须与单体 MemoryCore.remember 一致。
 夹具抄 tests/python/test_converse_phases_binding.py(FakeLLMAdapter + DashboardEngine)。"""
+import hashlib
+import json
+from contextlib import closing
+from dataclasses import asdict
+
+import starling
 from starling import _core
 from starling.dashboard import DashboardConfig
 from starling.dashboard.engine import DashboardEngine
@@ -36,6 +42,14 @@ def test_phased_binding_matches_monolith_shape(tmp_path):
     assert mono["outcome"] == "accepted"
     assert phased["outcome"] == "accepted"     # 不同文本 → 都是首入 accepted
     assert phased["engram_ref"]
+    assert _normalize_channels(phased) == _normalize_channels(mono)
+
+
+def _normalize_channels(receipt):
+    # Opaque run IDs differ even for equal units; compare the JSON-safe payload
+    # returned to callers after removing only the random identifiers.
+    return {name: {k: v for k, v in channel.items() if k != "run_id"}
+            for name, channel in receipt["channel_outcomes"].items()}
 
 
 def test_no_store_re_remember_is_idempotent(tmp_path):
@@ -52,6 +66,9 @@ def test_no_store_re_remember_is_idempotent(tmp_path):
     extracted = core.remember_extract(bundle)
     second = core.remember_commit(bundle, extracted)
     assert second["outcome"] == "idempotent"
+    channel = second["channel_outcomes"]["belief"]
+    assert channel["status"] == "idempotent" and channel["replayed_count"] == 1
+    assert channel["stored_count"] == 0 and len(channel["attempts"]) == 1
 
 
 def test_engine_split_matches_core_inline(tmp_path):
@@ -75,3 +92,41 @@ def test_engine_split_matches_core_inline(tmp_path):
     assert split["outcome"] == inline["outcome"] == "accepted"
     assert len(split["statement_ids"]) == len(inline["statement_ids"])
     assert len(split["statement_ids"]) >= 1                     # belief(+gf)至少 1 条
+    assert _normalize_channels(split) == _normalize_channels(inline)
+
+
+def test_public_receipt_roundtrips_legal_empty_and_adapter_failure(tmp_path):
+    llm = starling.make_stub_llm(default_response="[]")
+    with closing(starling.Memory.open(str(tmp_path / "public.db"), agent="alice", llm=llm)) as mem:
+        empty = mem.remember("Bob: Hello.\nAlice: Hi.")
+        llm.set_default_response("", False, "provider unavailable")
+        failed = mem.remember("Bob: Another greeting.")
+
+    for receipt, expected in [(empty, "empty"), (failed, "failed")]:
+        wire = json.loads(json.dumps(asdict(receipt)))
+        assert asdict(starling.RememberResult(**wire)) == asdict(receipt)
+        legacy = {k: v for k, v in wire.items() if k != "channel_outcomes"}
+        assert starling.RememberResult(**legacy) == receipt
+        assert set(wire["channel_outcomes"]) == {"belief", "general_fact", "episodic"}
+        for channel in wire["channel_outcomes"].values():
+            assert channel["status"] == expected
+            assert channel["attempts"][-1]["candidate_count"] == (0 if expected == "empty" else None)
+            assert channel["attempts"][-1]["retry_scheduled"] is False
+    assert len(empty.channel_outcomes["belief"]["attempts"]) == 3
+    assert len(empty.channel_outcomes["general_fact"]["attempts"]) == 1
+    assert failed.channel_outcomes["episodic"]["failure_detail"] == "provider unavailable"
+    assert not empty.extraction_failed and failed.extraction_failed
+
+
+def test_best_effort_episodic_diagnostic_handles_non_utf8(tmp_path):
+    from starling.extractor.config import ExtractionConfig
+
+    llm = starling.make_stub_llm(default_response="[]")
+    llm.set_response(hashlib.sha256(b"episodic:hello").hexdigest(), "", False, b"invalid \xff")
+    config = ExtractionConfig(episodic_prompt="episodic:{passage}")
+    with closing(starling.Memory.open(tmp_path / "bytes.db", agent="alice", llm=llm, extraction=config)) as mem:
+        result = mem.remember("hello")
+    assert result.outcome == "accepted" and not result.extraction_failed
+    channel = result.channel_outcomes["episodic"]
+    assert channel["status"] == "failed"
+    assert channel["failure_detail"] == channel["attempts"][0]["error_detail"] == "invalid �"

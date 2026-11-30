@@ -26,6 +26,16 @@ std::string column_string(sqlite3_stmt* stmt, int col) {
     return text != nullptr ? std::string(text) : std::string();
 }
 
+// A keyed replay skips every channel. The old event row only holds aggregate
+// statement IDs, so do not infer original per-channel results/counts from it.
+void report_replay(RememberOutcome& out, std::string_view reason) {
+    for (const auto* name : {"belief", "general_fact", "episodic"}) {
+        auto& channel = out.channel_outcomes[name];
+        channel.status = "idempotent";
+        channel.skip_reason = reason;
+    }
+}
+
 // events 表里一条行的全部字段(写侧用)。found=false 表示这个 key 还没有行。
 struct EventRow {
     bool found = false;
@@ -302,6 +312,7 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
                 done.outcome       = "idempotent";
                 done.source_preserved = !row.engram_ref.empty();
                 done.structured_claims_persisted = !done.statement_ids.empty();
+                report_replay(done, "event_replay");
                 txn.commit();
                 begun.done = std::move(done);
                 return begun;
@@ -393,6 +404,7 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
             result.outcome       = "idempotent";
             result.source_preserved = true;
             result.structured_claims_persisted = true;
+            report_replay(result, "event_recovered");
             begun.completed = std::move(result);
             break;
         }
@@ -470,6 +482,7 @@ RememberOutcome remember_event_finish(persistence::SqliteAdapter& adapter,
         done.outcome       = "idempotent";
         done.source_preserved = !row.engram_ref.empty();
         done.structured_claims_persisted = !done.statement_ids.empty();
+        report_replay(done, "event_replay");
         txn.commit();                                    // 只读:提交与回滚等价
         return done;
     }

@@ -347,6 +347,13 @@ TEST(ClaimContract, DeterministicSemanticRejectionPersistsSuccessfulEmptyWithout
     const auto persisted = ex.persist(prepared.engram_ref, "Mina", "default", "", extracted);
     EXPECT_EQ(persisted.status, ExtractionRunResult::Status::SUCCESS);
     EXPECT_TRUE(persisted.accepted_statement_ids.empty());
+    const auto& channel = persisted.channel_outcome;
+    EXPECT_EQ(channel.status, "filtered");
+    EXPECT_EQ(channel.filtered_by_reason.at("semantic_rejection"), 1u);
+    ASSERT_EQ(channel.attempts.size(), 1u);
+    EXPECT_EQ(channel.attempts.front().candidate_count, 1u);
+    EXPECT_EQ(channel.attempts.front().retained_count, 0u);
+    EXPECT_FALSE(channel.attempts.front().retry_scheduled);
 }
 
 TEST(ClaimContract, CognitiveFeelAndResponsibilityAreNotEmotionOrTrust) {

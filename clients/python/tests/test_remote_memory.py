@@ -197,6 +197,7 @@ def test_open_and_call_shapes(svc):
         row.subject_id = "x"                                       # frozen
     res = mem.remember_event("k1", "Bob owns auth", interlocutor="bob")
     assert isinstance(res, RememberResult) and res.statement_ids == ["s1"]
+    assert res.channel_outcomes == {}  # protocol 1 services predating the additive field
     assert service.bodies("/call")[-1]["args"] == {"key": "k1", "text": "Bob owns auth",
                                                    "interlocutor": "bob", "epoch": "2026-01-01T00:00:00Z"}
     assert mem.content_ids(["s1"]) == {"s1": "c" * 64}

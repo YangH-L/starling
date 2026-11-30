@@ -242,7 +242,8 @@ class MemoryCore:
         prepared = bundle["prepared"]
         if not prepared.should_extract:
             return {"engram_ref": prepared.engram_ref, "statement_ids": [],
-                    "outcome": prepared.outcome, "extraction_failed": False}
+                    "outcome": prepared.outcome, "extraction_failed": False,
+                    "channel_outcomes": {}}
         extraction_llm = llm or self.llm
         holder_id = bundle["holder_id"]
         interlocutor = bundle["interlocutor"]
