@@ -1,6 +1,7 @@
 #include "starling/vector/source_vector_index.hpp"
 
 #include "starling/vector/vector_math.hpp"
+#include "starling/security/reader_policy.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
 
@@ -122,7 +123,7 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
         ? "SELECT value FROM json_each(?5)" : placeholders(scope.visible_engrams.size(), 5);
     const std::string sql =
         "SELECT m.engram_ref, m.clause_id, m.speaker, m.session_id, m.observed_at,"
-        "       v.index_vector"
+        "       v.index_vector, m.audience_json"
         " FROM source_unit_vectors v"
         " JOIN source_unit_meta m ON m.tenant_id = v.tenant_id"
         "   AND m.engram_ref = v.engram_ref AND m.clause_id = v.clause_id"
@@ -164,6 +165,19 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
     std::vector<SourceVectorHit> hits;
     int rc = SQLITE_OK;
     while ((rc = sqlite3_step(handle.get())) == SQLITE_ROW) {
+        if (!scope.audience.empty()) {
+            const auto unit_readers = nlohmann::json::parse(column_text(handle.get(), 6), nullptr, false);
+            if (!unit_readers.is_array()) {
+                continue;
+            }
+            try {
+                if (!security::covers(unit_readers.get<security::Readers>(), scope.audience)) {
+                    continue;
+                }
+            } catch (const nlohmann::json::exception&) {
+                continue;
+            }
+        }
         const void* blob = sqlite3_column_blob(handle.get(), 5);
         const int blob_bytes = sqlite3_column_bytes(handle.get(), 5);
         if (blob == nullptr || blob_bytes <= 0) {

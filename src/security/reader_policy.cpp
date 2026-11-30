@@ -42,7 +42,7 @@ ReaderPolicy::ReaderPolicy(persistence::Connection& conn,std::string tenant,Read
  bool first=true;
  for(const auto& party:audience_) {
   std::unordered_set<std::string> v;
-  Stmt frontier(conn_.raw(),"SELECT engram_id FROM cognizer_presence_log WHERE tenant_id=?1 AND cognizer_id=?2 AND observed_at<=?3 UNION SELECT source_engram_id FROM cognizer_frontier_facts WHERE tenant_id=?1 AND cognizer_id=?2 AND asserted_at<=?3 AND fact_kind IN ('explicit_told','accessible_source','membership') AND source_engram_id IS NOT NULL EXCEPT SELECT source_engram_id FROM cognizer_frontier_facts WHERE tenant_id=?1 AND cognizer_id=?2 AND asserted_at<=?3 AND fact_kind='explicit_not_told' AND source_engram_id IS NOT NULL");
+  Stmt frontier(conn_.raw(),"SELECT engram_id FROM cognizer_presence_log WHERE tenant_id=?1 AND cognizer_id=?2 AND observed_at<=?3 AND COALESCE(channel,'')!='occluded' UNION SELECT source_engram_id FROM cognizer_frontier_facts WHERE tenant_id=?1 AND cognizer_id=?2 AND asserted_at<=?3 AND fact_kind IN ('explicit_told','accessible_source','membership') AND source_engram_id IS NOT NULL EXCEPT SELECT source_engram_id FROM cognizer_frontier_facts WHERE tenant_id=?1 AND cognizer_id=?2 AND asserted_at<=?3 AND fact_kind='explicit_not_told' AND source_engram_id IS NOT NULL");
   frontier.bind(tenant_,party,as_of_);while(frontier.step_row()) v.insert(col(frontier.raw(),0));
   if(first) {visible_=std::move(v);first=false;}
   else std::erase_if(visible_,[&](const auto& id){return !v.contains(id);});
@@ -54,21 +54,22 @@ bool ReaderPolicy::engram(const std::string& id) const {
  if(!visible_.contains(id)) return false;
  Stmt s(conn_.raw(),"SELECT created_at FROM engrams WHERE tenant_id=? AND id=? AND erased_at IS NULL AND retention_mode='audit_retain'");
  s.bind(tenant_,id);if(!s.step_row()||col(s.raw(),0)>as_of_) return false;
- Stmt light(conn_.raw(),"SELECT readers_json,valid_time FROM engram_ifc_labels WHERE tenant_id=? AND engram_ref=?");
+ Stmt light(conn_.raw(),"SELECT readers_json,valid_time,channel_kind FROM engram_ifc_labels WHERE tenant_id=? AND engram_ref=?");
  light.bind(tenant_,id);
  if(light.step_row()) {
+  if(col(light.raw(),2)=="occluded") return false;
   auto j=Json::parse(col(light.raw(),0),nullptr,false);
   if(!j.is_array()||col(light.raw(),1)>as_of_) return false;
   try {if(!covers(j.get<Readers>(),audience_)) return false;}catch(const Json::exception&){return false;}
  }
  return true;
 }
-bool ReaderPolicy::visit(const std::string& id,std::unordered_set<std::string>& path,std::size_t& fuel,bool historical) const {
+bool ReaderPolicy::visit(const std::string& id,std::unordered_set<std::string>& path,std::size_t& fuel,bool historical,bool bound_observed_at) const {
  if(fuel==0||path.size()>=128||!path.insert(id).second) return false;
  --fuel;
  Stmt s(conn_.raw(),"SELECT evidence_json,derived_from_json,valid_from,valid_to,observed_at,consolidation_state,review_status FROM statements WHERE tenant_id=? AND id=?");
  s.bind(tenant_,id);if(!s.step_row()) return false;
- if(!interval(col(s.raw(),2),historical?std::string():col(s.raw(),3),as_of_)||col(s.raw(),4)>as_of_
+ if(!interval(col(s.raw(),2),historical?std::string():col(s.raw(),3),as_of_)||(bound_observed_at&&col(s.raw(),4)>as_of_)
     ||col(s.raw(),5)=="forgotten"||col(s.raw(),6)=="rejected"||col(s.raw(),6)=="pending_review") return false;
  const auto evidence=Json::parse(col(s.raw(),0),nullptr,false),parents=Json::parse(col(s.raw(),1),nullptr,false);
  if(!evidence.is_array()||!parents.is_array()||(evidence.empty()&&parents.empty())) return false;
@@ -88,11 +89,11 @@ bool ReaderPolicy::visit(const std::string& id,std::unordered_set<std::string>& 
   }
  }
  for(const auto& parent:parents) {
-  if(!parent.is_string()||!visit(parent.get<std::string>(),path,fuel,historical)) return false;
+  if(!parent.is_string()||!visit(parent.get<std::string>(),path,fuel,historical,bound_observed_at)) return false;
  }
  path.erase(id);return true;
 }
-bool ReaderPolicy::statement(const std::string& id,bool historical) const {std::unordered_set<std::string> path;std::size_t fuel=4096;return visit(id,path,fuel,historical);}
+bool ReaderPolicy::statement(const std::string& id,bool historical,bool bound_observed_at) const {std::unordered_set<std::string> path;std::size_t fuel=4096;return visit(id,path,fuel,historical,bound_observed_at);}
 Readers engram_readers(persistence::SqliteAdapter& adapter,const std::string& tenant,const std::string& id,const std::string& as_of) {
  Stmt s(adapter.connection().raw(),"SELECT cognizer_id FROM cognizer_presence_log WHERE tenant_id=?1 AND engram_id=?2 UNION SELECT cognizer_id FROM cognizer_frontier_facts WHERE tenant_id=?1 AND source_engram_id=?2");
  s.bind(tenant,id);Readers r;

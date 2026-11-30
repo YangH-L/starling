@@ -1,4 +1,5 @@
 // test_common_ground_read.cpp -- P2.e CommonGroundContainer.read
+#include "ifc2_fixture.hpp"
 #include "starling/neocortex/common_ground_container.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/tom/common_ground.hpp"
@@ -58,6 +59,7 @@ TEST(CommonGroundRead, RebuildThenRead) {
     Connection& conn = adapter->connection();
     sqlite3* db = conn.raw();
     seed_stmt(db, "s1", "auth");
+    ifc2_fixture::authorize(db, "s1", "default", {"alice", "bob"});
     seed_cg(db, "s1", "grounded");
     CommonGroundContainer cg(*adapter);
     cg.rebuild(conn, "default", "alice::bob", "2026-06-01T09:00:00Z");

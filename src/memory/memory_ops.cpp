@@ -67,16 +67,28 @@ std::string engram_source_item_id(std::string_view source_prefix,
         reinterpret_cast<const char*>(payload.data()), payload.size())).substr(0, 16);
 }
 
+std::string engram_scoped_source_item_id(std::string_view source_prefix,
+                                         std::span<const std::uint8_t> payload,
+                                         const std::vector<std::string>& canonical_readers,
+                                         std::string_view channel_kind) {
+    return engram_source_item_id(source_prefix, payload) + ":" +
+        crypto::sha256_hex(nlohmann::json::array({canonical_readers, std::string(channel_kind)}).dump()).substr(0, 16);
+}
+
 RememberPrepared remember_prepare(persistence::SqliteAdapter& adapter,
                                   const RememberParams& params) {
     governance::require_write_admission(adapter);   // 门前抛 = 零 DB 写
-    const bool light=params.mode==RememberMode::LightIndex;
-    auto readers=params.audience_parties;
-    if(light) {
-        readers.push_back(params.holder_id);if(!params.interlocutor.empty()) readers.push_back(params.interlocutor);
-        readers=security::canonical(std::move(readers));
-        if(params.valid_time_iso8601.empty()||params.session_id.empty()||params.turn_index<0
-           ||(params.channel_kind!="direct"&&params.channel_kind!="remote_feed"&&params.channel_kind!="occluded"&&params.channel_kind!="relay"))
+    const bool light = params.mode == RememberMode::LightIndex;
+    if (params.channel_kind != "direct" && params.channel_kind != "remote_feed"
+        && params.channel_kind != "occluded" && params.channel_kind != "relay") {
+        throw std::invalid_argument("remember_prepare: invalid channel_kind");
+    }
+    auto readers = params.audience_parties;
+    readers.push_back(params.holder_id);
+    if (!params.interlocutor.empty()) readers.push_back(params.interlocutor);
+    readers = security::canonical(std::move(readers));
+    if (light) {
+        if (params.valid_time_iso8601.empty() || params.session_id.empty() || params.turn_index < 0)
             throw std::invalid_argument("LightIndex requires valid_time/session/channel/turn");
     }
     persistence::TransactionGuard ingest_transaction(adapter.connection());
@@ -84,12 +96,17 @@ RememberPrepared remember_prepare(persistence::SqliteAdapter& adapter,
     engram_input.tenant_id              = params.tenant_id;
     engram_input.source.adapter_name    = params.adapter_name;
     engram_input.source.adapter_version = "1";
-    // 内容确定性幂等键:sha256(payload) 前 16 hex。绝不能用进程内随机化的
-    // hash()(历史 bug:跨进程同文本不去重/碰撞静默丢记忆)。
-    engram_input.source.source_item_id =
-        engram_source_item_id(params.source_prefix, params.payload);
-    if(light) engram_input.source.source_item_id += ":"+crypto::sha256_hex(nlohmann::json::array({
-        params.session_id,params.turn_index,params.valid_time_iso8601,params.channel_kind,readers}).dump()).substr(0,16);
+    // 内容 + 规范读者集合 + 信道确定性幂等键：跨受众同文本绝不复用同一 engram，防止 ACL 提权。
+    if (light) {
+        engram_input.source.source_item_id =
+            engram_source_item_id(params.source_prefix, params.payload) + ":" +
+            crypto::sha256_hex(nlohmann::json::array({
+                params.session_id, params.turn_index, params.valid_time_iso8601,
+                params.channel_kind, readers}).dump()).substr(0, 16);
+    } else {
+        engram_input.source.source_item_id = engram_scoped_source_item_id(
+            params.source_prefix, params.payload, readers, params.channel_kind);
+    }
     engram_input.source.source_version = "1";
     engram_input.source.chunk_index    = 0;
     engram_input.source_kind     = schema::SourceKind::USER_INPUT;
@@ -116,12 +133,16 @@ RememberPrepared remember_prepare(persistence::SqliteAdapter& adapter,
     } else {
         prep.outcome = "rejected";
     }
-    if(!light&&!prep.engram_ref.empty()) {
-        auto audience=params.audience_parties;audience.push_back(params.holder_id);
-        if(!params.interlocutor.empty()) audience.push_back(params.interlocutor);
-        audience=security::canonical(std::move(audience));
+    if (!light && !prep.engram_ref.empty()) {
         cognizer::KnowledgeFrontier(adapter).record_presence_from_statement(
-            params.tenant_id,audience,prep.engram_ref,params.created_at_iso8601,adapter.connection());
+            params.tenant_id, readers, prep.engram_ref, params.created_at_iso8601, adapter.connection());
+        auto* db = adapter.connection().raw();
+        for (const auto& party : readers) {
+            persistence::Stmt channel(
+                db, "UPDATE cognizer_presence_log SET channel=? WHERE tenant_id=? AND cognizer_id=? AND engram_id=?");
+            channel.bind(params.channel_kind, params.tenant_id, party, prep.engram_ref);
+            channel.step_done();
+        }
     }
     if(light&&!prep.engram_ref.empty()) {
         auto* db=adapter.connection().raw();

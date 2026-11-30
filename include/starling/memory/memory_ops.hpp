@@ -35,6 +35,10 @@ namespace starling::memoryops {
 /// remember_prepare 写 engram 与 memory_events 的补齐分支找回 engram 共用这一处公式。
 std::string engram_source_item_id(std::string_view source_prefix,
                                   std::span<const std::uint8_t> payload);
+std::string engram_scoped_source_item_id(std::string_view source_prefix,
+                                         std::span<const std::uint8_t> payload,
+                                         const std::vector<std::string>& canonical_readers,
+                                         std::string_view channel_kind);
 
 enum class RememberMode { Extract, LightIndex };
 struct RememberParams {

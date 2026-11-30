@@ -265,9 +265,9 @@ TEST(RetrievalPlanner, SemanticAndStructuredPathsShareHalfOpenStatementValidity)
         const auto result=rig.planner.run(q);
         std::set<std::string> ids;
         for(const auto& entry:result.entries) ids.insert(entry.row.id);
-        EXPECT_EQ(ids,(std::set<std::string>{"start_equal","current","empty"}));
+        EXPECT_EQ(ids,(std::set<std::string>{"start_equal","current","unbounded","empty"}));
         EXPECT_EQ(result.receipt.candidate_counts.fetched,4);
-        EXPECT_EQ(result.receipt.candidate_counts.returned,3);
+        EXPECT_EQ(result.receipt.candidate_counts.returned,4);
         ASSERT_FALSE(result.receipt.scopes_searched.empty());
         EXPECT_EQ(result.receipt.scopes_searched.front(),semantic?"semantic_index":"statement_main");
     }
@@ -408,7 +408,7 @@ TEST(RetrievalPlanner, OptionalObservedAtUpperBoundKeepsLegacyDefault) {
                      "consolidated", 0.5, "2027-01-01T00:00:00Z");
     auto query = rig.q(QueryIntent::FACT_LOOKUP);
     query.subject_id = "Bob"; query.predicate = "works";
-    EXPECT_EQ(rig.planner.run(query).entries.size(), 1U);
+    EXPECT_EQ(rig.planner.run(query).entries.size(), 2U);
     query.bound_statements_by_as_of = true;
     const auto result = rig.planner.run(query);
     ASSERT_EQ(result.entries.size(), 1U);

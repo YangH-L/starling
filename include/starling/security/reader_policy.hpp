@@ -16,10 +16,10 @@ public:
  ReaderPolicy(persistence::SqliteAdapter& adapter,std::string tenant,Readers audience,std::string as_of);
  ReaderPolicy(persistence::Connection& conn,std::string tenant,Readers audience,std::string as_of);
  bool engram(const std::string& id) const;
- bool statement(const std::string& id,bool historical=false) const;
+ bool statement(const std::string& id,bool historical=false,bool bound_observed_at=true) const;
  const std::unordered_set<std::string>& frontier() const {return visible_;}
 private:
- bool visit(const std::string& id,std::unordered_set<std::string>& path,std::size_t& fuel,bool historical) const;
+ bool visit(const std::string& id,std::unordered_set<std::string>& path,std::size_t& fuel,bool historical,bool bound_observed_at) const;
  persistence::Connection& conn_;
  std::string tenant_,as_of_;
  Readers audience_;

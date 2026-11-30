@@ -1,5 +1,6 @@
 #include "starling/retrieval/source_retriever.hpp"
 #include "starling/cognizer/knowledge_frontier.hpp"
+#include "starling/security/reader_policy.hpp"
 #include "starling/retrieval/retrieval_planner.hpp"
 #include "starling/retrieval/claim_evidence.hpp"
 #include "starling/extractor/claim_contract.hpp"
@@ -1394,6 +1395,7 @@ std::string retain_source_turns(persistence::SqliteAdapter& adapter,
         memoryops::RememberParams params;
         params.tenant_id=tenant_id; params.holder_id=holder; params.adapter_name="source_turns";
         params.source_prefix="source-"+holder+"-"; params.created_at_iso8601=created_at;
+        params.audience_parties=group.audience;
         params.payload.assign(payload.begin(),payload.end());
         const auto stored=memoryops::remember_prepare(adapter,params);
         if (!stored.should_extract || stored.engram_ref.empty()) {
@@ -1518,6 +1520,11 @@ std::string ObserverRetriever::run(const ObserverQuery& q) {
     std::vector<Source> sources;
     std::vector<Source> source_pool;
     auto& conn=adapter_.connection();
+    const bool has_explicit_audience = !q.audience_parties.empty();
+    std::optional<security::ReaderPolicy> audience_policy;
+    if (has_explicit_audience) {
+        audience_policy.emplace(adapter_, q.tenant_id, q.audience_parties, q.as_of_iso8601);
+    }
     if (q.mode!="statements") {
         std::set<std::string> seen_turns;
         auto st=prepare(conn.raw(),"SELECT d.holder_id,d.engram_ref,d.registered_at,e.payload_inline,e.content_hash "
@@ -1526,11 +1533,24 @@ std::string ObserverRetriever::run(const ObserverQuery& q) {
             "AND e.retention_mode='audit_retain' AND e.payload_inline IS NOT NULL "
             "AND julianday(d.registered_at)<=julianday(?3) AND julianday(e.created_at)<=julianday(?3) "
             "ORDER BY julianday(d.registered_at),julianday(e.created_at),d.engram_ref");
+        auto unit_acl_st=prepare(conn.raw(),
+            "SELECT audience_json FROM source_unit_meta WHERE tenant_id=?1 AND engram_ref=?2 AND clause_id=?3");
         for (const auto& holder:holders) {
+            std::optional<security::ReaderPolicy> holder_policy;
+            if (!has_explicit_audience) {
+                holder_policy.emplace(adapter_, q.tenant_id, security::Readers{holder}, q.as_of_iso8601);
+            }
+            const auto& active_policy = has_explicit_audience ? *audience_policy : *holder_policy;
+            const security::Readers required_audience = has_explicit_audience
+                ? q.audience_parties : security::Readers{holder};
             sqlite3_reset(st.get()); sqlite3_clear_bindings(st.get());
             bind_sv(st.get(),1,q.tenant_id);bind_sv(st.get(),2,holder);bind_sv(st.get(),3,q.as_of_iso8601);
             int rc;
             while ((rc=sqlite3_step(st.get()))==SQLITE_ROW) {
+                const std::string engram_id = column(st.get(),1);
+                if (!active_policy.engram(engram_id)) {
+                    bump("filtered");continue;
+                }
                 const auto* bytes=static_cast<const char*>(sqlite3_column_blob(st.get(),3));
                 const auto length=sqlite3_column_bytes(st.get(),3);
                 if ((bytes == nullptr) || length<=0) {bump("filtered");continue;}
@@ -1545,6 +1565,25 @@ std::string ObserverRetriever::run(const ObserverQuery& q) {
                         bump("candidates");
                         if (!unit.contains("speaker") || unit.at("speaker")!=holder || !unit.contains("utterance")) {
                             bump("filtered");continue;
+                        }
+                        if (unit.contains("audience")) {
+                            if (!unit.at("audience").is_array()) {bump("filtered");continue;}
+                            if (!security::covers(unit.at("audience").get<security::Readers>(), required_audience)) {
+                                bump("filtered");continue;
+                            }
+                        }
+                        if (unit.contains("clause_id") && unit.at("clause_id").is_string()) {
+                            sqlite3_reset(unit_acl_st.get()); sqlite3_clear_bindings(unit_acl_st.get());
+                            bind_sv(unit_acl_st.get(), 1, q.tenant_id);
+                            bind_sv(unit_acl_st.get(), 2, engram_id);
+                            bind_sv(unit_acl_st.get(), 3, unit.at("clause_id").get<std::string>());
+                            if (sqlite3_step(unit_acl_st.get()) == SQLITE_ROW) {
+                                const auto meta_readers = Json::parse(column(unit_acl_st.get(), 0), nullptr, false);
+                                if (!meta_readers.is_array()
+                                    || !security::covers(meta_readers.get<security::Readers>(), required_audience)) {
+                                    bump("filtered");continue;
+                                }
+                            }
                         }
                         auto observed=unit.value("observed_at",Json(nullptr));
                         Source s;
@@ -1645,6 +1684,7 @@ std::string ObserverRetriever::run(const ObserverQuery& q) {
         RetrievalPlanner planner(adapter_,semantic_);
         for (const auto& holder:holders) {
             PlannerQuery pq; pq.tenant_id=q.tenant_id; pq.querier=holder;
+            pq.audience_parties=q.audience_parties;
             pq.text=q.question; pq.as_of_iso8601=q.as_of_iso8601; pq.k=q.k;
             pq.query_id="observer-"+holder;
             const auto result=planner.run(pq);

@@ -83,24 +83,20 @@ void insert_engram(persistence::SqliteAdapter& a,
                    const std::string& engram_id,
                    const std::string& tenant_id) {
     static constexpr const char* kSql =
-        "INSERT INTO engrams("
-        "  id, tenant_id, adapter_name, adapter_version, source_item_id, source_version,"
-        "  chunk_index, source_kind, ingest_mode, privacy_class, retention_mode,"
-        "  declared_transformations, byte_preserving, payload_bytes, redacted_content,"
-        "  content_hash, content_hash_algorithm, created_at"
+        "INSERT OR IGNORE INTO engrams("
+        "  id, tenant_id, source_kind, ingest_policy, ingest_mode, privacy_class,"
+        "  retention_mode, source_item_id, content_hash, payload_inline, created_at"
         ") VALUES ("
-        "  ?, ?, 'test', '1.0', 'src1', 'v1',"
-        "  0, 'user_input', 'whole_record', 'internal', 'audit_retain',"
-        "  '', 1, '', NULL,"
-        "  'abc123', 'sha256', '2026-04-15T00:00:00Z'"
+        "  ?1, ?2, 'user_input', 'test', 'whole_record', 'internal',"
+        "  'audit_retain', ?1, 'abc123', 'fixture payload', '2026-04-15T00:00:00Z'"
         ")";
     sqlite3_stmt* raw = nullptr;
     sqlite3* db = a.connection().raw();
-    if (sqlite3_prepare_v2(db, kSql, -1, &raw, nullptr) != SQLITE_OK) return;
+    ASSERT_EQ(sqlite3_prepare_v2(db, kSql, -1, &raw, nullptr), SQLITE_OK) << sqlite3_errmsg(db);
     persistence::StmtHandle h{raw};
     sqlite3_bind_text(raw, 1, engram_id.c_str(),  -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(raw, 2, tenant_id.c_str(),  -1, SQLITE_TRANSIENT);
-    sqlite3_step(raw);  // ignore error (FK not enforced in :memory:)
+    ASSERT_EQ(sqlite3_step(raw), SQLITE_DONE) << sqlite3_errmsg(db);
 }
 
 // Build a statement evidence_json that references a single engram_id.

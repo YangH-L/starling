@@ -17,6 +17,9 @@ struct PatternCompletionParams {
     double theta_propagate = 0.05;
     double decay = 0.5;            // 每步衰减
     std::string trace_id, query_id;
+    std::vector<std::string> audience_parties;
+    std::string as_of_iso8601;
+    bool enforce_reader_policy = false;
 };
 
 struct CompletionScored { StatementRow row; double activation; };

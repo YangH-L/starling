@@ -206,7 +206,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     audience.push_back(q.querier);audience.push_back(perspective);
     audience=security::canonical(std::move(audience));
     security::ReaderPolicy policy(adapter_,q.tenant_id,audience,q.as_of_iso8601);
-    const bool need_mask=true;
+    const bool is_history = (q.intent == QueryIntent::HISTORY);
     const auto& visible=policy.frontier();
     const auto& source_visible=visible;
     if(q.source_lane) validate_source_lane(*q.source_lane);
@@ -220,12 +220,14 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     const std::string cg_other = q.target.empty() ? perspective : q.target;
     rc.common_ground_degenerate = cg_other == q.querier;
     if (!rc.common_ground_degenerate) {
-    for (const auto& e : tom::common_ground::query(adapter_, q.querier, cg_other,
-                                                   q.tenant_id, q.as_of_iso8601)) {
-        if (e.status == "grounded") pctx.common_ids.insert(e.statement_id);
-        if (e.status == "recanted") pctx.recanted_ids.insert(e.statement_id);
-    }
-
+        for (const auto& e : tom::common_ground::query(adapter_, q.querier, cg_other,
+                                                       q.tenant_id, q.as_of_iso8601)) {
+            if (!policy.statement(e.statement_id, is_history, q.bound_statements_by_as_of)) {
+                continue;
+            }
+            if (e.status == "grounded") pctx.common_ids.insert(e.statement_id);
+            if (e.status == "recanted") pctx.recanted_ids.insert(e.statement_id);
+        }
     }
 
     // ── 3. plan:Intent→Path。────────────────────────────────────────────
@@ -317,24 +319,30 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         sql += extra_where;
         sql += kStableTail;
         if (q.bound_statements_by_as_of) { sql += " AND (observed_at IS NULL OR observed_at = '' OR observed_at <= ?9) "; }
-        sql += (q.intent == QueryIntent::HISTORY)
-                   ? " ORDER BY observed_at ASC LIMIT ?5"
-                   : " ORDER BY observed_at DESC LIMIT ?5";
+        // Do NOT apply SQL LIMIT before ReaderPolicy filtering: unauthorized rows must
+        // never starve authorized rows or leak existence via fetched counts.
+        sql += is_history
+                   ? " ORDER BY observed_at ASC"
+                   : " ORDER BY observed_at DESC";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
             throw make_sqlite_error(db, "planner: statement_main prepare");
-}
+        }
         StmtHandle h(raw);
         bind_sv(h.get(), 1, q.tenant_id);
         bind_sv(h.get(), 2, step.holder_scope);
-        if (!q.subject_id.empty()) { bind_sv(h.get(), 3, q.subject_id);
-}
-        if (!q.predicate.empty()) {  bind_sv(h.get(), 4, q.predicate);
-}
-        sqlite3_bind_int(h.get(), 5, step.max_candidates);
+        if (!q.subject_id.empty()) { bind_sv(h.get(), 3, q.subject_id); }
+        if (!q.predicate.empty()) {  bind_sv(h.get(), 4, q.predicate); }
         bind_sv(h.get(), 9, q.as_of_iso8601);
-        while (sqlite3_step(h.get()) == SQLITE_ROW) { fetched.push_back(read_row(h.get()));
-}
+        int added = 0;
+        while (added < step.max_candidates && sqlite3_step(h.get()) == SQLITE_ROW) {
+            auto row = read_row(h.get());
+            if (!policy.statement(row.row.id, is_history, q.bound_statements_by_as_of)) {
+                continue;
+            }
+            fetched.push_back(std::move(row));
+            ++added;
+        }
     };
     auto fetch_by_id = [&](const std::string& id, const SemanticScored* semantic_row=nullptr) {
         sqlite3_stmt* raw = nullptr;
@@ -359,12 +367,15 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         }
         bind_sv(h.get(), 9, q.as_of_iso8601);
         if (sqlite3_step(h.get()) == SQLITE_ROW) {
-            auto f=read_row(h.get());
+            auto f = read_row(h.get());
+            if (!policy.statement(f.row.id, is_history, q.bound_statements_by_as_of)) {
+                return;
+            }
             if (semantic_row != nullptr) {
                 // Keep the semantic DTO and cosine score, but materialize only
                 // after the same visibility/time query used by structured paths.
-                f.row=semantic_row->row;
-                f.base=semantic_row->score;
+                f.row = semantic_row->row;
+                f.base = semantic_row->score;
             }
             fetched.push_back(std::move(f));
         }
@@ -379,6 +390,11 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         sp.tenant_id = q.tenant_id; sp.holder_id = step.holder_scope;
         sp.query_text = q.text; sp.k = step.max_candidates;
         sp.trace_id = q.trace_id; sp.query_id = q.query_id;
+        sp.audience_parties = audience;
+        sp.as_of_iso8601 = q.as_of_iso8601;
+        sp.enforce_reader_policy = true;
+        sp.bound_statements_by_as_of = q.bound_statements_by_as_of;
+        sp.historical = is_history;
         const auto sr = semantic_.vector_recall(conn, sp);
         for (const auto& [identity, reason] : sr.receipt.claim_exclusions)
             record_claim_exclusion(rc, identity.first, identity.second, reason);
@@ -455,6 +471,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         sscope.visible_engrams.insert(source_visible.begin(), source_visible.end());
         sscope.as_of = q.as_of_iso8601;
         sscope.include_unknown_time = false;   // §4.2：无时间的 unit 不进召回
+        sscope.audience = audience;
 
         if (!q.text.empty() && !sscope.visible_engrams.empty()) {
             try {
@@ -466,15 +483,45 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                 } else {
                     // 迭代回填：批量倍增，直到凑够 k 或遍历完符合条件集合。
                     // 左脑用自己的 k_source（0 表示沿用 q.k，保持旧行为）。
+                    auto unit_authorized = [&](const std::string& engram_ref, const std::string& clause_id) -> bool {
+                        if (!policy.engram(engram_ref)) return false;
+                        sqlite3_stmt* raw = nullptr;
+                        if (sqlite3_prepare_v2(db,
+                                "SELECT audience_json FROM source_unit_meta WHERE tenant_id=?1 AND engram_ref=?2 AND clause_id=?3",
+                                -1, &raw, nullptr) != SQLITE_OK) {
+                            return false;
+                        }
+                        StmtHandle handle(raw);
+                        bind_sv(handle.get(), 1, q.tenant_id);
+                        bind_sv(handle.get(), 2, engram_ref);
+                        bind_sv(handle.get(), 3, clause_id);
+                        if (sqlite3_step(handle.get()) != SQLITE_ROW) return false;
+                        const auto* ptr = sqlite3_column_text(handle.get(), 0);
+                        const std::string raw_json = ptr != nullptr
+                            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+                            ? std::string(reinterpret_cast<const char*>(ptr))
+                            : std::string();
+                        const auto unit_readers = nlohmann::json::parse(raw_json, nullptr, false);
+                        if (!unit_readers.is_array()) return false;
+                        try {
+                            return security::covers(unit_readers.get<security::Readers>(), audience);
+                        } catch (const nlohmann::json::exception&) {
+                            return false;
+                        }
+                    };
                     const int target = deps.budget_router_enabled ? deps.k_max : (deps.k_source > 0 ? deps.k_source : q.k);
                     int want = target;
                     int fetched_count = 0;
-                    while (want <= deps.k_max) {
+                    constexpr int kSourceOverfetchCap = 4096;
+                    const int max_want = std::max(deps.k_max, kSourceOverfetchCap);
+                    while (want <= max_want) {
                         const auto batch = deps.index->search(
                             conn, query_vec.vector, want, sscope);
-                        fetched_count = static_cast<int>(batch.size());
                         source_hits.clear();
                         for (const auto& hit : batch) {
+                            if (!unit_authorized(hit.engram_ref, hit.clause_id)) {
+                                continue;
+                            }
                             SourceEntryOut entry;
                             entry.engram_ref = hit.engram_ref;
                             entry.clause_id = hit.clause_id;
@@ -482,10 +529,13 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                             entry.session_id = hit.session_id;
                             entry.score = hit.score;
                             source_hits.push_back(std::move(entry));
+                            if (static_cast<int>(source_hits.size()) >= target) break;
                         }
+                        fetched_count = static_cast<int>(source_hits.size());
                         if (fetched_count >= target) { break; }
-                        if (fetched_count < want) { break; }  // 已遍历完
-                        want *= 2;
+                        if (static_cast<int>(batch.size()) < want) { break; }  // 已遍历完
+                        if (want == max_want) { break; }
+                        want = std::min(max_want, want > max_want / 2 ? max_want : want * 2);
                     }
                     if (fetched_count >= deps.k_max && fetched_count >= target) {
                         rc.source_truncated = 1;
@@ -592,19 +642,12 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         source_hits = std::move(verified);
     }
 
-    // mask 应用:rerank 之前(spec :107 位序硬约束);all evidence and transitive parents must be authorized。
-    std::int64_t masked = 0;
-    const std::size_t before_mask = fetched.size();
-    if (need_mask) {
-        std::vector<FetchedRow> kept;
-        kept.reserve(fetched.size());
-        for (auto& f : fetched) {
-            if (policy.statement(f.row.id,q.intent==QueryIntent::HISTORY)) kept.push_back(std::move(f));
-            else ++masked;
-        }
-        fetched = std::move(kept);
-    }
-    rc.frontier_masked_count = masked;
+    // Defense-in-depth post-check: all rows were already filtered through ReaderPolicy
+    // during fetch. Preserve strict non-interference by never disclosing masked counts.
+    std::erase_if(fetched, [&](const FetchedRow& f) {
+        return !policy.statement(f.row.id, is_history, q.bound_statements_by_as_of);
+    });
+    rc.frontier_masked_count = 0;
 
     // Direct evidence eligibility is checked after tenant/perspective masking,
     // before ranking; malformed certificates cannot become answer context.
@@ -695,9 +738,13 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             bind_sv(h.get(), 1, q.tenant_id);
             while (sqlite3_step(h.get()) == SQLITE_ROW) {
                 const auto* p = sqlite3_column_text(h.get(), 0);
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                if (p != nullptr) { pctx.todo_ids.insert(reinterpret_cast<const char*>(p));
-}
+                if (p != nullptr) {
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+                    const std::string sid(reinterpret_cast<const char*>(p));
+                    if (policy.statement(sid, is_history, q.bound_statements_by_as_of)) {
+                        pctx.todo_ids.insert(sid);
+                    }
+                }
             }
         }
     }
@@ -711,12 +758,19 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             while (sqlite3_step(h.get()) == SQLITE_ROW) {
                 const auto* a = sqlite3_column_text(h.get(), 0);
                 const auto* dst_text = sqlite3_column_text(h.get(), 1);
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                if (a != nullptr) { pctx.conflict_ids.insert(reinterpret_cast<const char*>(a));
-}
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                if (dst_text != nullptr) { pctx.conflict_ids.insert(reinterpret_cast<const char*>(dst_text));
-}
+                if (a != nullptr && dst_text != nullptr) {
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+                    const std::string src_id(reinterpret_cast<const char*>(a));
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+                    const std::string dst_id(reinterpret_cast<const char*>(dst_text));
+                    // Non-interference: only conflicts where BOTH endpoints are authorized
+                    // to the current audience can mark [CONFLICT] or trigger abstention.
+                    if (policy.statement(src_id, is_history, q.bound_statements_by_as_of)
+                        && policy.statement(dst_id, is_history, q.bound_statements_by_as_of)) {
+                        pctx.conflict_ids.insert(src_id);
+                        pctx.conflict_ids.insert(dst_id);
+                    }
+                }
             }
         }
     }
@@ -845,7 +899,8 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     // 会被语句门槛误杀（阶段 A 冒烟发现）。
     abstain_input.max_score = breakdown.empty() ? 0.0 : breakdown.front().final_score;
     abstain_input.source_evidence = source_is_evidence || gist_is_evidence;
-    abstain_input.frontier_denied = need_mask && before_mask > 0 && cands.empty() && !source_is_evidence && !gist_is_evidence;
+    // Strict non-interference: never emit a distinguishing "frontier_deny" existence oracle.
+    abstain_input.frontier_denied = false;
     if (!cands.empty()) {
         bool all_recanted = true;
         for (const auto& c : cands)

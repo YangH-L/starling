@@ -55,6 +55,7 @@ struct SourceSearchScope {
     std::set<std::string>    visible_engrams;
     std::string              as_of;                // ISO-8601；空 = 不做时间上界
     bool                     include_unknown_time = false;  // observed_at IS NULL 是否参与
+    std::vector<std::string> audience;             // Non-empty => unit audience_json must cover audience before top_k
 };
 
 class SourceVectorIndex {

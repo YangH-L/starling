@@ -273,6 +273,7 @@ std::unordered_set<std::string> KnowledgeFrontier::visible_engrams_at(
     const char* sql =
         "SELECT engram_id FROM cognizer_presence_log "
         " WHERE tenant_id = ?1 AND cognizer_id = ?2 AND observed_at <= ?3 "
+        "   AND COALESCE(channel, '') != 'occluded' "
         "UNION "
         "SELECT source_engram_id FROM cognizer_frontier_facts "
         " WHERE tenant_id = ?1 AND cognizer_id = ?2 "

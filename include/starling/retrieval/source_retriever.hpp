@@ -47,6 +47,9 @@ struct ObserverQuery {
     // Zero preserves the historical alternating source/statement order.
     int min_source_items = 0;
     bool include_unknown_time = false;
+    // Explicit IFC audience intersection. When non-empty, ReaderPolicy enforces
+    // strict intersection across audience_parties (never union across allowed_holders).
+    std::vector<std::string> audience_parties;
 };
 
 class ObserverRetriever {

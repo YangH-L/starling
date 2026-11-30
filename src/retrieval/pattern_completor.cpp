@@ -12,7 +12,9 @@
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/security/reader_policy.hpp"
 #include "starling/store/sqlite_meta_store.hpp"
+#include <optional>
 
 namespace starling::retrieval {
 
@@ -120,6 +122,23 @@ CompletionResult PatternCompletor::complete(persistence::Connection& conn,
                                             const PatternCompletionParams& params) {
     CompletionResult out;
 
+    const bool enforce_policy = params.enforce_reader_policy || !params.audience_parties.empty();
+    std::optional<security::ReaderPolicy> policy;
+    if (enforce_policy) {
+        security::Readers effective_audience = params.audience_parties;
+        if (!params.holder_id.empty()) {
+            effective_audience.push_back(params.holder_id);
+        }
+        if (effective_audience.empty()) {
+            out.receipt.sufficiency_status = Sufficiency::MISSING_INFO;
+            return out;
+        }
+        const std::string as_of = params.as_of_iso8601.empty()
+            ? security::utc_now()
+            : params.as_of_iso8601;
+        policy.emplace(conn, params.tenant_id, std::move(effective_audience), as_of);
+    }
+
     // Step 1: seeds via vector_recall (privacy-first; reused verbatim).
     SemanticRetrieverParams sp;
     sp.tenant_id = params.tenant_id;
@@ -129,6 +148,9 @@ CompletionResult PatternCompletor::complete(persistence::Connection& conn,
     sp.k = params.seed_k;
     sp.trace_id = params.trace_id;
     sp.query_id = params.query_id;
+    sp.audience_parties = params.audience_parties;
+    sp.as_of_iso8601 = params.as_of_iso8601;
+    sp.enforce_reader_policy = enforce_policy;
     auto seeds = seeds_.vector_recall(conn, sp);
     out.degraded = seeds.degraded;
     out.receipt.trace_id = params.trace_id;
@@ -167,14 +189,17 @@ CompletionResult PatternCompletor::complete(persistence::Connection& conn,
             if (contrib < params.theta_propagate) continue;
             auto checked = eligible.find(e.target_id);
             if (checked == eligible.end()) {
-                const auto row = fetch_row(conn, e.target_id, params.tenant_id);
-                bool allowed = !row.id.empty();
+                bool allowed = !policy || policy->statement(e.target_id);
                 if (allowed) {
-                    ++out.receipt.candidate_counts.fetched;
-                    const auto reason = claim_evidence_error(conn, row);
-                    allowed = reason.empty();
-                    if (!allowed)
-                        record_claim_exclusion(out.receipt, row.tenant_id, row.id, reason);
+                    const auto row = fetch_row(conn, e.target_id, params.tenant_id);
+                    allowed = !row.id.empty();
+                    if (allowed) {
+                        ++out.receipt.candidate_counts.fetched;
+                        const auto reason = claim_evidence_error(conn, row);
+                        allowed = reason.empty();
+                        if (!allowed)
+                            record_claim_exclusion(out.receipt, row.tenant_id, row.id, reason);
+                    }
                 }
                 checked = eligible.emplace(e.target_id, allowed).first;
             }

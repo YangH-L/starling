@@ -3,13 +3,16 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/security/reader_policy.hpp"
 #include "starling/store/sqlite_meta_store.hpp"
 
 namespace starling::retrieval {
@@ -46,15 +49,30 @@ SemanticResult SemanticRetriever::vector_recall(persistence::Connection& conn,
     // 上面的 holder/perspective 与 review 守卫照旧,不受它影响。
     scope.include_volatile = params.include_volatile;
 
-    // Step 3: top-k search (visibility/privacy predicate pushed into search).
-    auto scored = index_.search_topk(conn, q, params.k, scope);
+    const bool enforce_policy = params.enforce_reader_policy || !params.audience_parties.empty();
+    std::optional<security::ReaderPolicy> policy;
+    if (enforce_policy) {
+        security::Readers effective_audience = params.audience_parties;
+        if (!params.holder_id.empty()) {
+            effective_audience.push_back(params.holder_id);
+        }
+        if (effective_audience.empty()) {
+            SemanticResult empty;
+            empty.degraded = false;
+            empty.receipt.trace_id = params.trace_id;
+            empty.receipt.query_id = params.query_id;
+            empty.receipt.sufficiency_status = Sufficiency::MISSING_INFO;
+            return empty;
+        }
+        const std::string as_of = params.as_of_iso8601.empty()
+            ? security::utc_now()
+            : params.as_of_iso8601;
+        policy.emplace(conn, params.tenant_id, std::move(effective_audience), as_of);
+    }
 
-    // Step 4: 逐个 scored 结果取整行 —— P3.b1 phase 3:读收编进 MetaStore。
-    // query_statements 的默认守卫(state IN(consolidated,archived) + review
-    // NOT IN(rejected,pending_review))即原 kSelectByIdSql 的 visibility 二次
-    // 校验(spec §7);删/状态变 → 空结果 → skip(原 SQLITE_DONE 路径)。
-    // include_volatile 时状态集显式加上 volatile,与 search_topk 一致;
-    // default_review_guard 不动。
+    // Step 3 & 4: top-k search with iterative over-fetch when ReaderPolicy is active
+    // so unauthorized high-scoring statements never starve authorized hits and never
+    // leak into claim_exclusions or fetched counts.
     store::SqliteMetaStore meta(conn);
     const std::vector<std::string> states =
         params.include_volatile
@@ -64,21 +82,43 @@ SemanticResult SemanticRetriever::vector_recall(persistence::Connection& conn,
     result.degraded = false;
     result.receipt.trace_id = params.trace_id;
     result.receipt.query_id = params.query_id;
-    for (const auto& s : scored) {
-        store::StatementFilter f;
-        f.tenant_id = params.tenant_id;
-        f.id_in = {s.stmt_id};
-        f.consolidation_states = states;
-        const auto rows = meta.query_statements(f);
-        if (rows.empty()) continue;
-        ++result.receipt.candidate_counts.fetched;
-        const auto reason = claim_evidence_error(conn, rows.front());
-        if (!reason.empty()) {
-            record_claim_exclusion(result.receipt, rows.front().tenant_id, rows.front().id, reason);
-            continue;
+
+    if (params.k <= 0) {
+        result.receipt.sufficiency_status = Sufficiency::MISSING_INFO;
+        return result;
+    }
+
+    std::unordered_set<std::string> seen_ids;
+    int want = params.k;
+    constexpr int kMaxOverfetch = 100000;
+    while (static_cast<int>(result.rows.size()) < params.k) {
+        auto scored = index_.search_topk(conn, q, want, scope);
+        for (const auto& s : scored) {
+            if (static_cast<int>(result.rows.size()) >= params.k) break;
+            if (!seen_ids.insert(s.stmt_id).second) continue;
+            if (policy && !policy->statement(s.stmt_id, params.historical,
+                                             params.bound_statements_by_as_of)) {
+                continue;
+            }
+            store::StatementFilter f;
+            f.tenant_id = params.tenant_id;
+            f.id_in = {s.stmt_id};
+            f.consolidation_states = states;
+            const auto rows = meta.query_statements(f);
+            if (rows.empty()) continue;
+            ++result.receipt.candidate_counts.fetched;
+            const auto reason = claim_evidence_error(conn, rows.front());
+            if (!reason.empty()) {
+                record_claim_exclusion(result.receipt, rows.front().tenant_id, rows.front().id, reason);
+                continue;
+            }
+            record_claim_link(conn, result.receipt, rows.front());
+            result.rows.push_back(SemanticScored{rows.front(), s.score});
         }
-        record_claim_link(conn, result.receipt, rows.front());
-        result.rows.push_back(SemanticScored{rows.front(), s.score});
+        if (!policy || static_cast<int>(scored.size()) < want || want >= kMaxOverfetch) {
+            break;
+        }
+        want = std::min(kMaxOverfetch, want > kMaxOverfetch / 2 ? kMaxOverfetch : want * 2);
     }
     result.receipt.candidate_counts.returned = static_cast<std::int64_t>(result.rows.size());
     result.receipt.sufficiency_status = result.rows.empty() ? Sufficiency::MISSING_INFO : Sufficiency::SUFFICIENT;

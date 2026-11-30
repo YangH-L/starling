@@ -14,6 +14,8 @@
 #include "starling/final_query_assertion.hpp"
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/security/reader_policy.hpp"
+#include <optional>
 
 namespace starling::retrieval {
 
@@ -89,26 +91,37 @@ constexpr const char* kPerspectivePredicate =
 // idiom as any_evidence_erased above). The subquery computes the visible
 // set at query time from cognizer_presence_log + cognizer_frontier_facts.
 constexpr const char* kFrontierExistsPredicate =
-    "   AND EXISTS ( "
+    "   AND json_valid(statements.evidence_json) "
+    "   AND json_type(statements.evidence_json) = 'array' "
+    "   AND json_array_length(statements.evidence_json) > 0 "
+    "   AND NOT EXISTS ( "
     "         SELECT 1 "
-    "           FROM ( "
-    "             SELECT engram_id FROM cognizer_presence_log "
-    "              WHERE tenant_id=?1 AND cognizer_id=?2 "
-    "                AND observed_at <= ?5 "
-    "             UNION "
-    "             SELECT source_engram_id FROM cognizer_frontier_facts "
-    "              WHERE tenant_id=?1 AND cognizer_id=?2 "
-    "                AND fact_kind IN ('explicit_told','accessible_source','membership') "
-    "                AND asserted_at <= ?5 "
-    "                AND source_engram_id IS NOT NULL "
-    "             EXCEPT "
-    "             SELECT source_engram_id FROM cognizer_frontier_facts "
-    "              WHERE tenant_id=?1 AND cognizer_id=?2 "
-    "                AND fact_kind = 'explicit_not_told' "
-    "                AND asserted_at <= ?5 "
-    "                AND source_engram_id IS NOT NULL "
-    "           ) AS visible "
-    "          WHERE statements.evidence_json LIKE '%' || visible.engram_id || '%' "
+    "           FROM json_each(statements.evidence_json) AS ev "
+    "          WHERE json_type(ev.value) != 'object' "
+    "             OR (json_extract(ev.value, '$.engram_ref') IS NOT NULL "
+    "                 AND json_extract(ev.value, '$.engram_id') IS NOT NULL "
+    "                 AND json_extract(ev.value, '$.engram_ref') != json_extract(ev.value, '$.engram_id')) "
+    "             OR COALESCE(json_extract(ev.value, '$.engram_ref'), "
+    "                         json_extract(ev.value, '$.engram_id')) IS NULL "
+    "             OR COALESCE(json_extract(ev.value, '$.engram_ref'), "
+    "                         json_extract(ev.value, '$.engram_id')) NOT IN ( "
+    "                   SELECT engram_id FROM cognizer_presence_log "
+    "                    WHERE tenant_id=?1 AND cognizer_id=?2 "
+    "                      AND observed_at <= ?5 "
+    "                      AND COALESCE(channel, '') != 'occluded' "
+    "                   UNION "
+    "                   SELECT source_engram_id FROM cognizer_frontier_facts "
+    "                    WHERE tenant_id=?1 AND cognizer_id=?2 "
+    "                      AND fact_kind IN ('explicit_told','accessible_source','membership') "
+    "                      AND asserted_at <= ?5 "
+    "                      AND source_engram_id IS NOT NULL "
+    "                   EXCEPT "
+    "                   SELECT source_engram_id FROM cognizer_frontier_facts "
+    "                    WHERE tenant_id=?1 AND cognizer_id=?2 "
+    "                      AND fact_kind = 'explicit_not_told' "
+    "                      AND asserted_at <= ?5 "
+    "                      AND source_engram_id IS NOT NULL "
+    "                ) "
     "       ) ";
 
 // Returns true iff `evidence_json` references at least one engram whose
@@ -187,7 +200,8 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
     std::string final_sql = params.holder_perspective.empty()
         ? std::string(kSelectSqlBase)
         : std::string(kSelectSqlBase) + kPerspectivePredicate;
-    if (params.apply_frontier_filter) {
+    const bool enforce_policy = params.apply_frontier_filter || !params.audience_parties.empty();
+    if (enforce_policy) {
         final_sql += kFrontierExistsPredicate;
     }
     if (!adapter_.check_final_query(final_sql)) {
@@ -218,7 +232,7 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
         {"review_status_exclude", "rejected|pending_review"},
         {"as_of",                 params.as_of_iso8601},
         {"evidence_erased",       "exclude"},
-        {"frontier_applied",      params.apply_frontier_filter ? "true" : "false"},
+        {"frontier_applied",      enforce_policy ? "true" : "false"},
         // frontier_masked_count placeholder — updated after the query runs.
         {"frontier_masked_count", "0"},
     };
@@ -229,8 +243,16 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
     // P2.a: When apply_frontier_filter is true, compute the pre-filter count
     // (same query but WITHOUT the frontier EXISTS predicate) so we can derive
     // frontier_masked_count = pre_filter_count - post_filter_count.
+    std::optional<security::ReaderPolicy> reader_policy;
+    if (enforce_policy) {
+        security::Readers effective_audience = params.audience_parties;
+        effective_audience.push_back(params.holder_id);
+        reader_policy.emplace(conn, params.tenant_id, std::move(effective_audience),
+                              params.as_of_iso8601);
+    }
+
     std::int64_t pre_frontier_count = 0;
-    if (params.apply_frontier_filter) {
+    if (enforce_policy) {
         // Build the no-frontier SQL (base + optional perspective, no EXISTS).
         const std::string no_frontier_sql =
             params.holder_perspective.empty()
@@ -302,8 +324,6 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
                 std::string("basic_retrieve step failed: ")
                 + sqlite3_errmsg(db));
         }
-        result.receipt.candidate_counts.fetched += 1;
-
         StatementRow row;
         row.id                      = col_text(0);
         row.tenant_id               = col_text(1);
@@ -330,6 +350,11 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
         row.provenance              = col_text(22);
         row.nesting_depth           = sqlite3_column_int(raw, 23);
 
+        if (reader_policy && !reader_policy->statement(row.id)) {
+            continue;
+        }
+        result.receipt.candidate_counts.fetched += 1;
+
         if (any_evidence_erased(conn, row.tenant_id, row.evidence_json)) {
             result.receipt.candidate_counts.dropped_by_evidence_erasure += 1;
             result.receipt.evidence_erased_count += 1;
@@ -355,7 +380,7 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
     // Post-filter row count = fetched (after evidence-erasure drops) + evidence
     // erasure drops. We compare pre_frontier_count against fetched to get the
     // count of rows the frontier filter removed.
-    if (params.apply_frontier_filter) {
+    if (enforce_policy) {
         const std::int64_t post_count = result.receipt.candidate_counts.fetched;
         result.receipt.frontier_masked_count =
             pre_frontier_count > post_count ? pre_frontier_count - post_count : 0;

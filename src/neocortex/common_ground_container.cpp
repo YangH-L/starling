@@ -204,19 +204,32 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
     v.found = true;
     auto j = nlohmann::json::parse(content, nullptr, false);
 
-    std::optional<security::ReaderPolicy> policy;
-    if(!audience.empty()) policy.emplace(adapter_,std::string(tenant_id),audience,as_of.empty()?security::utc_now():std::string(as_of));
+    security::Readers effective_audience = audience;
+    try {
+        if (const auto scoped_parties = schema::common_ground_parties_from_ref(cg_ref)) {
+            effective_audience.insert(effective_audience.end(),
+                                      scoped_parties->begin(), scoped_parties->end());
+        }
+    } catch (const std::invalid_argument&) {
+        return v;  // invalid/ambiguous scoped ref -> fail closed
+    }
+    if (effective_audience.empty()) {
+        return v;  // fail closed: never skip ReaderPolicy when no audience can be derived
+    }
+    security::ReaderPolicy policy(
+        conn, std::string(tenant_id), std::move(effective_audience),
+        as_of.empty() ? security::utc_now() : std::string(as_of));
     auto render = [&](const std::string& sid) -> std::string {
-        if(policy&&!policy->statement(sid)) return {};
+        if (!policy.statement(sid)) return {};
         const char* q =
             "SELECT subject_id, predicate, object_value FROM statements"
             " WHERE id=?1 AND tenant_id=?2 LIMIT 1";
         sqlite3_stmt* sr = nullptr;
-        if (sqlite3_prepare_v2(db, q, -1, &sr, nullptr) != SQLITE_OK) return sid;
+        if (sqlite3_prepare_v2(db, q, -1, &sr, nullptr) != SQLITE_OK) return {};
         StmtHandle sh{sr};
         bind_sv(sr, 1, sid);
         bind_sv(sr, 2, tenant_id);
-        if (sqlite3_step(sr) != SQLITE_ROW) return sid;
+        if (sqlite3_step(sr) != SQLITE_ROW) return {};
         auto t = [sr](int i) {
             const unsigned char* c = sqlite3_column_text(sr, i);
             return c ? std::string(reinterpret_cast<const char*>(c)) : std::string();

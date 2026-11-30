@@ -14,6 +14,7 @@
 #include "starling/evidence/uuid_v4.hpp"
 #include "starling/governance/write_gate.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/security/reader_policy.hpp"
 
 namespace starling::memoryops {
 
@@ -377,9 +378,19 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
     // 新 key 不进这里:哪怕同一段文本早先被裸 remember 写过,新 key 也该照自己的前缀
     // 走一遍(不认领别人写的语句)。
     if (retrying_pending) {
-        for (const auto& prefix : {params.source_prefix, base.source_prefix}) {
+        auto readers = params.audience_parties;
+        readers.push_back(params.holder_id);
+        if (!params.interlocutor.empty()) readers.push_back(params.interlocutor);
+        readers = security::canonical(std::move(readers));
+        const std::vector<std::string> candidate_source_ids = {
+            engram_scoped_source_item_id(params.source_prefix, params.payload, readers, params.channel_kind),
+            engram_source_item_id(params.source_prefix, params.payload),
+            engram_scoped_source_item_id(base.source_prefix, params.payload, readers, params.channel_kind),
+            engram_source_item_id(base.source_prefix, params.payload),
+        };
+        for (const auto& source_item_id : candidate_source_ids) {
             const std::string engram_id = engram_with_source_item_id(
-                conn, base.tenant_id, base.adapter_name, engram_source_item_id(prefix, params.payload));
+                conn, base.tenant_id, base.adapter_name, source_item_id);
             if (engram_id.empty()) {
                 continue;
             }
