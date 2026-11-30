@@ -343,11 +343,12 @@ class Memory:
 
     @_guarded
     def latest_event_location(self, theme: str) -> str:
-        """Ground-truth current location of `theme` (sub-project A, episodic).
+        """Latest stored episodic location of ``theme`` in the tenant.
 
-        Returns the location of the highest-seq OCCURRED event about `theme`,
-        or "" if no event mentions it. After remembering "Sally puts her ball
-        in the basket … Anne moves the ball to the box", this returns "box".
+        Orders explicit UTC occurrence (falling back to observation time),
+        then local order within the same source. No location or an unresolved
+        tie returns ``""``. This trusted-host lookup covers the whole tenant
+        and provides neither a viewer's perspective nor guaranteed ground truth.
         """
         return self._core.latest_event_location(theme)
 
