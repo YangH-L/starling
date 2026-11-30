@@ -817,9 +817,17 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     const std::size_t gist_cap=(q.source_lane&&q.source_lane->budget_router_enabled)?source_byte_budget:std::min(source_byte_budget/4,
         q.gist_byte_cap==0?source_byte_budget/4:q.gist_byte_cap);
     std::vector<EpisodeGist> episode_gists;
+    std::vector<double> episode_gist_relevance;
     if(q.include_episode_gists) {
-        episode_gists=rank_episode_gists(EpisodeGistStore(adapter_).visible(
+        auto scored_gists=rank_episode_gists_scored(EpisodeGistStore(adapter_).visible(
             q.tenant_id,audience,q.as_of_iso8601),q.text,q.gist_top_k);
+        episode_gists.reserve(scored_gists.size());
+        episode_gist_relevance.reserve(scored_gists.size());
+        for(auto& item:scored_gists) {
+            const double rel=item.score>0.0?item.score/(item.score+1.0):0.0;
+            episode_gists.push_back(std::move(item.gist));
+            episode_gist_relevance.push_back(std::clamp(rel,0.0,1.0));
+        }
     }
 
     if(q.source_lane&&q.source_lane->budget_router_enabled) {
@@ -837,9 +845,11 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             joint.push_back({source.engram_ref+":"+source.clause_id,source.session_id,render_source_line(source).size()+1,std::clamp(source.score,0.0,1.0),vector::to_blob(vectors.back())});
         }
         const auto source_count=source_hits.size();
-        for(const auto& gist:episode_gists) {
-            auto v=source_vector(gist.source_engrams.front(),"");
-            joint.push_back({gist.id,gist.episode_id,render_episode_gist(gist).size()+1,1.0,vector::to_blob(v)});
+        for(std::size_t gi=0;gi<episode_gists.size();++gi) {
+            const auto& gist=episode_gists[gi];
+            auto v=gist.source_engrams.empty()?std::vector<float>{}:source_vector(gist.source_engrams.front(),"");
+            const double rel=gi<episode_gist_relevance.size()?episode_gist_relevance[gi]:0.0;
+            joint.push_back({gist.id,gist.episode_id,render_episode_gist(gist).size()+1,rel,vector::to_blob(v)});
         }
         // Bound the joint pool, not two independent Top-K budgets.
         if(joint.size()>200) joint.resize(200);

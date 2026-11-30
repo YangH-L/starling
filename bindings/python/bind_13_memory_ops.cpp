@@ -100,6 +100,33 @@ py::dict remember_outcome_dict(const starling::memoryops::RememberOutcome& resul
 void bind_13_memory_ops(pybind11::module_& m) {
     using namespace pybind11::literals;
 
+    py::enum_<starling::memoryops::RememberMode>(m, "RememberMode")
+        .value("Extract",    starling::memoryops::RememberMode::Extract)
+        .value("LightIndex", starling::memoryops::RememberMode::LightIndex);
+
+    py::class_<starling::memoryops::RememberParams>(m, "RememberParams")
+        .def(py::init<>())
+        .def_readwrite("tenant_id",          &starling::memoryops::RememberParams::tenant_id)
+        .def_readwrite("holder_id",          &starling::memoryops::RememberParams::holder_id)
+        .def_readwrite("interlocutor",       &starling::memoryops::RememberParams::interlocutor)
+        .def_readwrite("adapter_name",       &starling::memoryops::RememberParams::adapter_name)
+        .def_readwrite("source_prefix",      &starling::memoryops::RememberParams::source_prefix)
+        .def_readwrite("created_at_iso8601", &starling::memoryops::RememberParams::created_at_iso8601)
+        .def_property("payload",
+            [](const starling::memoryops::RememberParams& p) {
+                return py::bytes(reinterpret_cast<const char*>(p.payload.data()), p.payload.size());
+            },
+            [](starling::memoryops::RememberParams& p, const py::bytes& b) {
+                const std::string raw = b;
+                p.payload.assign(raw.begin(), raw.end());
+            })
+        .def_readwrite("mode",               &starling::memoryops::RememberParams::mode)
+        .def_readwrite("valid_time_iso8601", &starling::memoryops::RememberParams::valid_time_iso8601)
+        .def_readwrite("channel_kind",       &starling::memoryops::RememberParams::channel_kind)
+        .def_readwrite("session_id",         &starling::memoryops::RememberParams::session_id)
+        .def_readwrite("turn_index",         &starling::memoryops::RememberParams::turn_index)
+        .def_readwrite("audience_parties",   &starling::memoryops::RememberParams::audience_parties);
+
     m.def("memory_remember",
           [](starling::persistence::SqliteAdapter& adapter,
              starling::extractor::LLMAdapter& llm,
@@ -108,14 +135,26 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& interlocutor, const std::string& adapter_name,
              const std::string& source_prefix, const std::string& created_at_iso8601,
              const py::bytes& payload,
-             starling::extractor::ValidationPolicy policy) {
+             starling::extractor::ValidationPolicy policy,
+             starling::memoryops::RememberMode mode,
+             const std::string& valid_time_iso8601,
+             const std::string& channel_kind,
+             const std::string& session_id,
+             std::int64_t turn_index,
+             const std::vector<std::string>& audience_parties) {
               starling::memoryops::RememberParams p;
-              p.tenant_id         = tenant_id;
-              p.holder_id         = holder_id;
-              p.interlocutor      = interlocutor;
-              p.adapter_name      = adapter_name;
-              p.source_prefix     = source_prefix;
+              p.tenant_id          = tenant_id;
+              p.holder_id          = holder_id;
+              p.interlocutor       = interlocutor;
+              p.adapter_name       = adapter_name;
+              p.source_prefix      = source_prefix;
               p.created_at_iso8601 = created_at_iso8601;
+              p.mode               = mode;
+              p.valid_time_iso8601 = valid_time_iso8601;
+              p.channel_kind       = channel_kind;
+              p.session_id         = session_id;
+              p.turn_index         = turn_index;
+              p.audience_parties   = audience_parties;
               {   // bytes → vector 必须在持 GIL 时完成
                   const std::string raw = payload;
                   p.payload.assign(raw.begin(), raw.end());
@@ -141,7 +180,13 @@ void bind_13_memory_ops(pybind11::module_& m) {
           py::arg("tenant_id"), py::arg("holder_id"), py::arg("interlocutor"),
           py::arg("adapter_name"), py::arg("source_prefix"),
           py::arg("created_at_iso8601"), py::arg("payload"),
-          py::arg("policy") = starling::extractor::ValidationPolicy{});
+          py::arg("policy") = starling::extractor::ValidationPolicy{},
+          py::arg("mode") = starling::memoryops::RememberMode::Extract,
+          py::arg("valid_time_iso8601") = "",
+          py::arg("channel_kind") = "direct",
+          py::arg("session_id") = "",
+          py::arg("turn_index") = std::int64_t{-1},
+          py::arg("audience_parties") = std::vector<std::string>{});
 
     // Phase 2c: chat-with-memory turn. chat_llm + extraction_llm may be the same
     // object (chat role falls back to extraction). GIL released around the whole
@@ -402,10 +447,28 @@ void bind_13_memory_ops(pybind11::module_& m) {
 
     m.def("memory_remember_prepare",
           [](starling::persistence::SqliteAdapter& adapter,
+             const starling::memoryops::RememberParams& params) {
+              starling::memoryops::RememberPrepared prep;
+              {
+                  py::gil_scoped_release release;
+                  prep = starling::memoryops::remember_prepare(adapter, params);
+              }
+              return prep;
+          },
+          py::arg("adapter"), py::arg("params"));
+
+    m.def("memory_remember_prepare",
+          [](starling::persistence::SqliteAdapter& adapter,
              const std::string& tenant_id, const std::string& holder_id,
              const std::string& interlocutor, const std::string& adapter_name,
              const std::string& source_prefix, const std::string& created_at_iso8601,
-             const py::bytes& payload) {
+             const py::bytes& payload,
+             starling::memoryops::RememberMode mode,
+             const std::string& valid_time_iso8601,
+             const std::string& channel_kind,
+             const std::string& session_id,
+             std::int64_t turn_index,
+             const std::vector<std::string>& audience_parties) {
               starling::memoryops::RememberParams params;
               params.tenant_id          = tenant_id;
               params.holder_id          = holder_id;
@@ -413,6 +476,12 @@ void bind_13_memory_ops(pybind11::module_& m) {
               params.adapter_name       = adapter_name;
               params.source_prefix      = source_prefix;
               params.created_at_iso8601 = created_at_iso8601;
+              params.mode               = mode;
+              params.valid_time_iso8601 = valid_time_iso8601;
+              params.channel_kind       = channel_kind;
+              params.session_id         = session_id;
+              params.turn_index         = turn_index;
+              params.audience_parties   = audience_parties;
               {   // bytes → vector 须持 GIL
                   const std::string raw = payload;
                   params.payload.assign(raw.begin(), raw.end());
@@ -426,7 +495,13 @@ void bind_13_memory_ops(pybind11::module_& m) {
           },
           py::arg("adapter"), py::arg("tenant_id"), py::arg("holder_id"),
           py::arg("interlocutor"), py::arg("adapter_name"), py::arg("source_prefix"),
-          py::arg("created_at_iso8601"), py::arg("payload"));
+          py::arg("created_at_iso8601"), py::arg("payload"),
+          py::arg("mode") = starling::memoryops::RememberMode::Extract,
+          py::arg("valid_time_iso8601") = "",
+          py::arg("channel_kind") = "direct",
+          py::arg("session_id") = "",
+          py::arg("turn_index") = std::int64_t{-1},
+          py::arg("audience_parties") = std::vector<std::string>{});
 
     m.def("memory_extract_llm",
           [](starling::persistence::SqliteAdapter& adapter,
@@ -566,7 +641,13 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& interlocutor, const std::string& adapter_name,
              const std::string& source_prefix, const std::string& created_at_iso8601,
              const py::bytes& payload,
-             const starling::extractor::ValidationPolicy& policy) {
+             const starling::extractor::ValidationPolicy& policy,
+             starling::memoryops::RememberMode mode,
+             const std::string& valid_time_iso8601,
+             const std::string& channel_kind,
+             const std::string& session_id,
+             std::int64_t turn_index,
+             const std::vector<std::string>& audience_parties) {
               starling::memoryops::RememberParams params;
               params.tenant_id = tenant_id;
               params.holder_id = holder_id;
@@ -574,6 +655,12 @@ void bind_13_memory_ops(pybind11::module_& m) {
               params.adapter_name = adapter_name;
               params.source_prefix = source_prefix;
               params.created_at_iso8601 = created_at_iso8601;
+              params.mode = mode;
+              params.valid_time_iso8601 = valid_time_iso8601;
+              params.channel_kind = channel_kind;
+              params.session_id = session_id;
+              params.turn_index = turn_index;
+              params.audience_parties = audience_parties;
               {
                   const std::string raw = payload;
                   params.payload.assign(raw.begin(), raw.end());
@@ -603,7 +690,13 @@ void bind_13_memory_ops(pybind11::module_& m) {
           py::arg("tenant_id"), py::arg("holder_id"), py::arg("interlocutor"),
           py::arg("adapter_name"), py::arg("source_prefix"),
           py::arg("created_at_iso8601"), py::arg("payload"),
-          py::arg("policy") = starling::extractor::ValidationPolicy{});
+          py::arg("policy") = starling::extractor::ValidationPolicy{},
+          py::arg("mode") = starling::memoryops::RememberMode::Extract,
+          py::arg("valid_time_iso8601") = "",
+          py::arg("channel_kind") = "direct",
+          py::arg("session_id") = "",
+          py::arg("turn_index") = std::int64_t{-1},
+          py::arg("audience_parties") = std::vector<std::string>{});
 
     m.def("memory_tick_all",
           [](starling::persistence::SqliteAdapter& adapter,

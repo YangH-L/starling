@@ -24,6 +24,9 @@ private:
 // Untagged legacy cards are conservatively treated as planned/attempted.
 std::string episode_gist_status(std::string_view text);
 void validate_episode_gist_status(std::string_view text, std::string_view source_text);
+struct ScoredEpisodeGist { EpisodeGist gist; double score = 0.0; };
+std::vector<ScoredEpisodeGist> rank_episode_gists_scored(std::vector<EpisodeGist> gists,
+                                                         std::string_view query, std::size_t top_k=10);
 std::vector<EpisodeGist> rank_episode_gists(std::vector<EpisodeGist> gists,
                                           std::string_view query, std::size_t top_k=10);
 std::string render_episode_gist(const EpisodeGist& gist);

@@ -142,7 +142,12 @@ void bind_10_embedding(pybind11::module_& m) {
         .def(py::init([](std::string tenant_id, std::string holder_id,
                          std::string holder_perspective, std::string query_text,
                          int top_k, std::string trace_id, std::string query_id,
-                         bool include_volatile) {
+                         bool include_volatile,
+                         std::vector<std::string> audience_parties,
+                         std::string as_of_iso8601,
+                         bool enforce_reader_policy,
+                         bool bound_statements_by_as_of,
+                         bool historical) {
             starling::retrieval::SemanticRetrieverParams p;
             p.tenant_id = std::move(tenant_id);
             p.holder_id = std::move(holder_id);
@@ -152,6 +157,11 @@ void bind_10_embedding(pybind11::module_& m) {
             p.trace_id = std::move(trace_id);
             p.query_id = std::move(query_id);
             p.include_volatile = include_volatile;
+            p.audience_parties = std::move(audience_parties);
+            p.as_of_iso8601 = std::move(as_of_iso8601);
+            p.enforce_reader_policy = enforce_reader_policy;
+            p.bound_statements_by_as_of = bound_statements_by_as_of;
+            p.historical = historical;
             return p;
         }),
         py::arg("tenant_id") = "",
@@ -161,15 +171,25 @@ void bind_10_embedding(pybind11::module_& m) {
         py::arg("k") = 10,
         py::arg("trace_id") = "",
         py::arg("query_id") = "",
-        py::arg("include_volatile") = false)
-        .def_readwrite("tenant_id",          &starling::retrieval::SemanticRetrieverParams::tenant_id)
-        .def_readwrite("holder_id",          &starling::retrieval::SemanticRetrieverParams::holder_id)
-        .def_readwrite("holder_perspective", &starling::retrieval::SemanticRetrieverParams::holder_perspective)
-        .def_readwrite("query_text",         &starling::retrieval::SemanticRetrieverParams::query_text)
-        .def_readwrite("k",                  &starling::retrieval::SemanticRetrieverParams::k)
-        .def_readwrite("trace_id",           &starling::retrieval::SemanticRetrieverParams::trace_id)
-        .def_readwrite("query_id",           &starling::retrieval::SemanticRetrieverParams::query_id)
-        .def_readwrite("include_volatile",   &starling::retrieval::SemanticRetrieverParams::include_volatile);
+        py::arg("include_volatile") = false,
+        py::arg("audience_parties") = std::vector<std::string>{},
+        py::arg("as_of_iso8601") = "",
+        py::arg("enforce_reader_policy") = false,
+        py::arg("bound_statements_by_as_of") = true,
+        py::arg("historical") = false)
+        .def_readwrite("tenant_id",                 &starling::retrieval::SemanticRetrieverParams::tenant_id)
+        .def_readwrite("holder_id",                 &starling::retrieval::SemanticRetrieverParams::holder_id)
+        .def_readwrite("holder_perspective",        &starling::retrieval::SemanticRetrieverParams::holder_perspective)
+        .def_readwrite("query_text",                &starling::retrieval::SemanticRetrieverParams::query_text)
+        .def_readwrite("k",                         &starling::retrieval::SemanticRetrieverParams::k)
+        .def_readwrite("trace_id",                  &starling::retrieval::SemanticRetrieverParams::trace_id)
+        .def_readwrite("query_id",                  &starling::retrieval::SemanticRetrieverParams::query_id)
+        .def_readwrite("include_volatile",          &starling::retrieval::SemanticRetrieverParams::include_volatile)
+        .def_readwrite("audience_parties",          &starling::retrieval::SemanticRetrieverParams::audience_parties)
+        .def_readwrite("as_of_iso8601",             &starling::retrieval::SemanticRetrieverParams::as_of_iso8601)
+        .def_readwrite("enforce_reader_policy",     &starling::retrieval::SemanticRetrieverParams::enforce_reader_policy)
+        .def_readwrite("bound_statements_by_as_of", &starling::retrieval::SemanticRetrieverParams::bound_statements_by_as_of)
+        .def_readwrite("historical",                &starling::retrieval::SemanticRetrieverParams::historical);
 
     py::class_<starling::retrieval::SemanticScored>(m, "SemanticScored")
         .def_readonly("row",   &starling::retrieval::SemanticScored::row)
@@ -203,7 +223,10 @@ void bind_10_embedding(pybind11::module_& m) {
                          std::string holder_perspective, std::string cue_text,
                          int seed_k, int budget, int result_k, int node_cap,
                          double theta_propagate, double decay,
-                         std::string trace_id, std::string query_id) {
+                         std::string trace_id, std::string query_id,
+                         std::vector<std::string> audience_parties,
+                         std::string as_of_iso8601,
+                         bool enforce_reader_policy) {
             starling::retrieval::PatternCompletionParams p;
             p.tenant_id = std::move(tenant_id);
             p.holder_id = std::move(holder_id);
@@ -212,13 +235,22 @@ void bind_10_embedding(pybind11::module_& m) {
             p.seed_k = seed_k; p.budget = budget; p.result_k = result_k;
             p.node_cap = node_cap; p.theta_propagate = theta_propagate; p.decay = decay;
             p.trace_id = std::move(trace_id); p.query_id = std::move(query_id);
+            p.audience_parties = std::move(audience_parties);
+            p.as_of_iso8601 = std::move(as_of_iso8601);
+            p.enforce_reader_policy = enforce_reader_policy;
             return p;
         }),
         py::arg("tenant_id") = "", py::arg("holder_id") = "",
         py::arg("holder_perspective") = "", py::arg("cue_text") = "",
         py::arg("seed_k") = 5, py::arg("budget") = 20, py::arg("result_k") = 20,
         py::arg("node_cap") = 1000, py::arg("theta_propagate") = 0.05,
-        py::arg("decay") = 0.5, py::arg("trace_id") = "", py::arg("query_id") = "")
+        py::arg("decay") = 0.5, py::arg("trace_id") = "", py::arg("query_id") = "",
+        py::arg("audience_parties") = std::vector<std::string>{},
+        py::arg("as_of_iso8601") = "",
+        py::arg("enforce_reader_policy") = false)
+        .def_readwrite("audience_parties",      &starling::retrieval::PatternCompletionParams::audience_parties)
+        .def_readwrite("as_of_iso8601",         &starling::retrieval::PatternCompletionParams::as_of_iso8601)
+        .def_readwrite("enforce_reader_policy", &starling::retrieval::PatternCompletionParams::enforce_reader_policy)
         .def_readwrite("tenant_id",          &starling::retrieval::PatternCompletionParams::tenant_id)
         .def_readwrite("holder_id",          &starling::retrieval::PatternCompletionParams::holder_id)
         .def_readwrite("holder_perspective", &starling::retrieval::PatternCompletionParams::holder_perspective)

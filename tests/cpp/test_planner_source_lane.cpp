@@ -567,11 +567,29 @@ TEST(PlannerSourceLane, OnlineRouterReleasesCandidateAndByteLimits) {
     std::vector<Turn> turns;
     for(int i=0;i<40;++i) turns.push_back({"alice","alpha "+std::to_string(i)+" "+std::string(1000,'z')});
     seed_engram(conn,"router-source",turns);
-    const auto query_embedding=rig.embedder.embed("alpha").vector;
-    embed_engram(conn,rig.source_index,"router-source",query_embedding);
+    struct Distinct64Embedder : embedding::EmbeddingAdapter {
+        embedding::EmbeddingResult embed(std::string_view) override {
+            std::vector<float> v(64, 0.0f);
+            v[0] = 1.0f;
+            return {std::move(v), 64, "distinct-64"};
+        }
+        int dim() const override { return 64; }
+        std::string model() const override { return "distinct-64"; }
+    } emb64;
+    for (int i = 0; i < 40; ++i) {
+        std::vector<float> v(64, 0.0f);
+        v[0] = 0.7f;
+        v[static_cast<std::size_t>(i + 1)] = 0.71414284f;
+        rig.source_index.upsert(
+            conn,
+            {"default", "router-source", "c" + std::to_string(i)},
+            {"alice", "scene-1", kObserved, "source_time"},
+            v, "distinct-64", 64);
+    }
     cognizer::KnowledgeFrontier frontier(*rig.adapter);
     frontier.record_presence_from_statement("default",{"cog-self"},"router-source","2026-01-01T00:00:00Z",conn);
     auto q=rig.query();q.text="alpha";auto lane=rig.deps();
+    lane.embedder=&emb64;lane.dim=64;lane.model="distinct-64";
     lane.k_source=30;lane.k_max=40;lane.chunk_byte_budget=32000;
     q.source_lane=lane;const auto baseline=rig.planner.run(q);
     EXPECT_LE(baseline.source_entries.size(),30U);
@@ -579,8 +597,7 @@ TEST(PlannerSourceLane, OnlineRouterReleasesCandidateAndByteLimits) {
     lane.budget_router_hard_cap=64000;q.source_lane=lane;
     const auto routed=rig.planner.run(q);
     EXPECT_EQ(routed.receipt.source_candidates,40);
-    EXPECT_EQ(routed.source_entries.size(),1U); // identical vectors represent one information unit
-    EXPECT_GT(routed.receipt.source_candidates,30);
+    EXPECT_GT(routed.source_entries.size(),30U);
     EXPECT_LE(routed.context_pack.size(),64000U);
     EXPECT_TRUE(routed.receipt.source_degraded_reason.empty());
 }

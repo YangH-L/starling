@@ -126,10 +126,14 @@ void bind_11_neocortex(pybind11::module_& m) {
              py::arg("now_iso"))
         .def("read",
              [](starling::neocortex::PersonaContainer& self,
-                const std::string& tenant_id, const std::string& holder_id) {
-                 return self.read(self.connection(), tenant_id, holder_id);
+                const std::string& tenant_id, const std::string& holder_id,
+                const std::vector<std::string>& audience_parties,
+                const std::string& as_of) {
+                 return self.read(self.connection(), tenant_id, holder_id, audience_parties, as_of);
              },
-             py::arg("tenant_id"), py::arg("holder_id"));
+             py::arg("tenant_id"), py::arg("holder_id"),
+             py::arg("audience_parties") = std::vector<std::string>{},
+             py::arg("as_of") = std::string{});
 
     // ── M0.8: CommonGroundContainer ───────────────────────────────────────
 
@@ -153,10 +157,14 @@ void bind_11_neocortex(pybind11::module_& m) {
              py::arg("tenant_id"), py::arg("cg_ref"), py::arg("now_iso"))
         .def("read",
              [](starling::neocortex::CommonGroundContainer& self,
-                const std::string& tenant_id, const std::string& cg_ref) {
-                 return self.read(self.connection(), tenant_id, cg_ref);
+                const std::string& tenant_id, const std::string& cg_ref,
+                const std::vector<std::string>& audience,
+                const std::string& as_of) {
+                 return self.read(self.connection(), tenant_id, cg_ref, audience, as_of);
              },
-             py::arg("tenant_id"), py::arg("cg_ref"));
+             py::arg("tenant_id"), py::arg("cg_ref"),
+             py::arg("audience") = std::vector<std::string>{},
+             py::arg("as_of") = std::string{});
 
     // P2.j: CommonGroundSubscriber tick（供 Memory.tick / 测试确定性 flush 滞后事件）
     m.def("_common_ground_tick",

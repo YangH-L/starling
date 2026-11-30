@@ -185,7 +185,9 @@ class MemoryCore:
         else:
             self.worker = _core.EmbeddingWorker(self.rt.adapter, emb, self.idx)
 
-    def remember(self, text: str, *, holder=None, interlocutor=None, now=None) -> dict:
+    def remember(self, text: str, *, holder=None, interlocutor=None, now=None,
+                 audience_parties: list[str] | None = None,
+                 channel_kind: str = "direct") -> dict:
         """Core-owned belief/general-fact/episodic remember pipeline."""
         if self.llm is None:   # #1:fail-fast(prepare 会写 engram,故在写前查;facade 路径的兜底)
             raise LLMNotConfigured(
@@ -202,7 +204,9 @@ class MemoryCore:
             tenant_id=self.tenant, holder_id=holder_id,
             interlocutor=interlocutor or "", adapter_name=self.adapter_name,
             source_prefix=self.source_prefix, created_at_iso8601=created_iso,
-            payload=text.encode("utf-8"), policy=_build_policy(self._extraction))
+            payload=text.encode("utf-8"), policy=_build_policy(self._extraction),
+            channel_kind=channel_kind,
+            audience_parties=list(audience_parties) if audience_parties else [])
 
     def remember_prepare(self, text: str, *, holder=None, interlocutor=None,
                          now=None) -> dict:
@@ -254,7 +258,9 @@ class MemoryCore:
 
     def recall(self, query: str, *, perspective: str = "first_person",
                k: int = 10, mode: str = "semantic", holder: str | None = None,
-               strict: bool = False, include_volatile: bool = False) -> list:
+               strict: bool = False, include_volatile: bool = False,
+               audience: list[str] | None = None,
+               as_of: str | None = None) -> list:
         """mode="semantic" — vector cosine via SemanticRetriever.vector_recall;
         mode="completion" — associative spreading via PatternCompletor.
 
@@ -283,16 +289,26 @@ class MemoryCore:
         # normalize the query perspective so a caller passing "FIRST_PERSON" still
         # matches the stored "first_person" instead of silently returning empty.
         perspective = (perspective or "").lower()
+        as_of_iso = (
+            parse_now(as_of).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if as_of is not None else ""
+        )
+        audience_list = list(audience) if audience is not None else []
+        enforce_policy = audience is not None
         if mode == "completion":
             res = self.completor.complete(_core.PatternCompletionParams(
                 tenant_id=self.tenant, holder_id=holder_id,
-                holder_perspective=perspective, cue_text=query, result_k=k))
+                holder_perspective=perspective, cue_text=query, result_k=k,
+                audience_parties=audience_list, as_of_iso8601=as_of_iso,
+                enforce_reader_policy=enforce_policy))
             return self._with_content_ids(
                 [{"row": s.row, "score": s.activation} for s in res.rows])
         res = self.semantic.vector_recall(_core.SemanticRetrieverParams(
             tenant_id=self.tenant, holder_id=holder_id,
             holder_perspective=perspective, query_text=query, k=k,
-            include_volatile=include_volatile))
+            include_volatile=include_volatile,
+            audience_parties=audience_list, as_of_iso8601=as_of_iso,
+            enforce_reader_policy=enforce_policy))
         if strict and res.degraded:
             raise RecallDegradedError("query embedding failed")
         hits = [{"row": s.row, "score": s.score} for s in res.rows]
@@ -336,13 +352,16 @@ class MemoryCore:
     def plan_query(self, text: str = "", *, intent: str = "FACT_LOOKUP",
                    perspective: Optional[str] = None, target: Optional[str] = None,
                    subject: Optional[str] = None, predicate: Optional[str] = None,
-                   k: int = 10, now=None):
+                   k: int = 10, now=None,
+                   audience: list[str] | None = None):
         """P3.a1 检索规划:一行转发 _core.RetrievalPlanner(7 步管线居 C++,
         语义路径网络期间释放 GIL)。"""
         q = _core.PlannerQuery()
         q.tenant_id = self.tenant
         q.querier = self.agent
         q.perspective = perspective or ""
+        if audience is not None:
+            q.audience_parties = list(audience)
         q.intent = getattr(_core.QueryIntent, intent)
         q.text = text
         q.subject_id = subject or ""

@@ -99,7 +99,8 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readwrite("source_seed_max_context_bytes", &starling::retrieval::ObserverQuery::source_seed_max_context_bytes)
         .def_readwrite("source_dialogue_radius", &starling::retrieval::ObserverQuery::source_dialogue_radius)
         .def_readwrite("min_source_items", &starling::retrieval::ObserverQuery::min_source_items)
-        .def_readwrite("include_unknown_time", &starling::retrieval::ObserverQuery::include_unknown_time);
+        .def_readwrite("include_unknown_time", &starling::retrieval::ObserverQuery::include_unknown_time)
+        .def_readwrite("audience_parties", &starling::retrieval::ObserverQuery::audience_parties);
     py::class_<starling::retrieval::ObserverRetriever>(m, "ObserverRetriever")
         .def(py::init<starling::persistence::SqliteAdapter&,
                       starling::retrieval::SemanticRetriever&>(),
@@ -271,7 +272,8 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readwrite("as_of_iso8601",          &starling::retrieval::BasicRetrieverParams::as_of_iso8601)
         .def_readwrite("trace_id",               &starling::retrieval::BasicRetrieverParams::trace_id)
         .def_readwrite("query_id",               &starling::retrieval::BasicRetrieverParams::query_id)
-        .def_readwrite("apply_frontier_filter",  &starling::retrieval::BasicRetrieverParams::apply_frontier_filter);
+        .def_readwrite("apply_frontier_filter",  &starling::retrieval::BasicRetrieverParams::apply_frontier_filter)
+        .def_readwrite("audience_parties",       &starling::retrieval::BasicRetrieverParams::audience_parties);
 
     py::class_<starling::retrieval::BasicRetrieveResult>(m, "BasicRetrieveResult")
         .def_readonly("rows",    &starling::retrieval::BasicRetrieveResult::rows)
@@ -447,6 +449,10 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readonly("context_pack", &starling::retrieval::PlannerResult::context_pack)
         .def_readonly("abstained",    &starling::retrieval::PlannerResult::abstained);
 
+    py::class_<starling::retrieval::RawFollowup>(m, "RawFollowup")
+        .def_readonly("turns", &starling::retrieval::RawFollowup::turns)
+        .def_readonly("steps", &starling::retrieval::RawFollowup::steps);
+
     py::class_<starling::retrieval::RetrievalPlanner>(m, "RetrievalPlanner")
         .def(py::init<starling::persistence::SqliteAdapter&,
                       starling::retrieval::SemanticRetriever&>(),
@@ -454,7 +460,41 @@ void bind_05_retrieval(pybind11::module_& m) {
              py::arg("adapter"), py::arg("semantic"))
         // fetch 含 embedder 网络调用 → 必须释放 GIL(GIL 纪律,test_gil_release 同族)。
         .def("run", &starling::retrieval::RetrievalPlanner::run,
-             py::arg("query"), py::call_guard<py::gil_scoped_release>());
+             py::arg("query"), py::call_guard<py::gil_scoped_release>())
+        .def("search_authorized_turns",
+             [](starling::retrieval::RetrievalPlanner& self,
+                const starling::retrieval::PlannerQuery& query,
+                const std::string& text, std::size_t limit) {
+                 return self.search_authorized_turns(query, text, limit);
+             },
+             py::arg("query"), py::arg("text"), py::arg("limit") = 20,
+             py::call_guard<py::gil_scoped_release>())
+        .def("expand_turn_window",
+             [](starling::retrieval::RetrievalPlanner& self,
+                const starling::retrieval::PlannerQuery& query,
+                const std::string& engram, const std::string& clause, int radius) {
+                 return self.expand_turn_window(query, engram, clause, radius);
+             },
+             py::arg("query"), py::arg("engram"), py::arg("clause"), py::arg("radius") = 2,
+             py::call_guard<py::gil_scoped_release>())
+        .def("trace_entity_timeline",
+             [](starling::retrieval::RetrievalPlanner& self,
+                const starling::retrieval::PlannerQuery& query,
+                const std::string& entity, std::size_t limit) {
+                 return self.trace_entity_timeline(query, entity, limit);
+             },
+             py::arg("query"), py::arg("entity"), py::arg("limit") = 20,
+             py::call_guard<py::gil_scoped_release>())
+        .def("followup_raw",
+             [](starling::retrieval::RetrievalPlanner& self,
+                const starling::retrieval::PlannerQuery& query,
+                const std::string& text, const std::string& engram,
+                const std::string& clause, std::size_t limit) {
+                 return self.followup_raw(query, text, engram, clause, limit);
+             },
+             py::arg("query"), py::arg("text"), py::arg("engram") = "",
+             py::arg("clause") = "", py::arg("limit") = 20,
+             py::call_guard<py::gil_scoped_release>());
 }
 
 }  // namespace starling::bindings

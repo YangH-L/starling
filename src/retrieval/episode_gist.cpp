@@ -125,8 +125,8 @@ void validate_episode_gist_status(std::string_view text,std::string_view source_
     }
     throw std::invalid_argument("completed gist requires explicit non-negated source completion");
 }
-std::vector<EpisodeGist> rank_episode_gists(std::vector<EpisodeGist> gists,
-                                         std::string_view query,std::size_t top_k) {
+std::vector<ScoredEpisodeGist> rank_episode_gists_scored(std::vector<EpisodeGist> gists,
+                                                         std::string_view query,std::size_t top_k) {
     const auto q=terms(query);
     if(q.empty()||top_k==0||gists.empty()) return {};
     std::vector<std::map<std::string,double>> docs;
@@ -157,8 +157,17 @@ std::vector<EpisodeGist> rank_episode_gists(std::vector<EpisodeGist> gists,
         if(a.score!=b.score) return a.score>b.score;
         return gists[a.index].id<gists[b.index].id;
     });
+    std::vector<ScoredEpisodeGist> out;
+    out.reserve(k);
+    for(std::size_t i=0;i<k;++i) out.push_back({std::move(gists[hits[i].index]),hits[i].score});
+    return out;
+}
+std::vector<EpisodeGist> rank_episode_gists(std::vector<EpisodeGist> gists,
+                                         std::string_view query,std::size_t top_k) {
+    auto scored=rank_episode_gists_scored(std::move(gists),query,top_k);
     std::vector<EpisodeGist> out;
-    for(std::size_t i=0;i<k;++i) out.push_back(std::move(gists[hits[i].index]));
+    out.reserve(scored.size());
+    for(auto& item:scored) out.push_back(std::move(item.gist));
     return out;
 }
 void EpisodeGistStore::put(const EpisodeGist& g) {

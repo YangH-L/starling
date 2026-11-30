@@ -1,11 +1,14 @@
 #include "starling/retrieval/budget_router.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <map>
 #include <queue>
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 namespace starling::retrieval {
 BudgetRouter::BudgetRouter(BudgetRouterConfig config): config_(config) {
     if(config.b_min<26000 || config.b_max<config.b_min)
@@ -75,33 +78,87 @@ std::vector<BudgetSelection> BudgetRouter::route_all(
 }
 BudgetSelection BudgetRouter::celf(const std::vector<SubmodularCandidate>& c,std::size_t budget,
  vector::NormalizedVectorCache& cache,double lambda,std::size_t protected_bytes) {
+ (void)cache;
  if(!std::isfinite(lambda)||lambda<0||c.size()>200) throw std::invalid_argument("CELF requires <=200 candidates and finite nonnegative lambda");
  const auto n=c.size();BudgetSelection out;out.budget=budget;
  if(n==0||budget==0) return out;
- std::vector<std::vector<double>> normalized;normalized.reserve(n);
- std::vector<std::string> blobs;blobs.reserve(n);
- for(const auto& candidate:c) {
-  if(!std::isfinite(candidate.relevance)||candidate.bytes==0||candidate.vector_blob.size()%sizeof(float)) throw std::invalid_argument("invalid CELF candidate");
-  auto values=vector::from_blob(candidate.vector_blob);
-  for(float value:values) if(!std::isfinite(value)) throw std::invalid_argument("nonfinite CELF embedding");
-  // Fixed signed feature hashing bounds the joint-pool dot cost at 32 dimensions.
-  // It defines the packing geometry; original retrieval embeddings are untouched.
-  if(values.size()>32) {
-   std::vector<float> reduced(32,0);
-   for(std::size_t k=0;k<values.size();++k) {
-    auto hash=(static_cast<std::uint64_t>(k)+0x9e3779b97f4a7c15ULL)*0xbf58476d1ce4e5b9ULL;
-    hash^=hash>>30U;
-    reduced[static_cast<std::size_t>(hash&31U)]+=(hash&32U)?values[k]:-values[k];
-   }
-   values=std::move(reduced);
+
+ constexpr std::size_t kEmptyVec=std::numeric_limits<std::size_t>::max();
+ std::vector<std::size_t> vec_id(n,kEmptyVec);
+ std::vector<std::vector<double>> unique_vecs;
+ unique_vecs.reserve(n);
+ std::unordered_map<std::string_view,std::size_t> blob_to_id;
+ blob_to_id.reserve(n);
+
+ for(std::size_t i=0;i<n;++i) {
+  const auto& candidate=c[i];
+  if(!std::isfinite(candidate.relevance)||candidate.bytes==0||(candidate.vector_blob.size()%sizeof(float))!=0)
+   throw std::invalid_argument("invalid CELF candidate");
+  if(candidate.vector_blob.empty()) continue;
+  const std::string_view blob_view(candidate.vector_blob.data(),candidate.vector_blob.size());
+  if(const auto it=blob_to_id.find(blob_view);it!=blob_to_id.end()) {
+   vec_id[i]=it->second;
+   continue;
   }
-  blobs.push_back(vector::to_blob(values));
-  normalized.push_back(vector::normalized_doubles(values));
+  const std::size_t dim=candidate.vector_blob.size()/sizeof(float);
+  std::vector<float> raw(dim);
+  std::memcpy(raw.data(),candidate.vector_blob.data(),dim*sizeof(float));
+  double norm_sq=0.0;
+  for(float value:raw) {
+   if(!std::isfinite(value)) throw std::invalid_argument("nonfinite CELF embedding");
+   norm_sq+=static_cast<double>(value)*static_cast<double>(value);
+  }
+  if(norm_sq<=0.0) {
+   blob_to_id.emplace(blob_view,kEmptyVec);
+   continue;
+  }
+  const double inv_norm=1.0/std::sqrt(norm_sq);
+  std::vector<double> unit(dim);
+  for(std::size_t d=0;d<dim;++d) unit[d]=static_cast<double>(raw[d])*inv_norm;
+  const std::size_t uid=unique_vecs.size();
+  unique_vecs.push_back(std::move(unit));
+  blob_to_id.emplace(blob_view,uid);
+  vec_id[i]=uid;
  }
- std::vector<double> sim(n*n),covered(n,0);
- for(std::size_t i=0;i<n;++i) for(std::size_t j=0;j<=i;++j) {
-  const double s=(i==j)?1.0:std::clamp(cache.score(normalized[i],blobs[j]),0.0,1.0);
-  sim[i*n+j]=s>=.98?1:s;sim[j*n+i]=sim[i*n+j];
+
+ const std::size_t u=unique_vecs.size();
+ std::vector<double> unique_sim(u*u,0.0);
+ for(std::size_t a=0;a<u;++a) {
+  unique_sim[a*u+a]=1.0;
+  const auto& va=unique_vecs[a];
+  const std::size_t dim=va.size();
+  for(std::size_t b=0;b<a;++b) {
+   const auto& vb=unique_vecs[b];
+   if(vb.size()!=dim) continue;
+   double s0=0.0,s1=0.0,s2=0.0,s3=0.0;
+   std::size_t d=0;
+   for(;d+3<dim;d+=4) {
+    s0+=va[d]*vb[d];
+    s1+=va[d+1]*vb[d+1];
+    s2+=va[d+2]*vb[d+2];
+    s3+=va[d+3]*vb[d+3];
+   }
+   double dot=(s0+s1)+(s2+s3);
+   for(;d<dim;++d) dot+=va[d]*vb[d];
+   const double clamped=std::clamp(dot,0.0,1.0);
+   const double val=clamped>=0.98?1.0:clamped;
+   unique_sim[a*u+b]=val;
+   unique_sim[b*u+a]=val;
+  }
+ }
+
+ std::vector<double> sim(n*n,0.0),covered(n,0.0);
+ for(std::size_t i=0;i<n;++i) {
+  sim[i*n+i]=1.0;
+  const std::size_t ui=vec_id[i];
+  if(ui==kEmptyVec) continue;
+  for(std::size_t j=0;j<i;++j) {
+   const std::size_t uj=vec_id[j];
+   if(uj==kEmptyVec) continue;
+   const double s=unique_sim[ui*u+uj];
+   sim[i*n+j]=s;
+   sim[j*n+i]=s;
+  }
  }
  std::set<std::string> sessions;
  auto gain=[&](std::size_t j) {
