@@ -162,8 +162,8 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
 
     const auto normalized_query=normalized_doubles(query);
     std::vector<SourceVectorHit> hits;
-    int rc = SQLITE_OK;
-    while ((rc = sqlite3_step(handle.get())) == SQLITE_ROW) {
+    int step_result = SQLITE_OK;
+    while ((step_result = sqlite3_step(handle.get())) == SQLITE_ROW) {
         const void* blob = sqlite3_column_blob(handle.get(), 5);
         const int blob_bytes = sqlite3_column_bytes(handle.get(), 5);
         if (blob == nullptr || blob_bytes <= 0) {
@@ -186,7 +186,7 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
         hits.push_back(std::move(hit));
     }
 
-    if (rc != SQLITE_DONE) { throw make_sqlite_error(conn.raw(), "source search step"); }
+    if (step_result != SQLITE_DONE) { throw make_sqlite_error(conn.raw(), "source search step"); }
 
     const auto count=std::min(hits.size(),static_cast<std::size_t>(top_k));
     std::partial_sort(hits.begin(),hits.begin()+static_cast<std::ptrdiff_t>(count),hits.end(),

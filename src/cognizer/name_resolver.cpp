@@ -12,7 +12,9 @@ std::string fold_internal_spaces(std::string_view s) {
     std::string o;
     o.reserve(s.size());
     for (char ch : s) {
-        if (ascii::space(ch)) continue;                      // drop all whitespace
+        if (ascii::space(ch)) {
+            continue;  // drop all whitespace
+        }
         o.push_back(ascii::lower(ch));    // ASCII lower; non-ASCII passes
     }
     return o;

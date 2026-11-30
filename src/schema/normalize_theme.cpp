@@ -7,7 +7,9 @@ namespace starling::schema {
 namespace {
 std::string to_lower(std::string_view s) {
     std::string o; o.reserve(s.size());
-    for (char c : s) o.push_back(ascii::lower(c));
+    for (char byte : s) {
+        o.push_back(ascii::lower(byte));
+    }
     return o;
 }
 bool ends_with(const std::string& s, std::string_view suf) {
@@ -26,7 +28,9 @@ bool is_uninflected(const std::string& s) {
            s == "bus" || s == "lens" || s == "series" || s == "species" || s == "news";
 }
 std::string singularize(const std::string& w) {
-    if (std::ranges::any_of(w, [](unsigned char c) { return c >= 0x80U; })) return w;
+    if (std::ranges::any_of(w, [](unsigned char byte) { return byte >= 0x80U; })) {
+        return w;
+    }
     if (is_uninflected(w)) return w;   // stoplist check first — before any suffix rule
     for (const auto& [pl, sg] : kIrregular) if (w == pl) return std::string(sg);
     if (w.size() > 3 && ends_with(w, "ies")) return w.substr(0, w.size() - 3) + "y";
@@ -46,9 +50,9 @@ std::string normalize_theme(std::string_view surface, bool singularize_plurals) 
     bool trimming = true;
     while (trimming) {
         trimming = false;
-        for (const std::string_view ws : {std::string_view("\xc2\xa0"), std::string_view("\xe3\x80\x80")}) {
-            if (s.starts_with(ws)) { s.erase(0, ws.size()); trimming = true; }
-            if (s.ends_with(ws)) { s.resize(s.size() - ws.size()); trimming = true; }
+        for (const std::string_view whitespace : {std::string_view("\xc2\xa0"), std::string_view("\xe3\x80\x80")}) {
+            if (s.starts_with(whitespace)) { s.erase(0, whitespace.size()); trimming = true; }
+            if (s.ends_with(whitespace)) { s.resize(s.size() - whitespace.size()); trimming = true; }
         }
         while (!s.empty() && ascii::space(s.front())) { s.erase(s.begin()); trimming = true; }
         while (!s.empty() && ascii::space(s.back())) { s.pop_back(); trimming = true; }
@@ -59,7 +63,9 @@ std::string normalize_theme(std::string_view surface, bool singularize_plurals) 
         for (std::string_view det : {"the ", "a ", "an ", "all ", "both ", "some "}) {
             if (s.size() > det.size() && s.compare(0, det.size(), det) == 0) {
                 s = s.substr(det.size());
-                while (!s.empty() && ascii::space(s.front())) s.erase(s.begin());
+                while (!s.empty() && ascii::space(s.front())) {
+                    s.erase(s.begin());
+                }
                 stripped = true;
                 break;
             }
