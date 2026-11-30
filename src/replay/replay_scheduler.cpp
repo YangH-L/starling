@@ -197,7 +197,8 @@ std::vector<StmtRow> sample_volatile(sqlite3* db, int limit, std::string_view no
         std::set<std::string> words;
         std::string token;
         const auto text=col_text(raw,10)+" "+col_text(raw,11)+" "+col_text(raw,12);
-        for(unsigned char c:text) {
+        for (const char character : text) {
+            const auto c = static_cast<unsigned char>(character);
             if(c>=128 || (c>='a'&&c<='z') || (c>='0'&&c<='9') || (c>='A'&&c<='Z')) {
                 token+=static_cast<char>(c>='A'&&c<='Z'?c+32:c);
             } else if(!token.empty()) {words.insert(token);token.clear();}
