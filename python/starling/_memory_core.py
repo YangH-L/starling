@@ -196,6 +196,11 @@ class MemoryCore:
         created_iso = parse_now(now).astimezone(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
         holder_id = holder or self.agent
+        extra_kwargs: dict = {}
+        if channel_kind != "direct":
+            extra_kwargs["channel_kind"] = channel_kind
+        if audience_parties is not None:
+            extra_kwargs["audience_parties"] = list(audience_parties)
         return _core.memory_remember_all(
             self.rt.adapter, self.llm,
             self._extraction.belief_prompt,
@@ -205,8 +210,7 @@ class MemoryCore:
             interlocutor=interlocutor or "", adapter_name=self.adapter_name,
             source_prefix=self.source_prefix, created_at_iso8601=created_iso,
             payload=text.encode("utf-8"), policy=_build_policy(self._extraction),
-            channel_kind=channel_kind,
-            audience_parties=list(audience_parties) if audience_parties else [])
+            **extra_kwargs)
 
     def remember_prepare(self, text: str, *, holder=None, interlocutor=None,
                          now=None) -> dict:

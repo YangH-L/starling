@@ -84,8 +84,11 @@ void insert_frontier_fact(
     // Synthesized id: cognizer + fact_kind + (statement_id or engram_id) for idempotency
     std::ostringstream id_oss;
     id_oss << cognizer_id << ":" << fact_kind << ":";
-    if (statement_id) id_oss << *statement_id;
-    else if (source_engram_id) id_oss << *source_engram_id;
+    const bool has_stmt = statement_id && !statement_id->empty();
+    const bool has_eng = source_engram_id && !source_engram_id->empty();
+    if (has_stmt && has_eng) id_oss << *statement_id << ":" << *source_engram_id;
+    else if (has_stmt) id_oss << *statement_id;
+    else if (has_eng) id_oss << *source_engram_id;
     else id_oss << random_hex_32();
     const std::string syn_id = id_oss.str();
 
