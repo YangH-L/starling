@@ -72,6 +72,16 @@ TEST(IFC2Latent, DiverseIndependentEvidencePromotesAndChangesArchive) {
  EXPECT_TRUE(changed);EXPECT_LT(t.core_mean(),-.5);
  EXPECT_THROW(t.observe({2,0,0,1,false,false,neocortex::StakesDomain::Preference}),std::invalid_argument);
 }
+namespace {
+#if defined(NDEBUG) && defined(__OPTIMIZE__)
+constexpr double kCelfLimitUs = 1000;
+constexpr double kLatentLimitUs = 5;
+#else
+constexpr double kCelfLimitUs = 15000;
+constexpr double kLatentLimitUs = 50;
+#endif
+}
+
 TEST(IFC2Perf, ReportMeasuredCelfAndLatentLatency) {
  std::vector<retrieval::SubmodularCandidate> c;
  for(int i=0;i<200;++i) {std::vector<float> v(32,0);v[static_cast<std::size_t>(i%32)]=1;c.push_back({std::to_string(i),std::to_string(i%12),100,.9,vector::to_blob(v)});}
@@ -83,7 +93,8 @@ TEST(IFC2Perf, ReportMeasuredCelfAndLatentLatency) {
  for(int i=0;i<100000;++i) t.observe({.5,static_cast<std::uint64_t>(i%3),0,1,false,false,neocortex::StakesDomain::Preference});
  const auto latent_us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count()/100000;
  std::cout<<"IFC2_PERF celf_200x32_mean_us="<<celf_us<<" latent_mean_us="<<latent_us<<" mean="<<t.core_mean()<<"\n";
- EXPECT_LT(latent_us,5);EXPECT_LT(celf_us,1000);
+ EXPECT_LT(latent_us, kLatentLimitUs);
+ EXPECT_LT(celf_us, kCelfLimitUs);
 }
 
 TEST(IFC2Perf, FullEmbeddingPackingIsBoundedAndDuplicateSafe) {
@@ -98,6 +109,6 @@ TEST(IFC2Perf, FullEmbeddingPackingIsBoundedAndDuplicateSafe) {
  const auto us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count()/100;
  const auto result=retrieval::BudgetRouter::celf(c,26000,cache);
  EXPECT_LE(result.selected.size(),16U);
- std::cout<<"IFC2_PERF celf_200x1536_mean_us="<<us<<" projection_dim=32\n";
- EXPECT_LT(us,1000);
+ std::cout<<"IFC2_PERF celf_200x1536_mean_us="<<us<<" exact_full_dim=1536\n";
+ EXPECT_LT(us, kCelfLimitUs);
 }
