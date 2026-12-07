@@ -3,17 +3,26 @@
 // 走真语义路径零网络。
 #include "starling/retrieval/retrieval_planner.hpp"
 
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/embedding/embedding_adapter.hpp"
+#include "starling/embedding/embedding_worker.hpp"
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
+#include "starling/persistence/sqlite_handles.hpp"
+#include "starling/retrieval/source_retriever.hpp"
+#include "starling/vector/source_vector_index.hpp"
 #include "starling/vector/vector_index.hpp"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace starling::retrieval {
 
@@ -109,6 +118,10 @@ TEST(RetrievalPlanner, BeliefOfOtherUsesTargetHolder) {
     Rig rig;
     insert_statement(rig.a->connection(), "s-alice", "Alice", "Bob",
                      "responsible_for", "deploy");
+    cognizer::KnowledgeFrontier frontier(*rig.a);
+    frontier.record_presence_from_statement(
+        "default", {"cog-self", "Alice"}, "eng-s-alice",
+        "2026-06-10T00:00:00Z", rig.a->connection());
     auto q = rig.q(QueryIntent::BELIEF_OF_OTHER);
     q.target = "Alice";
     const auto r = rig.planner.run(q);
@@ -345,6 +358,362 @@ TEST(RetrievalPlanner, HistoryCycleTerminatesWithoutDuplicateRows) {
     EXPECT_EQ(ids, (std::set<std::string>{"cycle-a", "cycle-b"}));
     EXPECT_EQ(history.entries.size(), 2U);
     EXPECT_EQ(history.receipt.candidate_counts.fetched, 2);
+}
+
+namespace {
+
+void insert_statement_with_evidence(persistence::Connection& conn,
+                                    const char* id,
+                                    const char* holder,
+                                    const char* subject,
+                                    const char* predicate,
+                                    const char* object,
+                                    const char* evidence_json,
+                                    const char* state = "consolidated",
+                                    const char* review = "approved",
+                                    const char* observed = "2026-06-10T00:00:00Z") {
+    sqlite3_stmt* raw = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(
+        conn.raw(),
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,"
+        "subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,"
+        "confidence,observed_at,salience,affect_json,activation,last_accessed,"
+        "provenance,evidence_json,consolidation_state,review_status,"
+        "nesting_depth,created_at,updated_at) VALUES("
+        "?1,'default',?2,'FIRST_PERSON','cognizer',?3,?4,'str',?5,"
+        "?6,'v1','KNOWS','POS',0.9,?7,0.5,'{}',0.0,?7,'user_input',"
+        "?8,?9,?10,0,?7,?7)",
+        -1, &raw, nullptr), SQLITE_OK) << sqlite3_errmsg(conn.raw());
+    persistence::StmtHandle h(raw);
+    const std::string hash = std::string("h-") + id;
+    sqlite3_bind_text(h.get(), 1, id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(h.get(), 2, holder, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(h.get(), 3, subject, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(h.get(), 4, predicate, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(h.get(), 5, object, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(h.get(), 6, hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(h.get(), 7, observed, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(h.get(), 8, evidence_json, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(h.get(), 9, state, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(h.get(), 10, review, -1, SQLITE_TRANSIENT);
+    ASSERT_EQ(sqlite3_step(h.get()), SQLITE_DONE) << sqlite3_errmsg(conn.raw());
+}
+
+class ControlledEmbedder : public embedding::EmbeddingAdapter {
+public:
+    embedding::EmbeddingResult embed(std::string_view text) override {
+        if (!fail_text_.empty() && text == fail_text_) {
+            fail_text_.clear();
+            throw embedding::EmbeddingError("injected embed failure");
+        }
+        std::vector<float> vec(static_cast<std::size_t>(dim_), 0.0F);
+        if (text.find("high_hit") != std::string_view::npos) {
+            vec[0] = 0.8F;
+            vec[1] = 0.6F;
+        } else if (text.find("low_hit") != std::string_view::npos) {
+            vec[0] = 0.2F;
+            vec[1] = std::sqrt(1.0F - 0.04F);
+        } else {
+            vec[0] = 1.0F;
+        }
+        return embedding::EmbeddingResult{.vector = vec, .dim = dim_, .model = model_};
+    }
+    [[nodiscard]] int dim() const override { return dim_; }
+    [[nodiscard]] std::string model() const override { return model_; }
+    void fail_next(std::string_view text) { fail_text_ = std::string(text); }
+
+private:
+    int dim_ = 8;
+    std::string model_ = "ctrl-v1";
+    std::string fail_text_;
+};
+
+}  // namespace
+
+TEST(RetrievalPlanner, MasksBeliefOfOtherAndPreferenceEvenWhenPerspectiveEqualsQuerier) {
+    Rig rig;
+    auto& conn = rig.a->connection();
+    cognizer::KnowledgeFrontier frontier(*rig.a);
+
+    // B has shared ("e1", "e2") and private ("e10") statements, plus a JSON substring trap.
+    insert_statement_with_evidence(conn, "b-shared", "B", "Carol", "prefers", "tea",
+                                   R"([{"engram_ref":"e1"}])");
+    insert_statement_with_evidence(conn, "b-priv", "B", "Carol", "prefers", "secret_coffee",
+                                   R"([{"engram_ref":"e10"}])");
+    insert_statement_with_evidence(conn, "b-trap", "B", "Carol", "prefers", "trap_meta",
+                                   R"([{"note":"e1","metadata":{"engram_ref":"e1"}}])");
+    insert_statement_with_evidence(conn, "b-legacy", "B", "Carol", "likes", "jazz",
+                                   R"([{"engram_id":"e2"}])");
+
+    frontier.record_presence_from_statement("default", {"A", "B"}, "e1",
+                                            "2026-06-10T00:00:00Z", conn);
+    frontier.record_presence_from_statement("default", {"A", "B"}, "e2",
+                                            "2026-06-10T00:00:00Z", conn);
+    frontier.record_presence_from_statement("default", {"B"}, "e10",
+                                            "2026-06-10T00:00:00Z", conn);
+
+    // 1. BELIEF_OF_OTHER(target=B) with perspective == querier (A)
+    auto q_belief = rig.q(QueryIntent::BELIEF_OF_OTHER);
+    q_belief.querier = "A";
+    q_belief.perspective = "A";
+    q_belief.target = "B";
+    const auto r_belief = rig.planner.run(q_belief);
+    ASSERT_FALSE(r_belief.abstained);
+    EXPECT_EQ(r_belief.receipt.frontier_masked_count, 2);
+    std::set<std::string> belief_ids;
+    for (const auto& entry : r_belief.entries) { belief_ids.insert(entry.row.id); }
+    EXPECT_EQ(belief_ids, (std::set<std::string>{"b-shared", "b-legacy"}));
+
+    // 2. PREFERENCE(target=B) with perspective == querier (A)
+    auto q_pref = rig.q(QueryIntent::PREFERENCE);
+    q_pref.querier = "A";
+    q_pref.perspective = "A";
+    q_pref.target = "B";
+    const auto r_pref = rig.planner.run(q_pref);
+    ASSERT_FALSE(r_pref.abstained);
+    EXPECT_EQ(r_pref.receipt.frontier_masked_count, 2);
+    ASSERT_EQ(r_pref.entries.size(), 1u);
+    EXPECT_EQ(r_pref.entries[0].row.id, "b-shared");
+
+    // 3. C saw nothing -> all masked -> frontier_deny abstention
+    auto q_denied = rig.q(QueryIntent::BELIEF_OF_OTHER);
+    q_denied.querier = "C";
+    q_denied.perspective = "C";
+    q_denied.target = "B";
+    const auto r_denied = rig.planner.run(q_denied);
+    EXPECT_TRUE(r_denied.abstained);
+    EXPECT_EQ(r_denied.receipt.abstention_reason, "frontier_deny");
+    EXPECT_EQ(r_denied.receipt.frontier_masked_count, 4);
+    EXPECT_TRUE(r_denied.entries.empty());
+}
+
+TEST(RetrievalPlanner, IncludeVolatileReturnsUnconsolidatedStatements) {
+    Rig rig;
+    auto& conn = rig.a->connection();
+    insert_statement_with_evidence(conn, "v-ok", "cog-self", "Bob", "knows", "rust",
+                                   R"([{"engram_ref":"ev1"}])", "volatile", "approved");
+    insert_statement_with_evidence(conn, "v-pend", "cog-self", "Bob", "knows", "rust",
+                                   R"([{"engram_ref":"ev2"}])", "volatile", "pending_review");
+    insert_statement_with_evidence(conn, "v-old", "cog-self", "Bob", "knows", "c++",
+                                   R"([{"engram_ref":"ev0"}])", "volatile", "approved",
+                                   "2026-06-09T00:00:00Z");
+    conn.exec("UPDATE statements SET valid_to='2026-06-11T00:00:00Z' WHERE id='v-old'");
+    conn.exec("INSERT INTO statement_edges(id,tenant_id,src_id,dst_id,edge_kind,weight,created_at) "
+              "VALUES('ev-sup','default','v-ok','v-old','supersedes',1.0,'2026-06-10T00:00:00Z')");
+
+    const auto vec = rig.emb.embed("Bob knows rust").vector;
+    rig.idx.insert(conn, "v-ok", "default", vec);
+    rig.idx.insert(conn, "v-pend", "default", vec);
+
+    // Structured path
+    auto q_struct = rig.q(QueryIntent::FACT_LOOKUP);
+    q_struct.subject_id = "Bob";
+    q_struct.predicate = "knows";
+    EXPECT_TRUE(rig.planner.run(q_struct).entries.empty());
+    EXPECT_TRUE(rig.planner.run(q_struct).abstained);
+
+    q_struct.include_volatile = true;
+    const auto r_struct = rig.planner.run(q_struct);
+    ASSERT_FALSE(r_struct.abstained);
+    ASSERT_EQ(r_struct.entries.size(), 1u);
+    EXPECT_EQ(r_struct.entries[0].row.id, "v-ok");
+    EXPECT_EQ(r_struct.entries[0].row.consolidation_state, "volatile");
+
+    // Semantic path
+    auto q_sem = rig.q(QueryIntent::FACT_LOOKUP);
+    q_sem.text = "Bob knows rust";
+    EXPECT_TRUE(rig.planner.run(q_sem).entries.empty());
+    EXPECT_TRUE(rig.planner.run(q_sem).abstained);
+
+    q_sem.include_volatile = true;
+    const auto r_sem = rig.planner.run(q_sem);
+    ASSERT_FALSE(r_sem.abstained);
+    ASSERT_EQ(r_sem.entries.size(), 1u);
+    EXPECT_EQ(r_sem.entries[0].row.id, "v-ok");
+
+    // History path (supersedes traversal uses fetch_by_id)
+    auto q_hist = rig.q(QueryIntent::HISTORY);
+    q_hist.subject_id = "Bob";
+    q_hist.predicate = "knows";
+    EXPECT_TRUE(rig.planner.run(q_hist).entries.empty());
+
+    q_hist.include_volatile = true;
+    const auto r_hist = rig.planner.run(q_hist);
+    ASSERT_FALSE(r_hist.abstained);
+    std::set<std::string> hist_ids;
+    for (const auto& entry : r_hist.entries) { hist_ids.insert(entry.row.id); }
+    EXPECT_EQ(hist_ids, (std::set<std::string>{"v-old", "v-ok"}));
+}
+
+TEST(RetrievalPlanner, FilterSourceByTauDropsBeforeRRF) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    ControlledEmbedder emb;
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex source_idx;
+    SemanticRetriever semantic(*adapter, emb, stmt_idx);
+    RetrievalPlanner planner(*adapter, semantic);
+
+    const std::string turns = nlohmann::json::array({
+        {{"speaker", "alice"}, {"text", "high_hit secret plan"},
+         {"session_id", "scene-1"}, {"turn_index", 0},
+         {"audience", {"alice"}}, {"provenance", "source_time"},
+         {"turn_id", nullptr}, {"observed_at", "2026-06-10T00:00:00Z"}},
+        {{"speaker", "alice"}, {"text", "low_hit trivial note"},
+         {"session_id", "scene-2"}, {"turn_index", 0},
+         {"audience", {"alice"}}, {"provenance", "source_time"},
+         {"turn_id", nullptr}, {"observed_at", "2026-06-10T00:00:00Z"}}
+    }).dump();
+    retain_source_turns(*adapter, "default", {"alice"}, turns, "2026-06-10T00:00:00Z");
+
+    // Also add one consolidated statement so RRF score boost can be checked.
+    insert_statement(conn, "s-stmt", "alice", "Bob", "likes", "tea");
+
+    embedding::EmbeddingWorker worker(*adapter, emb, stmt_idx, embedding::WorkerConfig{}, &source_idx);
+    const auto stats = worker.tick_one_batch(conn, "2026-06-10T01:00:00Z");
+    ASSERT_EQ(stats.source_embedded, 2);
+
+    std::string expected_high_cid;
+    {
+        sqlite3_stmt* raw = nullptr;
+        ASSERT_EQ(sqlite3_prepare_v2(
+            conn.raw(),
+            "SELECT content_id FROM source_unit_meta WHERE tenant_id='default' AND session_id='scene-1'",
+            -1, &raw, nullptr), SQLITE_OK);
+        persistence::StmtHandle h(raw);
+        ASSERT_EQ(sqlite3_step(h.get()), SQLITE_ROW);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        expected_high_cid = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
+    }
+    ASSERT_EQ(expected_high_cid.size(), 64u);
+
+    SourceLaneDeps deps;
+    deps.index = &source_idx;
+    deps.embedder = &emb;
+    deps.dim = emb.dim();
+    deps.model = emb.model();
+    deps.tau_source = 0.5;
+
+    auto make_query = [&](bool filter_by_tau) {
+        PlannerQuery q;
+        q.tenant_id = "default";
+        q.querier = "alice";
+        q.intent = QueryIntent::FACT_LOOKUP;
+        q.text = "probe";
+        q.subject_id = "Bob";
+        q.predicate = "likes";
+        q.as_of_iso8601 = kNow;
+        q.trace_id = "tr-1";
+        q.query_id = filter_by_tau ? "qy-tau-on" : "qy-tau-off";
+        q.source_lane = deps;
+        q.filter_source_by_tau = filter_by_tau;
+        return q;
+    };
+
+    // Legacy behavior (filter_source_by_tau = false): keeps both 0.8 and 0.2 hits.
+    const auto r_legacy = planner.run(make_query(false));
+    ASSERT_FALSE(r_legacy.abstained);
+    ASSERT_EQ(r_legacy.source_entries.size(), 2u);
+    EXPECT_NE(r_legacy.context_pack.find("low_hit trivial note"), std::string::npos);
+
+    // Filtered behavior (filter_source_by_tau = true): drops 0.2 hit BEFORE RRF.
+    const auto r_filtered = planner.run(make_query(true));
+    ASSERT_FALSE(r_filtered.abstained);
+    ASSERT_EQ(r_filtered.source_entries.size(), 1u);
+    EXPECT_EQ(r_filtered.source_entries[0].text, "high_hit secret plan");
+    EXPECT_NEAR(r_filtered.source_entries[0].score, 0.8, 1e-5);
+    EXPECT_EQ(r_filtered.source_entries[0].rrf_rank, 1);
+    EXPECT_EQ(r_filtered.source_entries[0].content_id, expected_high_cid);
+    EXPECT_NE(r_filtered.context_pack.find("high_hit secret plan"), std::string::npos);
+    EXPECT_EQ(r_filtered.context_pack.find("low_hit trivial note"), std::string::npos);
+
+    // Sub-threshold-only source hit must NOT contribute RRF boost when filter_source_by_tau=true.
+    conn.exec("UPDATE source_unit_vectors SET status='failed' WHERE engram_ref IN "
+              "(SELECT engram_ref FROM source_unit_meta WHERE session_id='scene-1')");
+    const auto r_low_legacy = planner.run(make_query(false));
+    const auto r_low_filtered = planner.run(make_query(true));
+    ASSERT_EQ(r_low_legacy.entries.size(), 1u);
+    ASSERT_EQ(r_low_filtered.entries.size(), 1u);
+    EXPECT_EQ(r_low_legacy.source_entries.size(), 1u);
+    EXPECT_TRUE(r_low_filtered.source_entries.empty());
+    EXPECT_EQ(r_low_filtered.context_pack.find("[SOURCE]"), std::string::npos);
+    EXPECT_NEAR(r_low_legacy.entries[0].score - r_low_filtered.entries[0].score,
+                1.0 / 61.0, 1e-9);
+
+    // Fallback check for pre-0041 rows where source_unit_meta.content_id is empty.
+    conn.exec("UPDATE source_unit_vectors SET status='embedded'");
+    conn.exec("UPDATE source_unit_meta SET content_id='' WHERE session_id='scene-1'");
+    const auto r_fallback = planner.run(make_query(true));
+    ASSERT_EQ(r_fallback.source_entries.size(), 1u);
+    EXPECT_EQ(r_fallback.source_entries[0].content_id, expected_high_cid);
+}
+
+TEST(RetrievalPlanner, StrictSemanticThrowsOnEmbedderFailure) {
+    Rig rig;
+    auto& conn = rig.a->connection();
+
+    // 1. Semantic path failure
+    auto q = rig.q(QueryIntent::FACT_LOOKUP);
+    q.text = "who owns auth";
+    rig.emb.fail_next(q.text);
+    q.strict_semantic = false;
+    const auto r_degraded = rig.planner.run(q);
+    EXPECT_TRUE(r_degraded.abstained);
+    ASSERT_EQ(r_degraded.receipt.degraded_paths.size(), 1u);
+    EXPECT_EQ(r_degraded.receipt.degraded_paths[0].reason, "embedder_unavailable");
+
+    rig.emb.fail_next(q.text);
+    q.strict_semantic = true;
+    EXPECT_THROW(rig.planner.run(q), RecallDegradedError);
+
+    // 2. Source-lane embedder failure (even when semantic_index is not in scope_plan)
+    ControlledEmbedder src_emb;
+    vector::SqliteSourceVectorIndex source_idx;
+    const std::string turns = nlohmann::json::array({
+        {{"speaker", "cog-self"}, {"text", "high_hit log"},
+         {"session_id", "scene-1"}, {"turn_index", 0},
+         {"audience", {"cog-self"}}, {"provenance", "source_time"},
+         {"turn_id", nullptr}, {"observed_at", "2026-06-10T00:00:00Z"}}
+    }).dump();
+    retain_source_turns(*rig.a, "default", {"cog-self"}, turns, "2026-06-10T00:00:00Z");
+
+    SourceLaneDeps deps;
+    deps.index = &source_idx;
+    deps.embedder = &src_emb;
+    deps.dim = src_emb.dim();
+    deps.model = src_emb.model();
+    deps.tau_source = 0.5;
+
+    auto q_src = rig.q(QueryIntent::HISTORY);
+    q_src.text = "probe";
+    q_src.source_lane = deps;
+
+    src_emb.fail_next("probe");
+    q_src.strict_semantic = false;
+    const auto r_src_deg = rig.planner.run(q_src);
+    EXPECT_NE(r_src_deg.receipt.source_degraded_reason.find("source_lane_failed"),
+              std::string::npos);
+
+    src_emb.fail_next("probe");
+    q_src.strict_semantic = true;
+    EXPECT_THROW(rig.planner.run(q_src), RecallDegradedError);
+
+    // 3. Source-lane embedder_mismatch
+    q_src.source_lane->model = "other-model";
+    q_src.strict_semantic = false;
+    const auto r_mismatch = rig.planner.run(q_src);
+    EXPECT_EQ(r_mismatch.receipt.source_degraded_reason, "embedder_mismatch");
+
+    q_src.strict_semantic = true;
+    EXPECT_THROW(rig.planner.run(q_src), RecallDegradedError);
+
+    // 4. Empty visible engrams (no_visible_engrams) is NOT an embedding failure.
+    q_src.source_lane->model = src_emb.model();
+    q_src.querier = "newcomer";
+    q_src.strict_semantic = true;
+    const auto r_empty_vis = rig.planner.run(q_src);
+    EXPECT_EQ(r_empty_vis.receipt.source_degraded_reason, "no_visible_engrams");
 }
 
 }  // namespace starling::retrieval

@@ -1,5 +1,6 @@
 #include "starling/retrieval/retrieval_planner.hpp"
 #include "starling/retrieval/claim_evidence.hpp"
+#include "starling/retrieval/source_retriever.hpp"
 
 #include <algorithm>
 #include <ranges>
@@ -11,6 +12,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
 #include "starling/bus/bus_event.hpp"
@@ -76,11 +78,70 @@ FetchedRow read_row(sqlite3_stmt* st) {
 
 // Stable visibility and [valid_from, valid_to) bounds are shared by every path.
 // SQL NULL and empty strings both represent an unbounded endpoint.
-constexpr const char* kStableTail =
-    " AND consolidation_state IN ('consolidated','archived')"
+constexpr const char* kStableStateClause =
+    " AND consolidation_state IN ('consolidated','archived')";
+constexpr const char* kVolatileStateClause =
+    " AND consolidation_state IN ('volatile','consolidated','archived')";
+constexpr const char* kReviewAndValidTail =
     " AND review_status NOT IN ('rejected','pending_review')"
     " AND (valid_from IS NULL OR valid_from = '' OR valid_from <= ?9)"
     " AND (valid_to   IS NULL OR valid_to   = '' OR valid_to   >  ?9) ";
+
+const char* state_clause(bool include_volatile) {
+    return include_volatile ? kVolatileStateClause : kStableStateClause;
+}
+
+std::string visibility_tail(bool include_volatile) {
+    return std::string(state_clause(include_volatile)) + kReviewAndValidTail;
+}
+
+bool evidence_is_visible(std::string_view evidence_json,
+                         const std::unordered_set<std::string>& visible) {
+    if (evidence_json.empty() || visible.empty()) {
+        return false;
+    }
+    const auto refs = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
+    if (!refs.is_array()) {
+        return false;
+    }
+    for (const auto& ref : refs) {
+        if (!ref.is_object()) {
+            continue;
+        }
+        std::string engram_id;
+        if (const auto ref_it = ref.find("engram_ref");
+            ref_it != ref.end() && ref_it->is_string() &&
+            !ref_it->get_ref<const std::string&>().empty()) {
+            engram_id = ref_it->get_ref<const std::string&>();
+        } else if (const auto id_it = ref.find("engram_id");
+                   id_it != ref.end() && id_it->is_string() &&
+                   !id_it->get_ref<const std::string&>().empty()) {
+            engram_id = id_it->get_ref<const std::string&>();
+        }
+        if (!engram_id.empty() && visible.contains(engram_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> parse_audience_json(std::string_view audience_json) {
+    std::vector<std::string> audience;
+    if (audience_json.empty()) {
+        return audience;
+    }
+    const auto parsed = nlohmann::json::parse(audience_json, nullptr, /*allow_exceptions=*/false);
+    if (!parsed.is_array()) {
+        return audience;
+    }
+    for (const auto& item : parsed) {
+        if (item.is_string()) {
+            audience.push_back(item.get<std::string>());
+        }
+    }
+    std::ranges::sort(audience);
+    return audience;
+}
 
 void push_filter(RetrievalScopeStep& step, std::string name, std::string value) {
     step.filters.emplace_back(std::move(name), std::move(value));
@@ -192,29 +253,6 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         (q.subject_id.empty() ? "" : " subject=" + q.subject_id) +
         (q.predicate.empty() ? "" : " predicate=" + q.predicate)});
 
-    // ── 2. mask:perspective ≠ querier 时取 KnowledgeFrontier 可见集。────
-    const bool need_mask = perspective != q.querier;
-    std::unordered_set<std::string> visible;
-    if (need_mask) {
-        cognizer::KnowledgeFrontier frontier(adapter_);
-        visible = frontier.visible_engrams_at(q.tenant_id, perspective,
-                                              q.as_of_iso8601);
-    }
-    // 左脑 lane 的感知过滤**无条件**生效（§3.2）：原话不按 holder 归属，
-    // 自查时若不过滤，agent 就能召回它从未听到的话。这是与右脑 planner 遮罩
-    // （只在 perspective≠querier 时套）的关键差异。
-    std::unordered_set<std::string> source_visible;
-    if (q.source_lane.has_value()) {
-        validate_source_lane(*q.source_lane);
-        cognizer::KnowledgeFrontier frontier(adapter_);
-        source_visible = frontier.visible_engrams_at(q.tenant_id, perspective,
-                                                     q.as_of_iso8601);
-        rc.frontier_visible_engrams = static_cast<std::int64_t>(source_visible.size());
-    }
-    rc.plan_steps.push_back({"mask",
-        need_mask ? "frontier visible_engrams=" + std::to_string(visible.size())
-                  : "perspective==querier, no mask"});
-
     // ── ground 集预查(COMMON_GROUND intent 的 fetch 也要用,提前到这里;
     //    plan_steps 的 "ground" 行仍按管线位序在 fuse 之后写入)。──────────
     PackContext pctx;
@@ -226,7 +264,8 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         if (e.status == "recanted") pctx.recanted_ids.insert(e.statement_id);
     }
 
-    // ── 3. plan:Intent→Path。────────────────────────────────────────────
+    // ── 3. plan(提前生成 scope_plan.steps 供 mask 判定跨主体步骤;
+    //    plan_steps 的 "plan" 行仍按 parse→mask→plan 位序写入)。──────────
     auto add_step = [&](std::string scope, std::string holder,
                         int max_candidates) {
         RetrievalScopeStep step;
@@ -286,6 +325,37 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             add_step("semantic_index", q.querier, q.k * 5);
             break;
     }
+
+    // ── 2. mask:perspective ≠ querier 或任一步跨主体时取 KnowledgeFrontier 可见集。
+    const bool has_cross_holder_step = std::ranges::any_of(
+        rc.scope_plan.steps,
+        [&](const RetrievalScopeStep& step) { return step.holder_scope != q.querier; });
+    const bool need_mask = (perspective != q.querier) || has_cross_holder_step;
+    std::unordered_set<std::string> visible;
+    if (need_mask) {
+        cognizer::KnowledgeFrontier frontier(adapter_);
+        visible = frontier.visible_engrams_at(q.tenant_id, perspective,
+                                              q.as_of_iso8601);
+    }
+    // 左脑 lane 的感知过滤**无条件**生效（§3.2）：原话不按 holder 归属，
+    // 自查时若不过滤，agent 就能召回它从未听到的话。这是与右脑 planner 遮罩
+    // （只在 perspective≠querier 或跨主体时套）的关键差异。
+    std::unordered_set<std::string> source_visible;
+    if (q.source_lane.has_value()) {
+        validate_source_lane(*q.source_lane);
+        if (need_mask) {
+            source_visible = visible;
+        } else {
+            cognizer::KnowledgeFrontier frontier(adapter_);
+            source_visible = frontier.visible_engrams_at(q.tenant_id, perspective,
+                                                         q.as_of_iso8601);
+        }
+        rc.frontier_visible_engrams = static_cast<std::int64_t>(source_visible.size());
+    }
+    rc.plan_steps.push_back({"mask",
+        need_mask ? "frontier visible_engrams=" + std::to_string(visible.size())
+                  : "perspective==querier, no mask"});
+
     // 混合过滤拒绝(spec §filter 混合形式拒绝规则)。
     if (!q.global_holder_filter.empty()) {
         for (const auto& step : rc.scope_plan.steps) {
@@ -313,7 +383,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         if (!q.predicate.empty()) {  sql += " AND predicate  = ?4 ";
 }
         sql += extra_where;
-        sql += kStableTail;
+        sql += visibility_tail(q.include_volatile);
         sql += (q.intent == QueryIntent::HISTORY)
                    ? " ORDER BY observed_at ASC LIMIT ?5"
                    : " ORDER BY observed_at DESC LIMIT ?5";
@@ -338,11 +408,11 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         const std::string sql = std::string(kSelectCols) +
             "WHERE id = ?1 AND tenant_id = ?2" +
             (q.intent == QueryIntent::HISTORY
-                ? " AND holder_id = ?3"
-                  " AND consolidation_state IN ('consolidated','archived')"
+                ? std::string(" AND holder_id = ?3") +
+                  state_clause(q.include_volatile) +
                   " AND review_status NOT IN ('rejected','pending_review')"
                   " AND (valid_from IS NULL OR valid_from = '' OR valid_from <= ?9) "
-                : kStableTail);
+                : visibility_tail(q.include_volatile));
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
             return;
 }
@@ -375,13 +445,17 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         sp.tenant_id = q.tenant_id; sp.holder_id = step.holder_scope;
         sp.query_text = q.text; sp.k = step.max_candidates;
         sp.trace_id = q.trace_id; sp.query_id = q.query_id;
+        sp.include_volatile = q.include_volatile;
         const auto sr = semantic_.vector_recall(conn, sp);
         for (const auto& [identity, reason] : sr.receipt.claim_exclusions)
             record_claim_exclusion(rc, identity.first, identity.second, reason);
         if (sr.degraded) {
+            if (q.strict_semantic) {
+                throw RecallDegradedError("semantic_index: embedder_unavailable");
+            }
             rc.degraded_paths.push_back({"semantic_index", "embedder_unavailable",
                                          "statement_main_only"});
-}
+        }
         for (const auto& s : sr.rows) fetch_by_id(s.row.id,&s);
     };
     auto fetch_graph_supersedes = [&]() {
@@ -491,6 +565,9 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                 rc.source_degraded_reason = std::string("source_lane_failed: ") + e.what();
                 source_hits.clear();
             }
+            if (q.strict_semantic && !rc.source_degraded_reason.empty()) {
+                throw RecallDegradedError(rc.source_degraded_reason);
+            }
         } else if (!q.text.empty() && sscope.visible_engrams.empty()) {
             rc.source_degraded_reason = "no_visible_engrams";
         }
@@ -539,7 +616,8 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             // 时间与 provenance 以权威元数据为准（索引里没有这两列）。
             sqlite3_stmt* raw = nullptr;
             if (sqlite3_prepare_v2(db,
-                    "SELECT observed_at, provenance, session_id, speaker"
+                    "SELECT observed_at, provenance, session_id, speaker,"
+                    " audience_json, COALESCE(turn_index, -1), content_id"
                     " FROM source_unit_meta WHERE tenant_id = ?1 AND engram_ref = ?2"
                     "   AND clause_id = ?3", -1, &raw, nullptr) != SQLITE_OK) {
                 ++rc.source_rejected;
@@ -561,14 +639,36 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             };
             entry.observed_at = text_col(0);
             entry.provenance = text_col(1);
-            if (entry.session_id.empty()) { entry.session_id = text_col(2); }
-            if (entry.speaker.empty())    { entry.speaker = text_col(3); }
+            const std::string meta_session = text_col(2);
+            const std::string meta_speaker = text_col(3);
+            if (entry.session_id.empty()) { entry.session_id = meta_session; }
+            if (entry.speaker.empty())    { entry.speaker = meta_speaker; }
+            std::string cid = text_col(6);
+            if (cid.empty()) {
+                const std::string audience_json = text_col(4);
+                const std::int64_t turn_index = sqlite3_column_int64(handle.get(), 5);
+                cid = source_unit_content_id(
+                    meta_session.empty() ? entry.session_id : meta_session,
+                    turn_index,
+                    meta_speaker.empty() ? entry.speaker : meta_speaker,
+                    entry.text,
+                    parse_audience_json(audience_json),
+                    entry.observed_at,
+                    entry.provenance);
+            }
+            entry.content_id = std::move(cid);
             if (entry.observed_at.empty()) {
                 ++rc.source_no_time;   // 无时间不参与召回，也不渲染日期
             }
             verified.push_back(std::move(entry));
         }
         source_hits = std::move(verified);
+        if (q.filter_source_by_tau && q.source_lane.has_value()) {
+            const double tau = q.source_lane->tau_source;
+            std::erase_if(source_hits, [tau](const SourceEntryOut& entry) {
+                return entry.score < tau;
+            });
+        }
     }
 
     // mask 应用:rerank 之前(spec :107 位序硬约束);evidence 任一可见即可见。
@@ -578,14 +678,11 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         std::vector<FetchedRow> kept;
         kept.reserve(fetched.size());
         for (auto& f : fetched) {
-            bool any_visible = false;
-            for (const auto& eng : visible) {
-                if (f.row.evidence_json.find(eng) != std::string::npos) {
-                    any_visible = true; break;
-                }
+            if (evidence_is_visible(f.row.evidence_json, visible)) {
+                kept.push_back(std::move(f));
+            } else {
+                ++masked;
             }
-            if (any_visible) kept.push_back(std::move(f));
-            else ++masked;
         }
         fetched = std::move(kept);
     }
