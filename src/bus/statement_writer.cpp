@@ -281,7 +281,8 @@ std::string statement_written_payload(
         std::string_view canonical_object_hash,
         std::string_view review_status,
         std::string_view extraction_span_key,
-        std::string_view evidence_engram_id) {
+        std::string_view evidence_engram_id,
+        bool audience_authoritative) {
     std::string out = "{";
     out += "\"stmt_id\":"               + json_string(stmt_id);
     out += ",\"tenant_id\":"            + json_string(tenant_id);
@@ -293,6 +294,9 @@ std::string statement_written_payload(
     out += ",\"review_status\":"        + json_string(review_status);
     out += ",\"extraction_span_key\":"  + json_string(extraction_span_key);
     out += ",\"engram_ref_id\":"        + json_string(evidence_engram_id);
+    if (!audience_authoritative) {
+        out += ",\"audience_authoritative\":false";
+    }
     out += "}";
     return out;
 }
@@ -303,7 +307,8 @@ StatementWriteOutcome StatementWriter::write(
         const starling::extractor::ExtractedStatement& s,
         std::string_view evidence_engram_id,
         std::string_view extraction_span_key,
-        std::optional<std::string> causation_parent_event_id) {
+        std::optional<std::string> causation_parent_event_id,
+        bool audience_authoritative) {
 
     const std::string stmt_id = random_id();
 
@@ -441,7 +446,7 @@ StatementWriteOutcome StatementWriter::write(
         schema::to_string(s.holder_perspective),
         s.predicate, s.canonical_object_hash,
         schema::to_string(effective), extraction_span_key,
-        evidence_engram_id);
+        evidence_engram_id, audience_authoritative);
 
     OutboxWriter writer(conn_);
     writer.append(ev);

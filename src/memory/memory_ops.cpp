@@ -154,7 +154,7 @@ RememberOutcome remember_commit(persistence::SqliteAdapter& adapter,
     extractor::Extractor extr(adapter.connection(), llm, adapter,
                               /*prompt_template=*/"", policy);
     const auto run = extr.persist(prepared.engram_ref, params.holder_id, params.tenant_id,
-                                  params.interlocutor, llm_result);
+                                  params.interlocutor, llm_result, params.audience);
     result.statement_ids     = run.accepted_statement_ids;
     result.extraction_failed = (run.status == extractor::ExtractionRunResult::Status::FAILED);
     result.source_preserved = !prepared.engram_ref.empty();
@@ -270,7 +270,7 @@ RememberOutcome remember_commit_all(
         adapter.connection(), llm, adapter, /*prompt_template=*/"");
     const auto event_result = episodic.persist(
         out.engram_ref, params.tenant_id, params.holder_id,
-        prepared.created_at_iso8601, extracted.episodic);
+        prepared.created_at_iso8601, extracted.episodic, params.audience);
     out.statement_ids.insert(out.statement_ids.end(),
                              event_result.event_statement_ids.begin(),
                              event_result.event_statement_ids.end());

@@ -44,6 +44,7 @@ struct RememberParams {
     std::string source_prefix;        // 幂等键前缀:"mem-" / "dash-"
     std::string created_at_iso8601;   // Python 侧 datetime→ISO(签名归一)
     std::vector<std::uint8_t> payload;
+    std::vector<std::string> audience; // 可空;非空时显式覆盖 perceived_by
 };
 
 struct RememberOutcome {

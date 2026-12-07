@@ -1,8 +1,12 @@
 #include "starling/tom/second_order.hpp"
 
+#include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
+#include <algorithm>
+#include <set>
 #include <variant>
+#include <vector>
 
 #include "starling/bus/statement_writer.hpp"
 #include "starling/store/sqlite_statement_store.hpp"
@@ -28,7 +32,7 @@ std::string col(sqlite3_stmt* h, int i) {
 struct SourceRow {
     bool found = false;
     std::string holder, subject, predicate, hash, observed_at, provenance;
-    std::string evidence_json, affect_json;
+    std::string evidence_json, affect_json, perceived_by_json;
     std::string modality;   // raw statements.modality string (lowercase StrEnum value)
     int nesting_depth = 0;
     int derived_depth = 0;
@@ -44,7 +48,7 @@ SourceRow load_source(sqlite3* db, std::string_view tenant,
         "SELECT holder_id, subject_id, predicate, canonical_object_hash, "
         "observed_at, provenance, COALESCE(evidence_json,'[]'), nesting_depth, "
         "COALESCE(derived_depth,0), confidence, salience, "
-        "COALESCE(affect_json,'{}'), modality "
+        "COALESCE(affect_json,'{}'), modality, COALESCE(perceived_by_json,'[]') "
         "FROM statements WHERE id=? AND tenant_id=?",
         -1, &raw, nullptr) != SQLITE_OK) return r;
     StmtHandle h(raw);
@@ -62,6 +66,7 @@ SourceRow load_source(sqlite3* db, std::string_view tenant,
     r.salience = sqlite3_column_double(h.get(), 10);
     r.affect_json = col(h.get(), 11);
     r.modality = col(h.get(), 12);
+    r.perceived_by_json = col(h.get(), 13);
     return r;
 }
 
@@ -76,14 +81,70 @@ std::string lookup_self(sqlite3* db, std::string_view tenant) {
     return "";
 }
 
+std::string extract_engram_key(const nlohmann::json& obj, bool ref_only) {
+    if (!obj.is_object()) return "";
+    if (const auto it = obj.find("engram_ref");
+        it != obj.end() && it->is_string() && !it->get_ref<const std::string&>().empty()) {
+        return it->get_ref<const std::string&>();
+    }
+    if (ref_only) return "";
+    if (const auto it = obj.find("engram_id");
+        it != obj.end() && it->is_string() && !it->get_ref<const std::string&>().empty()) {
+        return it->get_ref<const std::string&>();
+    }
+    return "";
+}
+
+std::string parse_engram(const std::string& evidence_json, bool ref_only) {
+    if (evidence_json.empty()) return "";
+    const auto parsed = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
+    if (parsed.is_array()) {
+        for (const auto& item : parsed) {
+            std::string ref = extract_engram_key(item, ref_only);
+            if (!ref.empty()) return ref;
+        }
+    } else if (parsed.is_object()) {
+        return extract_engram_key(parsed, ref_only);
+    }
+    return "";
+}
+
 std::string first_engram(const std::string& evidence_json) {
-    const auto key = evidence_json.find("engram_id");
-    if (key == std::string::npos) return "";
-    const auto colon = evidence_json.find(':', key);
-    const auto q1 = evidence_json.find('"', colon + 1);
-    const auto q2 = evidence_json.find('"', q1 + 1);
-    if (q1 == std::string::npos || q2 == std::string::npos) return "";
-    return evidence_json.substr(q1 + 1, q2 - q1 - 1);
+    return parse_engram(evidence_json, /*ref_only=*/false);
+}
+
+bool has_explicit_engram_ref(const std::string& evidence_json) {
+    return !parse_engram(evidence_json, /*ref_only=*/true).empty();
+}
+
+bool engram_exists(sqlite3* db, std::string_view tenant, std::string_view engram_id) {
+    if (engram_id.empty()) return false;
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(
+            db, "SELECT 1 FROM engrams WHERE id=? AND tenant_id=? LIMIT 1",
+            -1, &raw, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtHandle h(raw);
+    bind_sv(h.get(), 1, engram_id);
+    bind_sv(h.get(), 2, tenant);
+    return sqlite3_step(h.get()) == SQLITE_ROW;
+}
+
+std::vector<std::string> parse_unique_perceived_by(const std::string& json_text) {
+    std::vector<std::string> out;
+    if (json_text.empty()) return out;
+    const auto parsed = nlohmann::json::parse(json_text, nullptr, /*allow_exceptions=*/false);
+    if (!parsed.is_array()) return out;
+    std::set<std::string> seen;
+    for (const auto& item : parsed) {
+        if (!item.is_string()) continue;
+        const std::string& observer = item.get_ref<const std::string&>();
+        if (!observer.empty() && seen.insert(observer).second) {
+            out.push_back(observer);
+        }
+    }
+    return out;
 }
 
 // 永久幂等:同 (holder, subject, predicate, object) 的 tom_inferred 已存在
@@ -153,17 +214,22 @@ Outcome write_nested(persistence::Connection& conn, std::string_view tenant,
     st.derived_from = {std::string(object_stmt_id)};
 
     const std::string span_key =
-        "tom2:" + std::string(subject_partner) + ":" + cr.sha256_hex;
+        "tom2:" + std::string(self_id) + ":" + std::string(subject_partner) + ":" +
+        cr.sha256_hex;
     bus::StatementWriter writer(conn);
     const auto res = writer.write(st, first_engram(src.evidence_json), span_key,
                                   std::nullopt);
     if (const auto* acc = std::get_if<bus::StatementWriteAccepted>(&res)) {
         out.persisted = true;
+        out.persisted_count = 1;
         out.stmt_id = acc->stmt_id;
+        out.stmt_ids = {acc->stmt_id};
     } else if (const auto* dup =
                    std::get_if<bus::StatementWriteChunkDuplicate>(&res)) {
         out.persisted = true;   // 已有等价行(review_requested),视作完成
+        out.persisted_count = 1;
         out.stmt_id = dup->stmt_id;
+        out.stmt_ids = {dup->stmt_id};
         out.reason = "chunk_duplicate";
     }
     if (out.persisted) {
@@ -184,7 +250,8 @@ Outcome write_nested(persistence::Connection& conn, std::string_view tenant,
 
 Outcome maybe_persist_second_order(persistence::Connection& conn,
                                    std::string_view tenant_id,
-                                   std::string_view source_stmt_id) {
+                                   std::string_view source_stmt_id,
+                                   bool audience_authoritative) {
     Outcome out;
     try {
         sqlite3* db = conn.raw();
@@ -207,10 +274,69 @@ Outcome maybe_persist_second_order(persistence::Connection& conn,
         // is derived structurally by NestingDepthWriter). Not estimator-gated: it
         // mirrors a belief the partner actually authored, so a gate would be a
         // tautological no-op. The self-holder skip below still stops self-cascade.
+        if (src.holder.empty())            { out.reason = "skip_empty_holder"; return out; }
+
+        const auto observers = parse_unique_perceived_by(src.perceived_by_json);
+        if (!observers.empty() && audience_authoritative) {
+            // Symmetric audience-gated second-order: model only for observers in
+            // authoritative perceived_by (excluding src.holder), never falling back to lookup_self.
+            bool saw_self = false;
+            std::string last_skip_reason;
+            for (const auto& observer : observers) {
+                if (observer == src.holder) {
+                    saw_self = true;
+                    continue;
+                }
+                const Outcome one = write_nested(
+                    conn, tenant_id, observer, src.holder, source_stmt_id, src);
+                if (one.persisted) {
+                    out.persisted = true;
+                    out.persisted_count += one.persisted_count;
+                    if (out.stmt_id.empty()) {
+                        out.stmt_id = one.stmt_id;
+                        out.reason = one.reason;
+                    }
+                    out.stmt_ids.insert(
+                        out.stmt_ids.end(), one.stmt_ids.begin(), one.stmt_ids.end());
+                } else if (!one.reason.empty()) {
+                    last_skip_reason = one.reason;
+                }
+            }
+            if (!out.persisted) {
+                out.reason = !last_skip_reason.empty()
+                    ? last_skip_reason
+                    : (saw_self ? "skip_self_holder" : "skip_no_observers");
+            }
+            return out;
+        }
+        if (!observers.empty() && !audience_authoritative) {
+            // Legacy per_holder fallback ({holder_id, interlocutor}): never fabricate
+            // second-order rows for an un-audited interlocutor; model only if an
+            // explicit kind='self' cognizer actually witnessed the statement.
+            const std::string self_id = lookup_self(db, tenant_id);
+            if (self_id.empty())       { out.reason = "skip_no_self"; return out; }
+            if (src.holder == self_id) { out.reason = "skip_self_holder"; return out; }
+            if (std::find(observers.begin(), observers.end(), self_id) == observers.end()) {
+                out.reason = "skip_not_perceived";
+                return out;
+            }
+            return write_nested(conn, tenant_id, self_id, src.holder,
+                                source_stmt_id, src);
+        }
+
+        // Empty perceived_by: preserve legacy fallback ONLY for bare SQL test fixtures;
+        // any statement bound to an engram (explicit engram_ref or existing engram row)
+        // skips directly so unperceived rows never leak to kind='self'.
+        const std::string eng = first_engram(src.evidence_json);
+        if (has_explicit_engram_ref(src.evidence_json) ||
+            (!eng.empty() && engram_exists(db, tenant_id, eng))) {
+            out.reason = "skip_empty_perceived_by";
+            return out;
+        }
+
         const std::string self_id = lookup_self(db, tenant_id);
         if (self_id.empty())               { out.reason = "skip_no_self"; return out; }
         if (src.holder == self_id)         { out.reason = "skip_self_holder"; return out; }
-        if (src.holder.empty())            { out.reason = "skip_empty_holder"; return out; }
         return write_nested(conn, tenant_id, self_id, src.holder,
                             source_stmt_id, src);
     } catch (const std::exception& e) {

@@ -17,6 +17,7 @@
 #include "starling/crypto/sha256.hpp"
 #include "starling/evidence/uuid_v4.hpp"
 #include "starling/extractor/claim_contract.hpp"
+#include "starling/extractor/extractor.hpp"
 #include "starling/governance/write_gate.hpp"
 #include "starling/persistence/stmt.hpp"
 #include "starling/retrieval/source_retriever.hpp"
@@ -43,13 +44,15 @@ struct EventRow {
     std::int64_t seq = 0;
     std::string interlocutor;            // 首次写入时的说话对象;重试以它为准
     std::string incarnation;             // 行身份(迁移 0040):INSERT 时写随机值,删掉再建一定不同;旧行为 ''
+    std::string audience_json;           // 迁移 0041:权威受众 JSON;空串表示未指定
 };
 
 EventRow read_event(persistence::Connection& conn, std::string_view tenant,
                     std::string_view holder, std::string_view key) {
     persistence::Stmt stmt(conn.raw(),
                            "SELECT state, text, text_sha256, COALESCE(engram_ref,''), "
-                           "statement_ids_json, seq, interlocutor, incarnation "
+                           "statement_ids_json, seq, interlocutor, incarnation, "
+                           "COALESCE(audience_json,'') "
                            "FROM events WHERE tenant_id=?1 AND holder_id=?2 AND key=?3");
     stmt.bind(tenant, holder, key);
     EventRow row;
@@ -65,6 +68,7 @@ EventRow read_event(persistence::Connection& conn, std::string_view tenant,
     row.seq                = sqlite3_column_int64(stmt.raw(), 5);
     row.interlocutor       = column_string(stmt.raw(), 6);
     row.incarnation        = column_string(stmt.raw(), 7);
+    row.audience_json      = column_string(stmt.raw(), 8);
     return row;
 }
 
@@ -248,6 +252,24 @@ std::string trim_ascii(std::string_view value) {
     return std::string(value);
 }
 
+std::vector<std::string> parse_audience_json(std::string_view json_text) {
+    if (json_text.empty()) {
+        return {};
+    }
+    const auto parsed = nlohmann::json::parse(json_text, nullptr, /*allow_exceptions=*/false);
+    if (!parsed.is_array()) {
+        return {};
+    }
+    std::vector<std::string> raw;
+    raw.reserve(parsed.size());
+    for (const auto& item : parsed) {
+        if (item.is_string()) {
+            raw.push_back(item.get_ref<const std::string&>());
+        }
+    }
+    return extractor::canonicalize_audience(raw);
+}
+
 bool is_lower_hex(std::string_view text) {
     return std::ranges::all_of(text, [](unsigned char ch) {
         return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
@@ -370,6 +392,14 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
     RememberEventBegun begun;
     begun.key = std::string(key);
     require_holder(base.holder_id, "remember_event");   // 零 DB 读写
+    const std::vector<std::string> base_audience =
+        extractor::canonicalize_audience(base.audience, /*reject_empty=*/true);
+    if (!base_audience.empty() &&
+        !std::ranges::binary_search(base_audience, base.holder_id)) {
+        throw std::invalid_argument("remember_event: holder_id must be in audience");
+    }
+    const std::string audience_json =
+        base_audience.empty() ? std::string{} : nlohmann::json(base_audience).dump();
     governance::require_write_admission(adapter);   // 门前抛 = 零 DB 写
     auto& conn = adapter.connection();
     const std::string text_sha = crypto::sha256_hex(text);
@@ -416,6 +446,15 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
                     "(key=" + std::string(key) + ", stored=\"" + row.interlocutor +
                     "\", given=\"" + base.interlocutor + "\")");
             }
+            const auto stored_aud = parse_audience_json(row.audience_json);
+            const std::string stored_aud_json =
+                stored_aud.empty() ? std::string{} : nlohmann::json(stored_aud).dump();
+            if (stored_aud_json != audience_json) {
+                throw EventConflict(
+                    "remember_event: key already records a different audience "
+                    "(key=" + std::string(key) + ", stored=\"" + stored_aud_json +
+                    "\", given=\"" + audience_json + "\")");
+            }
             // 迁移 0040 之前写下的行(或旧二进制在 0040 之后写下的行)incarnation 是 '':在这个事务里就地补一个随机值,之后
             // 按新值处理,finish 就能认出这一行是不是被删掉重建过。只补交给 finish 的这一行(pending 重试);committed 直接返回、
             // 抛出的各支随事务回滚,都不会走到 finish,不补。WHERE 带 incarnation='',不覆写已有的身份。
@@ -429,19 +468,20 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
             }
             retrying_pending = true;
         } else {
-            row.found        = true;
-            row.state        = "pending";
-            row.text         = std::string(text);
-            row.interlocutor = base.interlocutor;
-            row.text_sha256  = text_sha;
-            row.seq          = next_seq(conn, base.tenant_id);
-            row.incarnation  = evidence::generate_uuid_v4();   // 行身份(迁移 0040,裁定 R118)
+            row.found         = true;
+            row.state         = "pending";
+            row.text          = std::string(text);
+            row.interlocutor  = base.interlocutor;
+            row.text_sha256   = text_sha;
+            row.seq           = next_seq(conn, base.tenant_id);
+            row.incarnation   = evidence::generate_uuid_v4();   // 行身份(迁移 0040,裁定 R118)
+            row.audience_json = audience_json;
             persistence::Stmt ins(
                 conn.raw(),
                 "INSERT INTO events(tenant_id,holder_id,key,text,interlocutor,text_sha256,"
-                "seq,state,incarnation) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8)");
+                "seq,state,incarnation,audience_json) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9)");
             ins.bind(base.tenant_id, base.holder_id, key, row.text, row.interlocutor, text_sha,
-                     row.seq, row.incarnation);
+                     row.seq, row.incarnation, row.audience_json);
             ins.step_done();
         }
         txn.commit();
@@ -458,6 +498,7 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
     const std::string payload_text = "[" + std::string(key) + "] " + row.text;
     RememberParams params = base;
     params.interlocutor = row.interlocutor;
+    params.audience = parse_audience_json(row.audience_json);
     params.source_prefix = base.source_prefix + "h:" + base.holder_id + ":";
     params.payload.assign(payload_text.begin(), payload_text.end());
     params.created_at_iso8601 = add_seconds_to_iso(epoch_iso, row.seq);

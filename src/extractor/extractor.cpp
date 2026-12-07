@@ -20,6 +20,7 @@
 #include "starling/persistence/sqlite_handles.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <optional>
 #include <set>
@@ -369,6 +370,32 @@ std::vector<std::string> lookup_source_audience(
 
 }  // namespace
 
+std::vector<std::string> canonicalize_audience(
+        const std::vector<std::string>& raw,
+        bool reject_empty) {
+    if (raw.empty()) {
+        return {};
+    }
+    std::set<std::string> merged;
+    for (const auto& entry : raw) {
+        std::string_view sv(entry);
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+            sv.remove_prefix(1);
+        }
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+            sv.remove_suffix(1);
+        }
+        if (sv.empty()) {
+            if (reject_empty) {
+                throw std::invalid_argument("remember_event: audience entries must be nonempty");
+            }
+            continue;
+        }
+        merged.emplace(sv);
+    }
+    return {merged.begin(), merged.end()};
+}
+
 ClaimBatchIntegrity claim_batch_integrity(const ExtractionLlmResult& result, const ValidationPolicy* policy) {
     auto fail = [](std::string detail) { return ClaimBatchIntegrity{false, std::move(detail), false}; };
     auto extraction_failure = [&](std::string detail, std::size_t position) {
@@ -706,7 +733,8 @@ ExtractionRunResult Extractor::persist(
         std::string_view                  holder_id,
         std::string_view                  holder_tenant_id,
         std::string_view                  interlocutor,
-        const ExtractionLlmResult&        llm_result) {
+        const ExtractionLlmResult&        llm_result,
+        const std::vector<std::string>&   audience) {
 
     policy_.validate();
     ExtractionRunResult result;
@@ -720,7 +748,8 @@ ExtractionRunResult Extractor::persist(
     // 异常 ROLLBACK(TransactionGuard)。所有 DB 写集中在 LLM 之后。
     starling::persistence::TransactionGuard guard(conn_);
 
-    // 形态 S §3.4b：来源 engram 的权威听众，每次 persist 只查一次（engram 固定）。
+    // 形态 S §3.4b + M5 权威受众优先级：显式 audience > source_audience > 默认推断。
+    const std::vector<std::string> explicit_audience = canonicalize_audience(audience);
     const std::vector<std::string> source_audience =
         lookup_source_audience(conn_, engram_ref_id, holder_tenant_id);
 
@@ -971,12 +1000,16 @@ ExtractionRunResult Extractor::persist(
             } else if (stmt.perceived_by.empty()) {
                 stmt.perceived_by = {std::string(holder_id)};
             }
-            // 形态 S §3.4b：来源 engram 的听众是权威，覆盖上面的推断。左脑写入时把
-            // audience 落进 source_unit_meta；若右脑另用 {holder, interlocutor}，两处
-            // 在场集合会不一致，可见性被静默放宽（在场是并集）。只覆盖 perceived_by
-            // （信息可见性）；scope_parties 是 grounding 群体，语义独立，保持不变。
-            // 非来源 engram（普通 remember）查不到记录，行为与改动前逐字节一致。
-            if (!source_audience.empty()) { stmt.perceived_by = source_audience; }
+            // 优先级：显式 audience（remember_event 等权威在场集）> 来源 engram 听众 > 默认推断。
+            // scope_parties 是 grounding 群体，语义独立，保持不变。
+            bool audience_authoritative = false;
+            if (!explicit_audience.empty()) {
+                stmt.perceived_by = explicit_audience;
+                audience_authoritative = true;
+            } else if (!source_audience.empty()) {
+                stmt.perceived_by = source_audience;
+                audience_authoritative = true;
+            }
             const ValidationOutcome v = validate_extracted_statement(stmt, policy_);
             if (!v.ok()) {
                 any_rejected_this_attempt = true;
@@ -1026,7 +1059,10 @@ ExtractionRunResult Extractor::persist(
             }
 
             const auto outcome = [&]() {
-                try { return writer.write(stmt, engram_ref_id, span_key, run_started_event_id); }
+                try {
+                    return writer.write(stmt, engram_ref_id, span_key, run_started_event_id,
+                                        audience_authoritative);
+                }
                 catch (const std::exception& e) {
                     if (policy_.semantic_claim_contract) llm_result.persistence_error = e.what();
                     throw;
@@ -1108,10 +1144,11 @@ ExtractionRunResult Extractor::run(
         std::string_view                  holder_id,
         std::string_view                  holder_tenant_id,
         const ExistingRefMap&             existing_ref_map,
-        std::string_view                  interlocutor) {
+        std::string_view                  interlocutor,
+        const std::vector<std::string>&   audience) {
     // 单体 = 三相内联(单一语义源;host 分相调用与此逐字段等价,见 test_extractor_phases）。
     const ExtractionLlmResult llm = extract_llm(payload_bytes, holder_id, existing_ref_map);
-    return persist(engram_ref_id, holder_id, holder_tenant_id, interlocutor, llm);
+    return persist(engram_ref_id, holder_id, holder_tenant_id, interlocutor, llm, audience);
 }
 
 }  // namespace starling::extractor

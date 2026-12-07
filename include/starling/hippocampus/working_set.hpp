@@ -25,6 +25,7 @@ struct WorkingBlock {
     std::string label;
     std::string content;
     int token_estimate = 0;
+    std::string title;
 };
 
 struct ContextBlock {
@@ -50,6 +51,8 @@ struct WorkingSetParams {
     std::string goal;              // 空 = 不做语义召回(memories/affect 两区缺省)
     int token_budget = 2000;
     int recall_k = 5;
+    bool include_volatile = false;
+    bool strict_holder_scope = false;
 };
 
 // 五源汇集 + assemble。SemanticRetriever 由调用方注入,保证读写同一 embedder

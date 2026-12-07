@@ -4,8 +4,11 @@
 #include "starling/persistence/sqlite_handles.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
 
+#include <nlohmann/json.hpp>
 #include <sqlite3.h>
+#include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace starling::tom::mentalizing {
@@ -63,6 +66,48 @@ retrieval::StatementRow fetch_row_by_id(sqlite3* db, std::string_view tenant,
     return r;
 }
 
+std::string escape_like(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (const char ch : raw) {
+        if (ch == '\\' || ch == '%' || ch == '_') {
+            out.push_back('\\');
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
+bool evidence_is_visible(std::string_view evidence_json,
+                         const std::unordered_set<std::string>& visible) {
+    if (evidence_json.empty() || visible.empty()) {
+        return false;
+    }
+    const auto refs = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
+    if (!refs.is_array()) {
+        return false;
+    }
+    for (const auto& ref : refs) {
+        if (!ref.is_object()) {
+            continue;
+        }
+        std::string engram_id;
+        if (const auto ref_it = ref.find("engram_ref");
+            ref_it != ref.end() && ref_it->is_string() &&
+            !ref_it->get_ref<const std::string&>().empty()) {
+            engram_id = ref_it->get_ref<const std::string&>();
+        } else if (const auto id_it = ref.find("engram_id");
+                   id_it != ref.end() && id_it->is_string() &&
+                   !id_it->get_ref<const std::string&>().empty()) {
+            engram_id = id_it->get_ref<const std::string&>();
+        }
+        if (!engram_id.empty() && visible.contains(engram_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 std::vector<NestedBelief> what_does_X_think_Y_believes(
@@ -71,7 +116,8 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
     std::string_view y,
     std::string_view tenant,
     std::string_view as_of,
-    int max_unwrap)
+    int max_unwrap,
+    bool include_volatile)
 {
     auto& conn = adapter.connection();
     sqlite3* db = conn.raw();
@@ -79,6 +125,9 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
     // ── Pass 1: anchor outer rows ────────────────────────────────────────────
     // holder=X 对 Y 的嵌套信念(stored nesting_depth>=1,object_kind='statement',
     // 过稳定态/时态过滤)。每个 outer 取全列以填 NestedBelief.outer。
+    const char* state_clause = include_volatile
+        ? "  AND o.consolidation_state IN ('volatile','consolidated','archived') "
+        : "  AND o.consolidation_state IN ('consolidated','archived') ";
     const std::string outer_sql =
         std::string("SELECT ") +
         "o.id, o.tenant_id, o.holder_id, o.holder_perspective, o.subject_kind, "
@@ -89,9 +138,9 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
         "FROM statements o "
         "WHERE o.tenant_id = ?1 AND o.holder_id = ?2 AND o.subject_id = ?3 "
         "  AND o.object_kind = 'statement' AND o.nesting_depth >= 1 "
-        "  AND (o.valid_from IS NULL OR o.valid_from <= ?4) "
-        "  AND (o.valid_to   IS NULL OR o.valid_to   >  ?4) "
-        "  AND o.consolidation_state IN ('consolidated','archived') "
+        "  AND (o.valid_from IS NULL OR o.valid_from = '' OR o.valid_from <= ?4) "
+        "  AND (o.valid_to   IS NULL OR o.valid_to   = '' OR o.valid_to   >  ?4) " +
+        state_clause +
         "  AND o.review_status NOT IN ('rejected','pending_review') "
         "ORDER BY o.observed_at DESC";
 
@@ -255,6 +304,76 @@ std::vector<CommitmentFact> who_committed(
         f.state = st ? reinterpret_cast<const char*>(st) : "";
         f.deadline = dl ? reinterpret_cast<const char*>(dl) : "";
         out.push_back(std::move(f));
+    }
+    return out;
+}
+
+std::vector<CommitmentFact> who_committed_visible(
+    persistence::SqliteAdapter& adapter,
+    cognizer::KnowledgeFrontier& frontier,
+    std::string_view holder,
+    std::string_view about,
+    std::string_view tenant,
+    std::string_view as_of,
+    bool include_volatile)
+{
+    if (holder.empty()) {
+        return {};
+    }
+    auto& conn = adapter.connection();
+    sqlite3* db = conn.raw();
+    std::string sql = std::string("SELECT ") +
+        "s.id, s.tenant_id, s.holder_id, s.holder_perspective, s.subject_kind, "
+        "s.subject_id, s.predicate, s.object_kind, s.object_value, "
+        "s.canonical_object_hash, s.modality, s.polarity, s.confidence, "
+        "s.observed_at, s.valid_from, s.valid_to, s.consolidation_state, "
+        "s.review_status, s.evidence_json, c.state, COALESCE(c.deadline,'') "
+        "FROM commitments c JOIN statements s "
+        "  ON s.id = c.stmt_id AND s.tenant_id = c.tenant_id "
+        "WHERE c.tenant_id = ?1 AND c.state IN ('ACTIVE','created') "
+        "  AND (s.valid_from IS NULL OR s.valid_from = '' OR s.valid_from <= ?2) "
+        "  AND (s.valid_to   IS NULL OR s.valid_to   = '' OR s.valid_to   >  ?2) "
+        "  AND s.review_status NOT IN ('rejected','pending_review') ";
+    sql += include_volatile
+        ? "  AND s.consolidation_state IN ('volatile','consolidated','archived') "
+        : "  AND s.consolidation_state IN ('consolidated','archived') ";
+    std::string like_pattern;
+    if (!about.empty()) {
+        like_pattern = "%" + escape_like(about) + "%";
+        sql += "  AND s.object_value LIKE ?3 ESCAPE '\\' ";
+    }
+    sql += "ORDER BY c.deadline ASC";
+
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
+        throw make_sqlite_error(db, "who_committed_visible: prepare");
+    }
+    StmtHandle h(raw);
+    bind_sv(h.get(), 1, tenant);
+    bind_sv(h.get(), 2, as_of);
+    if (!about.empty()) {
+        bind_sv(h.get(), 3, like_pattern);
+    }
+
+    std::vector<CommitmentFact> out;
+    std::optional<std::unordered_set<std::string>> visible;
+    while (sqlite3_step(h.get()) == SQLITE_ROW) {
+        CommitmentFact f;
+        f.stmt = row_from(h.get(), 0);
+        const unsigned char* st = sqlite3_column_text(h.get(), 19);
+        const unsigned char* dl = sqlite3_column_text(h.get(), 20);
+        f.state = st ? reinterpret_cast<const char*>(st) : "";
+        f.deadline = dl ? reinterpret_cast<const char*>(dl) : "";
+        if (f.stmt.holder_id == holder) {
+            out.push_back(std::move(f));
+            continue;
+        }
+        if (!visible.has_value()) {
+            visible = frontier.visible_engrams_at(tenant, holder, as_of);
+        }
+        if (evidence_is_visible(f.stmt.evidence_json, *visible)) {
+            out.push_back(std::move(f));
+        }
     }
     return out;
 }

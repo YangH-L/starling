@@ -7,6 +7,7 @@
 // modality=OCCURRED 语句,再尽力补写一条 episodic_events 扩展行;扩展行失败
 // 不回滚语句(catch 后继续)。
 #include "starling/extractor/episodic_extractor.hpp"
+#include "starling/extractor/extractor.hpp"
 
 #include "starling/bus/statement_writer.hpp"
 #include "starling/cognizer/cognizer_hub.hpp"
@@ -25,7 +26,6 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <cctype>
 #include <string>
 #include <variant>
 #include <vector>
@@ -176,12 +176,14 @@ EpisodicExtractionResult EpisodicExtractor::persist(
         std::string_view tenant,
         std::string_view agent_self,
         std::string_view now,
-        const EpisodicLlmResult& llm_result) {
+        const EpisodicLlmResult& llm_result,
+        const std::vector<std::string>& audience) {
 
     EpisodicExtractionResult result;
     if (!llm_result.ok) {
         return result;  // 镜像单体 early-return:无合法数组 → 不开事务、零写。
     }
+    const std::vector<std::string> explicit_audience = canonicalize_audience(audience);
 
     persistence::TransactionGuard guard(conn_);
     StatementWriter writer(conn_);
@@ -233,12 +235,15 @@ EpisodicExtractionResult EpisodicExtractor::persist(
         // chunk_index = seq:让每个事件的 extraction_span_key 互不相同。
         stmt.chunk_index = static_cast<std::int32_t>(event.seq);
         stmt.source_hash = "episodic-" + std::to_string(event.seq);
-        stmt.perceived_by = {std::string(agent_self)};
+        stmt.perceived_by = explicit_audience.empty()
+            ? std::vector<std::string>{std::string(agent_self)}
+            : explicit_audience;
 
         const std::string span_key = compute_extraction_span_key(
             engram_ref, stmt.chunk_index, stmt.predicate, stmt.canonical_object_hash);
         const auto outcome = writer.write(stmt, engram_ref, span_key,
-                                          /*causation_parent_event_id=*/std::nullopt);
+                                          /*causation_parent_event_id=*/std::nullopt,
+                                          !explicit_audience.empty());
         std::string stmt_id;
         if (std::holds_alternative<StatementWriteAccepted>(outcome)) {
             stmt_id = std::get<StatementWriteAccepted>(outcome).stmt_id;
@@ -272,9 +277,10 @@ EpisodicExtractionResult EpisodicExtractor::extract(
         std::string_view engram_ref,
         std::string_view tenant,
         std::string_view agent_self,
-        std::string_view now) {
+        std::string_view now,
+        const std::vector<std::string>& audience) {
     // 单体 = 两相内联(单一语义源;host 分相调用与此逐字段等价,见 test_episodic_phases）。
-    return persist(engram_ref, tenant, agent_self, now, extract_llm(passage));
+    return persist(engram_ref, tenant, agent_self, now, extract_llm(passage), audience);
 }
 
 }  // namespace starling::extractor

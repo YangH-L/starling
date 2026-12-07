@@ -4,9 +4,18 @@
 
 #include "starling/hippocampus/working_set.hpp"
 
+#include "starling/embedding/embedding_adapter.hpp"
+#include "starling/neocortex/persona_container.hpp"
+#include "starling/persistence/migration_runner.hpp"
+#include "starling/persistence/sqlite_adapter.hpp"
+#include "starling/persistence/stmt.hpp"
+#include "starling/vector/vector_index.hpp"
+
 #include <gtest/gtest.h>
+#include <sqlite3.h>
 
 #include <map>
+#include <memory>
 #include <string>
 
 namespace starling::hippocampus {
@@ -69,6 +78,122 @@ TEST(WorkingSet, Utf8TruncationIsCodepointSafe) {
     // 截断结果是合法 UTF-8:最后一字节不是孤立的续字节序列开头。
     EXPECT_EQ(cb.blocks[0].content, std::string(cjk.substr(0, 36)));
     ASSERT_EQ(cb.truncated.size(), 1u);
+}
+
+TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
+    auto adapter = persistence::SqliteAdapter::open(":memory:");
+    persistence::MigrationRunner(adapter->connection().raw()).migrate_to_latest();
+    auto& conn = adapter->connection();
+
+    // Cross-holder PersonaContainer data that strict_holder_scope=true must ignore.
+    neocortex::PersonaContainer persona(*adapter);
+    persona.rebuild(
+        conn, "default", "alice",
+        {
+            {.stmt_id = "pc-1", .anchor_type = "self_model_anchor",
+             .dimension = "role", .value = "secret_self_marker", .confidence = 0.9},
+            {.stmt_id = "pc-2", .anchor_type = "profile_anchor",
+             .dimension = "origin", .value = "bob_leak_marker", .confidence = 0.9},
+        },
+        "2026-06-01T00:00:00Z");
+
+    auto insert_stmt = [&](const std::string& id, const std::string& holder,
+                           const std::string& subject, const std::string& predicate,
+                           const std::string& obj, const std::string& consolidation,
+                           const std::string& review, const std::string& valid_to_sql,
+                           double salience, const std::string& observed_at) {
+        const std::string sql =
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,"
+            "predicate,object_kind,object_value,canonical_object_hash,"
+            "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "valid_to,salience,affect_json,activation,last_accessed,provenance,"
+            "evidence_json,consolidation_state,review_status,nesting_depth,"
+            "created_at,updated_at) VALUES(?1,'default',?2,'first_person',"
+            "'cognizer',?3,?4,'str',?5,?6,'v1','BELIEVES','POS',0.9,?7," +
+            valid_to_sql + ",?8,'{\"joy\":0.8}',0.0,?7,'user_input','[]',?9,?10,0,?7,?7)";
+        persistence::Stmt st(conn.raw(), sql.c_str());
+        st.bind(id, holder, subject, predicate, obj, "h-" + id, observed_at,
+                salience, consolidation, review);
+        st.step_done();
+    };
+
+    // bob's private statement about carol: must NEVER leak to alice.
+    insert_stmt("s-bob", "bob", "carol", "secret", "bob_private_carol",
+                "consolidated", "approved", "NULL", 0.9, "2026-06-01T01:00:00Z");
+    // alice's volatile statement about carol at tick=0 (unbounded valid_to='').
+    insert_stmt("s-alice-1", "alice", "carol", "role", "ally_engineer",
+                "volatile", "approved", "''", 0.8, "2026-06-01T02:00:00Z");
+    // alice's review_requested statement about carol (NULL valid_to): also included.
+    insert_stmt("s-alice-2", "alice", "carol", "hobby", "chess_player",
+                "volatile", "review_requested", "NULL", 0.6, "2026-06-01T03:00:00Z");
+    // alice's rejected / pending / bounded valid_to / different subject statements: excluded.
+    insert_stmt("s-alice-rej", "alice", "carol", "note", "rejected_marker",
+                "consolidated", "rejected", "NULL", 0.9, "2026-06-01T04:00:00Z");
+    insert_stmt("s-alice-pend", "alice", "carol", "note", "pending_marker",
+                "consolidated", "pending_review", "NULL", 0.9, "2026-06-01T05:00:00Z");
+    insert_stmt("s-alice-exp", "alice", "carol", "note", "expired_marker",
+                "consolidated", "approved", "'2026-06-02T00:00:00Z'", 0.9,
+                "2026-06-01T06:00:00Z");
+    insert_stmt("s-alice-dave", "alice", "dave", "role", "dave_marker",
+                "consolidated", "approved", "NULL", 0.9, "2026-06-01T07:00:00Z");
+
+    embedding::StubEmbeddingAdapter embedder(8);
+    vector::SqliteBlobVectorIndex index;
+    const auto emb = embedder.embed("ally_engineer").vector;
+    index.insert(conn, "s-alice-1", "default", emb);
+
+    retrieval::SemanticRetriever retriever(*adapter, embedder, index);
+
+    WorkingSetParams strict_p;
+    strict_p.tenant_id = "default";
+    strict_p.agent_id = "alice";
+    strict_p.interlocutor = "carol";
+    strict_p.goal = "ally_engineer";
+    strict_p.include_volatile = true;
+    strict_p.strict_holder_scope = true;
+
+    const auto strict_cb = build_working_set(*adapter, retriever, strict_p);
+    const std::string rendered = strict_cb.render();
+    EXPECT_NE(rendered.find("## About carol"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("## About me"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("role: ally_engineer"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("hobby: chess_player"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("## Relevant memories"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("## Current tone"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("bob_private_carol"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("secret_self_marker"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("bob_leak_marker"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("rejected_marker"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("pending_marker"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("expired_marker"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("dave_marker"), std::string::npos) << rendered;
+
+    bool found_persona_title = false;
+    for (const auto& blk : strict_cb.blocks) {
+        if (blk.label == "persona") {
+            EXPECT_EQ(blk.title, "## About carol");
+            found_persona_title = true;
+        }
+    }
+    EXPECT_TRUE(found_persona_title);
+
+    // Without include_volatile, volatile statements are excluded at tick=0.
+    WorkingSetParams consolidated_only = strict_p;
+    consolidated_only.include_volatile = false;
+    const std::string no_vol = build_working_set(*adapter, retriever, consolidated_only).render();
+    EXPECT_EQ(no_vol.find("ally_engineer"), std::string::npos) << no_vol;
+
+    // Legacy strict_holder_scope=false still reads PersonaContainer and renders ## About me.
+    WorkingSetParams legacy_p;
+    legacy_p.tenant_id = "default";
+    legacy_p.agent_id = "alice";
+    legacy_p.interlocutor = "carol";
+    const auto legacy_cb = build_working_set(*adapter, retriever, legacy_p);
+    const std::string legacy_rendered = legacy_cb.render();
+    EXPECT_NE(legacy_rendered.find("## About me"), std::string::npos) << legacy_rendered;
+    EXPECT_NE(legacy_rendered.find("secret_self_marker"), std::string::npos) << legacy_rendered;
+    EXPECT_EQ(legacy_rendered.find("## About carol"), std::string::npos) << legacy_rendered;
 }
 
 }  // namespace starling::hippocampus

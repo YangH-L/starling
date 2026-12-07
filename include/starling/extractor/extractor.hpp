@@ -16,6 +16,12 @@
 
 namespace starling::extractor {
 
+/// Trim ASCII whitespace, deduplicate, and sort an explicit audience list.
+/// Throws std::invalid_argument on empty members when reject_empty is true.
+std::vector<std::string> canonicalize_audience(
+    const std::vector<std::string>& raw,
+    bool reject_empty = false);
+
 struct ExtractionRunResult {
     enum class Status { SUCCESS, PARTIAL_SUCCESS, FAILED };
     Status                                  status;
@@ -106,7 +112,8 @@ public:
         std::string_view                        holder_id,
         std::string_view                        holder_tenant_id,
         const ExistingRefMap&                   existing_ref_map,
-        std::string_view                        interlocutor = "");
+        std::string_view                        interlocutor = "",
+        const std::vector<std::string>&         audience = {});
 
     // 方案2 拆分:run() = extract_llm() → persist()(单一语义源内联)。
     // extract_llm:跑重试循环只做 adapter_.extract + parse_extractor_json,零 DB、
@@ -123,7 +130,8 @@ public:
         std::string_view                        holder_id,
         std::string_view                        holder_tenant_id,
         std::string_view                        interlocutor,
-        const ExtractionLlmResult&              llm_result);
+        const ExtractionLlmResult&              llm_result,
+        const std::vector<std::string>&         audience = {});
 
     // Public so tests can use the same hash as the adapter's keying.
     static std::string compute_prompt_input_hash(std::string_view prompt_body);

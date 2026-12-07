@@ -47,73 +47,78 @@ void handle_statement_written(
     const std::string stmt_id = j.value("stmt_id", primary_id);
     const std::string engram_ref_id = j.value("engram_ref_id", std::string{});
 
-    // P3.a2 二阶信念生产端:他者一手语句 → self 的 'X believes P' 嵌套建模
-    // (内部自带 self 解析/provenance/嵌套源跳过 + 永久幂等 + 双限流;异常
-    // 自吞,不得让二阶失败回滚本 handler 的 frontier 记账)。
-    {
-        const auto so = second_order::maybe_persist_second_order(
-            conn, tenant_id, stmt_id);
-        if (so.persisted) stats.second_order_written++;
-    }
-
-    if (engram_ref_id.empty()) return;
-
-    // Look up observed_at from the statements table.
-    std::string observed_at;
-    std::string perceived_by_json_str;
-    {
-        const char* sql =
-            "SELECT observed_at, perceived_by_json FROM statements "
-            "WHERE id = ? AND tenant_id = ? LIMIT 1";
-        sqlite3_stmt* raw = nullptr;
-        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
-            throw starling::persistence::detail::make_sqlite_error(
-                conn.raw(), "belief_tracker: statement lookup prepare");
-        StmtHandle h(raw);
-        bind_sv(h.get(), 1, stmt_id);
-        bind_sv(h.get(), 2, tenant_id);
-        if (sqlite3_step(h.get()) == SQLITE_ROW) {
-            auto get_text = [&](int col) -> std::string {
-                const char* t = reinterpret_cast<const char*>(
-                    sqlite3_column_text(h.get(), col));
-                return t ? t : "";
-            };
-            observed_at        = get_text(0);
-            perceived_by_json_str = get_text(1);
+    if (!engram_ref_id.empty()) {
+        // Look up observed_at from the statements table.
+        std::string observed_at;
+        std::string perceived_by_json_str;
+        {
+            const char* sql =
+                "SELECT observed_at, perceived_by_json FROM statements "
+                "WHERE id = ? AND tenant_id = ? LIMIT 1";
+            sqlite3_stmt* raw = nullptr;
+            if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+                throw starling::persistence::detail::make_sqlite_error(
+                    conn.raw(), "belief_tracker: statement lookup prepare");
+            StmtHandle h(raw);
+            bind_sv(h.get(), 1, stmt_id);
+            bind_sv(h.get(), 2, tenant_id);
+            if (sqlite3_step(h.get()) == SQLITE_ROW) {
+                auto get_text = [&](int col) -> std::string {
+                    const char* t = reinterpret_cast<const char*>(
+                        sqlite3_column_text(h.get(), col));
+                    return t ? t : "";
+                };
+                observed_at           = get_text(0);
+                perceived_by_json_str = get_text(1);
+            }
         }
-    }
-    if (observed_at.empty()) {
-        observed_at = iso8601_utc(std::chrono::system_clock::now());
-    }
+        if (observed_at.empty()) {
+            observed_at = iso8601_utc(std::chrono::system_clock::now());
+        }
 
-    // Parse perceived_by array.
-    std::vector<std::string> perceived_by;
-    auto pj = nlohmann::json::parse(
-        perceived_by_json_str.empty() ? "[]" : perceived_by_json_str);
-    if (pj.is_array()) {
-        for (const auto& item : pj) {
-            if (item.is_string()) {
-                perceived_by.push_back(item.get<std::string>());
+        // Parse perceived_by array.
+        std::vector<std::string> perceived_by;
+        auto pj = nlohmann::json::parse(
+            perceived_by_json_str.empty() ? "[]" : perceived_by_json_str,
+            nullptr, /*allow_exceptions=*/false);
+        if (pj.is_array()) {
+            for (const auto& item : pj) {
+                if (item.is_string()) {
+                    perceived_by.push_back(item.get<std::string>());
+                }
+            }
+        }
+
+        if (!perceived_by.empty()) {
+            // 1. record_explicit_told for each perceived_by cognizer.
+            frontier.record_explicit_told(
+                tenant_id, perceived_by, stmt_id, engram_ref_id, observed_at, conn);
+            stats.frontier_facts_written += static_cast<int>(perceived_by.size());
+
+            // 2. record_presence_from_statement.
+            frontier.record_presence_from_statement(
+                tenant_id, perceived_by, engram_ref_id, observed_at, conn);
+            stats.presence_log_writes += static_cast<int>(perceived_by.size());
+
+            // 3. update_last_seen_at for each cognizer in perceived_by.
+            for (const auto& cognizer_id : perceived_by) {
+                hub.update_last_seen_at(cognizer_id, tenant_id, observed_at);
+                stats.last_seen_updates++;
             }
         }
     }
 
-    if (perceived_by.empty()) return;
-
-    // 1. record_explicit_told for each perceived_by cognizer.
-    frontier.record_explicit_told(
-        tenant_id, perceived_by, stmt_id, engram_ref_id, observed_at, conn);
-    stats.frontier_facts_written += static_cast<int>(perceived_by.size());
-
-    // 2. record_presence_from_statement.
-    frontier.record_presence_from_statement(
-        tenant_id, perceived_by, engram_ref_id, observed_at, conn);
-    stats.presence_log_writes += static_cast<int>(perceived_by.size());
-
-    // 3. update_last_seen_at for each cognizer in perceived_by.
-    for (const auto& cognizer_id : perceived_by) {
-        hub.update_last_seen_at(cognizer_id, tenant_id, observed_at);
-        stats.last_seen_updates++;
+    // P3.a2 + M5 对称二阶信念生产端：在 frontier / presence_log / last_seen
+    // 记账之后无条件触发（保证首条语句在场已落库，且无 engram_ref 的遗留单测
+    // 夹具仍能抵达二阶入口；内部自带受众门控、永久幂等与双限流，异常自吞）。
+    {
+        const bool audience_authoritative = j.value("audience_authoritative", true);
+        const auto so = second_order::maybe_persist_second_order(
+            conn, tenant_id, stmt_id, audience_authoritative);
+        if (so.persisted) {
+            stats.second_order_written +=
+                so.persisted_count > 0 ? so.persisted_count : 1;
+        }
     }
 
     // 4. negation_subject — P2.a v11 prompt has no such field; skip if absent.

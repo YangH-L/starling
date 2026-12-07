@@ -4,9 +4,13 @@
 #include <array>
 #include <cstdio>
 
+#include <sqlite3.h>
+
 #include "starling/affect/affect_vector.hpp"
 #include "starling/neocortex/common_ground_container.hpp"
 #include "starling/neocortex/persona_container.hpp"
+#include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/prospective/commitment_engine.hpp"
 #include "starling/schema/common_ground_scope.hpp"
 
@@ -62,8 +66,12 @@ std::string ContextBlock::render() const {
     for (const auto& b : blocks) {
         if (b.content.find_first_not_of(" \t\r\n") == std::string::npos) continue;
         if (!out.empty()) out += "\n\n";
-        const auto it = kTitles.find(b.label);
-        out += (it != kTitles.end() ? it->second : "## " + b.label);
+        if (!b.title.empty()) {
+            out += b.title;
+        } else {
+            const auto it = kTitles.find(b.label);
+            out += (it != kTitles.end() ? it->second : "## " + b.label);
+        }
         out += "\n";
         out += b.content;
     }
@@ -80,13 +88,13 @@ ContextBlock assemble(const std::map<std::string, std::string>& sections,
         const std::string& content = it->second;
         const int est = estimate_tokens(content);
         if (est <= remaining) {
-            cb.blocks.push_back({std::string(label), content, est});
+            cb.blocks.push_back({std::string(label), content, est, {}});
             remaining -= est;
         } else {
             const std::size_t keep = static_cast<std::size_t>(std::max(0, remaining)) * 4;
             std::string cut = take_codepoints(content, keep);
             const int cut_est = estimate_tokens(cut);
-            cb.blocks.push_back({std::string(label), std::move(cut), cut_est});
+            cb.blocks.push_back({std::string(label), std::move(cut), cut_est, {}});
             cb.truncated.push_back(std::string(label));
             remaining = 0;
         }
@@ -99,8 +107,46 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                                const WorkingSetParams& p) {
     std::map<std::string, std::string> sections;
 
-    // persona ← Neocortex 物化容器(self 锚点仲裁结果)。
-    {
+    // persona: strict_holder_scope skips cross-holder PersonaContainer and
+    // builds an interlocutor profile strictly from holder_id=p.agent_id rows.
+    if (p.strict_holder_scope) {
+        if (!p.agent_id.empty() && !p.interlocutor.empty()) {
+            sqlite3* db = adapter.connection().raw();
+            const char* state_clause = p.include_volatile
+                ? "  AND consolidation_state IN ('volatile','consolidated','archived') "
+                : "  AND consolidation_state IN ('consolidated','archived') ";
+            const std::string sql = std::string(
+                "SELECT predicate, object_value FROM statements "
+                "WHERE tenant_id = ?1 AND holder_id = ?2 AND subject_id = ?3 ") +
+                state_clause +
+                "  AND review_status NOT IN ('rejected','pending_review') "
+                "  AND (valid_to IS NULL OR valid_to = '') "
+                "ORDER BY salience DESC, observed_at DESC LIMIT 10";
+            sqlite3_stmt* raw = nullptr;
+            if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
+                throw persistence::detail::make_sqlite_error(
+                    db, "build_working_set: strict persona prepare");
+            }
+            persistence::StmtHandle h(raw);
+            persistence::detail::bind_sv(h.get(), 1, p.tenant_id);
+            persistence::detail::bind_sv(h.get(), 2, p.agent_id);
+            persistence::detail::bind_sv(h.get(), 3, p.interlocutor);
+            std::string s;
+            while (sqlite3_step(h.get()) == SQLITE_ROW) {
+                const auto* pred_raw = reinterpret_cast<const char*>(
+                    sqlite3_column_text(h.get(), 0));
+                const auto* obj_raw = reinterpret_cast<const char*>(
+                    sqlite3_column_text(h.get(), 1));
+                const std::string pred = pred_raw != nullptr ? pred_raw : "";
+                const std::string obj = obj_raw != nullptr ? obj_raw : "";
+                if (!s.empty()) s += "; ";
+                s += pred + ": " + obj;
+            }
+            if (!s.empty()) {
+                sections["persona"] = std::move(s);
+            }
+        }
+    } else {
         const auto pv = neocortex::PersonaContainer(adapter).read(
             adapter.connection(), p.tenant_id, p.agent_id);
         if (pv.found && !pv.dimensions.empty()) {
@@ -141,6 +187,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
         rp.holder_perspective = "first_person";
         rp.query_text         = p.goal;
         rp.k                  = p.recall_k;
+        rp.include_volatile   = p.include_volatile;
         hits = retriever.vector_recall(adapter.connection(), rp).rows;
         if (!hits.empty()) {
             std::string s;
@@ -189,7 +236,15 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
         }
     }
 
-    return assemble(sections, p.token_budget);
+    ContextBlock cb = assemble(sections, p.token_budget);
+    if (p.strict_holder_scope && !p.interlocutor.empty()) {
+        for (auto& b : cb.blocks) {
+            if (b.label == "persona") {
+                b.title = "## About " + p.interlocutor;
+            }
+        }
+    }
+    return cb;
 }
 
 }  // namespace starling::hippocampus
