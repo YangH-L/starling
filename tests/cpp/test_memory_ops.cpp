@@ -31,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 namespace starling::memoryops {
@@ -945,6 +946,91 @@ TEST(ClearTenant, RememberStartsFreshAfterClear) {
     EXPECT_FALSE(again.statement_ids.empty());
     EXPECT_GE(count_rows(adapter->connection(),
         "SELECT COUNT(*) FROM statements WHERE tenant_id='default'"), 1);
+}
+
+namespace {
+
+class PartialFailVectorIndex final : public vector::VectorIndex {
+public:
+    std::unordered_set<std::string> ext_ids{"mirror-ok", "ext-ok", "fail-mirror", "fail-external"};
+    std::unordered_set<std::string> skipped_seen;
+
+    void insert(persistence::Connection& /*conn*/, std::string_view stmt_id,
+                std::string_view /*tenant_id*/, const std::vector<float>& /*vec*/) override {
+        ext_ids.insert(std::string(stmt_id));
+    }
+
+    std::vector<vector::ScoredId> search_topk(persistence::Connection& /*conn*/,
+                                              const std::vector<float>& /*query*/, int /*k*/,
+                                              const vector::SearchScope& /*scope*/) override {
+        return {};
+    }
+
+    void remove(persistence::Connection& conn, std::string_view stmt_id,
+                std::string_view tenant_id) override {
+        persistence::Stmt tomb(
+            conn.raw(),
+            "INSERT INTO zvec_vectors(tenant_id, stmt_id, vector_blob, deleted) "
+            "VALUES(?1, ?2, X'', 1) "
+            "ON CONFLICT(tenant_id, stmt_id) DO UPDATE SET vector_blob=X'', deleted=1");
+        tomb.bind(tenant_id, stmt_id);
+        tomb.step_done();
+        if (stmt_id == "fail-mirror") {
+            throw std::runtime_error("simulated mirror external delete failure");
+        }
+        ext_ids.erase(std::string(stmt_id));
+    }
+
+    std::size_t clear_tenant_external(
+            std::string_view /*tenant_id*/,
+            std::size_t* failed_out,
+            const std::unordered_set<std::string>* skip_stmt_ids) override {
+        std::size_t removed = 0;
+        std::size_t failed = 0;
+        for (auto it = ext_ids.begin(); it != ext_ids.end();) {
+            if (skip_stmt_ids != nullptr && skip_stmt_ids->contains(*it)) {
+                skipped_seen.insert(*it);
+                ++it;
+                continue;
+            }
+            if (*it == "fail-external" || *it == "fail-mirror") {
+                ++failed;
+                ++it;
+                continue;
+            }
+            it = ext_ids.erase(it);
+            ++removed;
+        }
+        if (failed_out != nullptr) {
+            *failed_out += failed;
+        } else if (failed > 0) {
+            throw std::runtime_error("external clear failed");
+        }
+        return removed;
+    }
+};
+
+}  // namespace
+
+TEST(ClearTenant, PreservesFailedMirrorTombstoneAndReportsPartialExternalFailures) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    PartialFailVectorIndex idx;
+    conn.exec(
+        "INSERT INTO zvec_vectors(tenant_id, stmt_id, vector_blob, deleted) VALUES"
+        "('default', 'mirror-ok', X'01', 0),"
+        "('default', 'fail-mirror', X'02', 0);");
+
+    const auto out = clear_tenant(*adapter, "default", &idx);
+    EXPECT_EQ(out.vectors_removed, 2);
+    EXPECT_EQ(out.vector_remove_failed, 2);
+    EXPECT_TRUE(idx.skipped_seen.contains("fail-mirror"));
+    EXPECT_EQ(idx.ext_ids, (std::unordered_set<std::string>{"fail-mirror", "fail-external"}));
+
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM zvec_vectors WHERE tenant_id='default'"), 1);
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM zvec_vectors WHERE tenant_id='default' AND stmt_id='fail-mirror' AND deleted=1"),
+        1);
 }
 
 // ── backup_to:VACUUM INTO 加只读 integrity_check ────────────────────────────

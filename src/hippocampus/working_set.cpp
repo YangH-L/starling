@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <stdexcept>
 
 #include <nlohmann/json.hpp>
@@ -57,6 +58,24 @@ std::string take_codepoints(std::string_view s, std::size_t n_codepoints) {
 constexpr std::array<std::string_view, 5> kPriority = {
     "pending_commitments", "persona", "common_ground", "relevant_memories", "affect",
 };
+
+std::string ws_now_utc_nanos_iso8601() {
+    const auto now = std::chrono::system_clock::now();
+    auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
+    if (secs > now) {
+        secs -= std::chrono::seconds{1};
+    }
+    const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(now - secs).count();
+    const std::time_t t = std::chrono::system_clock::to_time_t(secs);
+    std::tm tm{};
+    gmtime_r(&t, &tm);
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ",
+                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                  tm.tm_hour, tm.tm_min, tm.tm_sec,
+                  static_cast<long long>(nanos));
+    return std::string(buf);
+}
 
 }  // namespace
 
@@ -124,7 +143,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
         }
         effective_as_of = *norm;
     } else {
-        effective_as_of = persistence::detail::iso8601_utc(std::chrono::system_clock::now());
+        effective_as_of = ws_now_utc_nanos_iso8601();
     }
     effective_as_of = persistence::apply_holder_read_cutoff(
         adapter.connection().raw(), p.tenant_id, p.agent_id, effective_as_of, p.use_holder_cutoff);
@@ -207,7 +226,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                 // P2 #6 / P2 #8: Reconstruct common_ground membership at effective_as_of using
                 // the shared act-history + legacy-row helper so future acts never hide valid history.
                 std::vector<std::string> candidate_stmt_ids;
-                bool has_pair_cg_rows = false;
+                std::unordered_set<std::string> ledger_stmt_ids;
                 if (persistence::detail::table_exists(db, "common_ground")) {
                     const char* cg_rows_sql =
                         "SELECT id, statement_id, status, parties_json, "
@@ -232,9 +251,11 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                         if (!parsed_parties || *parsed_parties != canonical_parties) {
                             continue;
                         }
-                        has_pair_cg_rows = true;
                         const std::string cg_id = col_s(0);
                         const std::string stmt_id = col_s(1);
+                        if (!stmt_id.empty()) {
+                            ledger_stmt_ids.insert(stmt_id);
+                        }
                         const std::string cur_status = col_s(2);
                         const std::string created_at = col_s(4);
                         const std::string grounded_at = col_s(5);
@@ -251,7 +272,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                     }
                 }
 
-                if (!has_pair_cg_rows) {
+                {
                     std::string content_json;
                     const char* cg_sql =
                         "SELECT content_json FROM containers "
@@ -277,9 +298,11 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                         const auto j = nlohmann::json::parse(content_json, nullptr, false);
                         if (j.is_object() && j.contains("grounded") && j["grounded"].is_array()) {
                             for (const auto& entry : j["grounded"]) {
-                                if (entry.is_string() &&
-                                    !entry.get_ref<const std::string&>().empty()) {
-                                    candidate_stmt_ids.push_back(entry.get<std::string>());
+                                if (entry.is_string()) {
+                                    const std::string& sid = entry.get_ref<const std::string&>();
+                                    if (!sid.empty() && !ledger_stmt_ids.contains(sid)) {
+                                        candidate_stmt_ids.push_back(sid);
+                                    }
                                 }
                             }
                         }
@@ -325,8 +348,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
             } else {
                 const auto cg = neocortex::CommonGroundContainer(adapter).read(
                     adapter.connection(), p.tenant_id, ref,
-                    p.as_of.empty() ? std::string_view() : std::string_view(effective_as_of),
-                    p.include_volatile);
+                    effective_as_of, p.include_volatile);
                 if (cg.found && !cg.grounded.empty()) {
                     std::string s;
                     for (const auto& g : cg.grounded) {

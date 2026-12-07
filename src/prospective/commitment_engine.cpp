@@ -708,7 +708,12 @@ std::vector<CommitmentView> CommitmentEngine::pending(persistence::Connection& c
         " AND starling_ts_key(json_extract(t.spec_json,'$.at')) IS NOT NULL"
         " AND starling_ts_key(json_extract(t.spec_json,'$.at')) <= starling_ts_key(?4)";
     const std::string trig_as_of_clause = live_trigger_mode
-        ? std::string()
+        ? (has_fired_at
+            ? std::string(
+                "AND (t.fired_at IS NULL OR t.fired_at = ''"
+                "     OR (starling_ts_key(t.fired_at) IS NOT NULL"
+                "         AND starling_ts_key(t.fired_at) <= starling_ts_key(?4)))")
+            : std::string())
         : (has_fired_at
             ? "AND ((t.fired_at IS NOT NULL AND t.fired_at <> ''"
               "      AND starling_ts_key(t.fired_at) IS NOT NULL"

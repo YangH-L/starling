@@ -493,7 +493,12 @@ std::string blob_or_text_string(sqlite3_stmt* stmt, int col) {
     return {static_cast<const char*>(bytes), static_cast<std::size_t>(len)};
 }
 
-std::optional<std::string> extract_unit_text(
+struct ExtractedUnitMeta {
+    std::string text;
+    std::string turn_id;
+};
+
+std::optional<ExtractedUnitMeta> extract_unit_meta(
     std::string_view payload,
     std::string_view clause_id,
     const std::string& engram_ref,
@@ -511,13 +516,39 @@ std::optional<std::string> extract_unit_text(
         if (unit.value("clause_id", std::string()) != clause_id) {
             continue;
         }
-        std::string text = unit.value("utterance", std::string());
-        if (text.empty()) {
-            text = unit.value("text", std::string());
+        ExtractedUnitMeta out;
+        out.text = unit.value("utterance", std::string());
+        if (out.text.empty()) {
+            out.text = unit.value("text", std::string());
         }
-        return text;
+        if (unit.contains("turn_id") && unit["turn_id"].is_string()) {
+            out.turn_id = unit["turn_id"].get<std::string>();
+        }
+        return out;
     }
     return std::nullopt;
+}
+
+std::optional<std::string> extract_unit_text(
+    std::string_view payload,
+    std::string_view clause_id,
+    const std::string& engram_ref,
+    std::unordered_map<std::string, nlohmann::json>& cache) {
+    auto meta = extract_unit_meta(payload, clause_id, engram_ref, cache);
+    if (!meta.has_value()) {
+        return std::nullopt;
+    }
+    return std::move(meta->text);
+}
+
+std::optional<std::string> normalize_audit_ts_key(std::string_view ts) {
+    if (ts.size() == 19U && ts[10] == ' ') {
+        std::string iso(ts);
+        iso[10] = 'T';
+        iso.push_back('Z');
+        return persistence::canonical_utc_timestamp_key(iso);
+    }
+    return persistence::canonical_utc_timestamp_key(ts);
 }
 
 }  // namespace
@@ -1238,6 +1269,8 @@ SharedSourceEventOutcome retain_shared_source_event(
             std::string engram_ref;
             std::string clause_id;
             std::string speaker;
+            std::string observed_at;
+            std::optional<std::string> canonical_observed_key;
             std::string payload_inline;
             std::vector<std::string> audience;
         };
@@ -1250,14 +1283,14 @@ SharedSourceEventOutcome retain_shared_source_event(
             const char* sq_sql = has_engrams
                 ? "SELECT COALESCE(m.session_id,''), COALESCE(m.turn_index, -1), "
                   "       COALESCE(m.audience_json,'[]'), COALESCE(m.clause_id,''), "
-                  "       COALESCE(m.speaker,''), e.payload_inline "
+                  "       COALESCE(m.speaker,''), e.payload_inline, COALESCE(m.observed_at,'') "
                   "FROM source_unit_meta AS m "
                   "LEFT JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
                   "WHERE m.tenant_id=?1 AND m.engram_ref=?2 "
                   "ORDER BY m.rowid ASC"
                 : "SELECT COALESCE(m.session_id,''), COALESCE(m.turn_index, -1), "
                   "       COALESCE(m.audience_json,'[]'), COALESCE(m.clause_id,''), "
-                  "       COALESCE(m.speaker,''), NULL "
+                  "       COALESCE(m.speaker,''), NULL, COALESCE(m.observed_at,'') "
                   "FROM source_unit_meta AS m "
                   "WHERE m.tenant_id=?1 AND m.engram_ref=?2 "
                   "ORDER BY m.rowid ASC";
@@ -1279,6 +1312,9 @@ SharedSourceEventOutcome retain_shared_source_event(
                             unit.clause_id = column_string(sq.raw(), 3);
                             unit.speaker = column_string(sq.raw(), 4);
                             unit.payload_inline = blob_or_text_string(sq.raw(), 5);
+                            unit.observed_at = column_string(sq.raw(), 6);
+                            unit.canonical_observed_key =
+                                persistence::canonical_utc_timestamp_key(unit.observed_at);
                             unit.audience = std::move(aud);
                             turn_committed_units[{sess, tidx}].push_back(std::move(unit));
                         }
@@ -1309,21 +1345,53 @@ SharedSourceEventOutcome retain_shared_source_event(
                         }
                         std::optional<std::size_t> matched_idx;
                         if (units.size() > 1U) {
-                            const std::string spk = turn_obj.value("speaker", std::string());
-                            const std::string txt = turn_obj.value("text", std::string());
-                            for (std::size_t u = 0; u < units.size(); ++u) {
-                                if (consumed[u]) continue;
-                                if (!spk.empty() && units[u].speaker != spk) continue;
-                                if (!txt.empty() && !units[u].payload_inline.empty()) {
-                                    const auto utxt = extract_unit_text(
-                                        units[u].payload_inline, units[u].clause_id,
-                                        units[u].engram_ref, payload_cache);
-                                    if (utxt.has_value() && *utxt != txt) {
-                                        continue;
+                            const bool has_turn_spk =
+                                turn_obj.contains("speaker") && turn_obj["speaker"].is_string();
+                            const std::string turn_spk =
+                                has_turn_spk ? turn_obj["speaker"].get<std::string>() : std::string();
+                            const std::string turn_txt = turn_obj.value("text", std::string());
+                            const std::string turn_tid =
+                                (turn_obj.contains("turn_id") && turn_obj["turn_id"].is_string())
+                                    ? turn_obj["turn_id"].get<std::string>()
+                                    : std::string();
+                            std::optional<std::string> turn_obs_key;
+                            if (turn_obj.contains("observed_at") && turn_obj["observed_at"].is_string()) {
+                                turn_obs_key = persistence::canonical_utc_timestamp_key(
+                                    turn_obj["observed_at"].get_ref<const std::string&>());
+                            } else {
+                                turn_obs_key = normalize_audit_ts_key(effective_created_at);
+                            }
+
+                            for (int pass = 1; pass <= 3 && !matched_idx.has_value(); ++pass) {
+                                for (std::size_t u = 0; u < units.size(); ++u) {
+                                    if (consumed[u]) continue;
+                                    if (has_turn_spk && units[u].speaker != turn_spk) continue;
+                                    std::optional<ExtractedUnitMeta> umeta;
+                                    if (!units[u].payload_inline.empty()) {
+                                        umeta = extract_unit_meta(
+                                            units[u].payload_inline, units[u].clause_id,
+                                            units[u].engram_ref, payload_cache);
+                                        if (!turn_txt.empty() && umeta.has_value() &&
+                                            umeta->text != turn_txt) {
+                                            continue;
+                                        }
                                     }
+                                    if (pass <= 2) {
+                                        if (!turn_obs_key.has_value() ||
+                                            units[u].canonical_observed_key != turn_obs_key) {
+                                            continue;
+                                        }
+                                    }
+                                    if (pass == 1) {
+                                        const std::string unit_tid =
+                                            umeta.has_value() ? umeta->turn_id : std::string();
+                                        if (unit_tid != turn_tid) {
+                                            continue;
+                                        }
+                                    }
+                                    matched_idx = u;
+                                    break;
                                 }
-                                matched_idx = u;
-                                break;
                             }
                         }
                         if (!matched_idx.has_value()) {
@@ -1348,6 +1416,7 @@ SharedSourceEventOutcome retain_shared_source_event(
             }
         }
 
+        const auto existing_created_key = normalize_audit_ts_key(existing.created_at);
         auto is_compatible_legacy_group_turn = [&](std::size_t idx,
                                                    const std::vector<std::string>& comm_aud) -> bool {
             if (idx >= turn_explicit_members.size() || idx >= turn_group_ids.size() ||
@@ -1363,10 +1432,16 @@ SharedSourceEventOutcome retain_shared_source_event(
             if (!persistence::detail::table_exists(conn.raw(), "cognizer_group_membership")) {
                 return false;
             }
+            const std::string turn_when =
+                (idx < turn_norm_obs.size() && turn_norm_obs[idx].has_value())
+                    ? *turn_norm_obs[idx]
+                    : effective_created_at;
+            const auto turn_obs_key = normalize_audit_ts_key(turn_when);
             std::set<std::string> group_hist_members;
             persistence::Stmt mq(
                 conn.raw(),
-                "SELECT cognizer_id FROM cognizer_group_membership "
+                "SELECT cognizer_id, joined_at, COALESCE(left_at, ''), COALESCE(recorded_at, '') "
+                "FROM cognizer_group_membership "
                 "WHERE tenant_id=?1 AND group_id=?2");
             for (const auto& gid : turn_group_ids[idx]) {
                 sqlite3_reset(mq.raw());
@@ -1375,10 +1450,29 @@ SharedSourceEventOutcome retain_shared_source_event(
                 bool gid_matched_comm = false;
                 while (mq.step_row()) {
                     const std::string m = column_string(mq.raw(), 0);
-                    if (!m.empty()) {
-                        group_hist_members.insert(m);
-                        if (comm_set.contains(m)) {
-                            gid_matched_comm = true;
+                    if (m.empty()) {
+                        continue;
+                    }
+                    group_hist_members.insert(m);
+                    if (comm_set.contains(m)) {
+                        gid_matched_comm = true;
+                        continue;
+                    }
+                    if (turn_obs_key.has_value() && existing_created_key.has_value()) {
+                        const std::string joined_at = column_string(mq.raw(), 1);
+                        const std::string left_at = column_string(mq.raw(), 2);
+                        const std::string recorded_at = column_string(mq.raw(), 3);
+                        const auto rec_key = normalize_audit_ts_key(recorded_at);
+                        const auto join_key = persistence::canonical_utc_timestamp_key(joined_at);
+                        const auto left_key = left_at.empty()
+                            ? std::optional<std::string>{}
+                            : persistence::canonical_utc_timestamp_key(left_at);
+                        if (rec_key.has_value() && join_key.has_value() &&
+                            *rec_key < *existing_created_key &&
+                            *join_key <= *turn_obs_key &&
+                            (left_at.empty() ||
+                             (left_key.has_value() && *left_key > *turn_obs_key))) {
+                            return false;
                         }
                     }
                 }

@@ -761,6 +761,26 @@ void reconcile_legacy_perception_positions(sqlite3* db) {
         if (cnt == 0) {
             return {0, {}};
         }
+        if (detail::table_exists(db, "episodic_events")) {
+            feed_str("\x1e" "episodic_events\x1e");
+            sqlite3_stmt* ep_raw = nullptr;
+            if (sqlite3_prepare_v2(
+                    db,
+                    "SELECT tenant_id, statement_id, COALESCE(event_time, ''), COALESCE(seq, 0) "
+                    "FROM episodic_events ORDER BY tenant_id ASC, statement_id ASC",
+                    -1, &ep_raw, nullptr) != SQLITE_OK) {
+                throw std::runtime_error(
+                    "reconcile_legacy_perception_positions: episodic sig prepare failed");
+            }
+            StmtHandle ep_h(ep_raw);
+            while (step_row_or_throw(
+                ep_h.get(), "reconcile_legacy_perception_positions: episodic sig step")) {
+                feed_str(column_text_exact(ep_h.get(), 0));
+                feed_str(column_text_exact(ep_h.get(), 1));
+                feed_str(column_text_exact(ep_h.get(), 2));
+                feed_u64(static_cast<std::uint64_t>(sqlite3_column_int64(ep_h.get(), 3)));
+            }
+        }
 
         unsigned char digest[EVP_MAX_MD_SIZE];
         unsigned int digest_len = 0;

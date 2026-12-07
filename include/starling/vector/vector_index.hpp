@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 #include "starling/persistence/connection.hpp"
 
@@ -43,7 +44,10 @@ public:
     virtual void remove(persistence::Connection&, std::string_view stmt_id,
                         std::string_view tenant_id) = 0;
     // Purge any tenant-scoped vectors held purely in an external store (outside SQL tables).
-    virtual std::size_t clear_tenant_external(std::string_view /*tenant_id*/) {
+    virtual std::size_t clear_tenant_external(
+            std::string_view /*tenant_id*/,
+            std::size_t* /*failed_out*/ = nullptr,
+            const std::unordered_set<std::string>* /*skip_stmt_ids*/ = nullptr) {
         return 0;
     }
 };

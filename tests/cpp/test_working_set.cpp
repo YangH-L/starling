@@ -685,4 +685,86 @@ TEST(WorkingSet, NonStrictFiltersMaterializedCgAndStrictIgnoresFutureRepairAndMi
               std::string::npos);
 }
 
+TEST(WorkingSet, LiveModeChronologicalCgMaterializedLegacyAndFutureFiredAtTrigger) {
+    auto adapter = persistence::SqliteAdapter::open(":memory:");
+    persistence::MigrationRunner(adapter->connection().raw()).migrate_to_latest();
+    auto& conn = adapter->connection();
+    embedding::StubEmbeddingAdapter embedder(8);
+    vector::SqliteBlobVectorIndex index;
+    retrieval::SemanticRetriever retriever(*adapter, embedder, index);
+
+    conn.exec(
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "salience,affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,"
+        "audience_authoritative,consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+        "('s-ws-late-ack','default','alice','first_person','cognizer','port','opens','str','late_ack_pier',"
+        "'h-la','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.8,'{}',0.0,"
+        "'2026-06-01T00:00:00Z','user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,"
+        "'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('s-ws-mat-leg','default','alice','first_person','cognizer','ferry','runs','str','legacy_mat_ferry',"
+        "'h-ml','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.8,'{}',0.0,"
+        "'2026-06-01T00:00:00Z','user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,"
+        "'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('s-ws-unack-other','default','alice','first_person','cognizer','dock','closes','str','unrelated_draft',"
+        "'h-uo','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.8,'{}',0.0,"
+        "'2026-06-01T00:00:00Z','user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,"
+        "'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('c-ws-fut-trig','default','bob','first_person','cognizer','alice','promises','str','future_fired_task',"
+        "'h-ft','v1','COMMITS','pos',0.9,'2026-06-01T00:00:00Z',0.8,'{}',0.0,"
+        "'2026-06-01T00:00:00Z','user_input','[]','[\"bob\"]',1,'consolidated','approved',0,"
+        "'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('c-ws-null-trig','default','bob','first_person','cognizer','alice','promises','str','legacy_null_fired_task',"
+        "'h-nt','v1','COMMITS','pos',0.9,'2026-06-01T00:00:00Z',0.8,'{}',0.0,"
+        "'2026-06-01T00:00:00Z','user_input','[]','[\"bob\"]',1,'consolidated','approved',0,"
+        "'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');");
+
+    // Additional P2 #2: day-4 repair + late day-3 ack + rebuild stays excluded from omitted-as_of working set!
+    tom::CommonGroundWriter cgw(*adapter);
+    const std::string cg_late_id = cgw.assert_(
+        conn, "default", "s-ws-late-ack", {"alice", "bob"}, "2026-06-01T00:00:00Z");
+    cgw.repair(conn, cg_late_id, "bob", "2026-06-04T00:00:00Z");
+    cgw.acknowledge(conn, cg_late_id, "bob", "2026-06-03T00:00:00Z");
+
+    // Additional P2 #3: materialized-only day-2 grounded row + unrelated day-5 assert in same scope.
+    {
+        persistence::Stmt ins_c(
+            conn.raw(),
+            "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,"
+            "content_json,version,created_at,updated_at) VALUES("
+            "'cg-ws-mat-leg','default','common_ground',?1,'{}',"
+            "'{\"grounded\":[\"s-ws-mat-leg\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+            "1,'2026-06-02T00:00:00Z','2026-06-02T00:00:00Z')");
+        ins_c.bind(schema::common_ground_ref({"alice", "bob"}));
+        ins_c.step_done();
+    }
+    (void)cgw.assert_(conn, "default", "s-ws-unack-other", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+
+    // Additional P2 #4: future fired_at trigger must NOT show DUE when as_of is omitted,
+    // while legacy NULL fired_at still shows DUE!
+    prospective::CommitmentEngine ce(*adapter);
+    ce.create_from_statement(conn, "c-ws-fut-trig", "default", "2026-06-10T00:00:00Z", "2026-06-01T00:00:00Z");
+    ce.create_from_statement(conn, "c-ws-null-trig", "default", "2026-06-10T00:00:00Z", "2026-06-01T00:00:00Z");
+    conn.exec(
+        "INSERT INTO commitment_triggers(id,commitment_stmt_id,tenant_id,kind,spec_json,status,fired_at,created_at) VALUES"
+        "('tr-fut-trig','c-ws-fut-trig','default','event','{}','fired','2099-01-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('tr-null-trig','c-ws-null-trig','default','time','{}','fired',NULL,'2026-06-01T00:00:00Z');");
+
+    for (bool strict : {false, true}) {
+        WorkingSetParams wp;
+        wp.tenant_id = "default";
+        wp.agent_id = "bob";
+        wp.interlocutor = "alice";
+        wp.as_of = "";
+        wp.strict_holder_scope = strict;
+        const std::string out = build_working_set(*adapter, retriever, wp).render();
+        EXPECT_EQ(out.find("late_ack_pier"), std::string::npos) << out;
+        EXPECT_NE(out.find("legacy_mat_ferry"), std::string::npos) << out;
+        EXPECT_NE(out.find("DUE: alice promises legacy_null_fired_task"), std::string::npos) << out;
+        EXPECT_NE(out.find("- alice promises future_fired_task"), std::string::npos) << out;
+        EXPECT_EQ(out.find("DUE: alice promises future_fired_task"), std::string::npos) << out;
+    }
+}
+
 }  // namespace starling::hippocampus

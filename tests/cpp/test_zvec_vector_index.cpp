@@ -15,11 +15,13 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <random>
 #include <set>
 #include <string>
 #include <unistd.h>
+#include <unordered_set>
 
 namespace starling::vector {
 namespace {
@@ -33,7 +35,9 @@ std::unique_ptr<persistence::SqliteAdapter> make_adapter() {
 // 种一行 statements(覆盖 scope 关心的 holder/perspective/state/review)。
 void seed_stmt(persistence::Connection& conn, const char* id, const char* holder,
                const char* state, const char* review = "approved",
-               const char* tenant = "default") {
+               const char* tenant = "default",
+               const char* provenance = "user_input",
+               const char* object_kind = "str") {
     char sql[1200];
     std::snprintf(sql, sizeof(sql),
         "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,"
@@ -42,11 +46,11 @@ void seed_stmt(persistence::Connection& conn, const char* id, const char* holder
         "confidence,observed_at,salience,affect_json,activation,last_accessed,"
         "provenance,evidence_json,consolidation_state,review_status,nesting_depth,"
         "created_at,updated_at) VALUES("
-        "'%s','%s','%s','FIRST_PERSON','cognizer','subj','knows','str','o-%s',"
+        "'%s','%s','%s','FIRST_PERSON','cognizer','subj','knows','%s','o-%s',"
         "'h-%s','v1','KNOWS','POS',0.9,'2026-06-10T00:00:00Z',0.5,'{}',0.3,"
-        "'2026-06-10T00:00:00Z','user_input','[]','%s','%s',0,"
+        "'2026-06-10T00:00:00Z','%s','[]','%s','%s',0,"
         "'2026-06-10T00:00:00Z','2026-06-10T00:00:00Z')",
-        id, tenant, holder, id, id, state, review);
+        id, tenant, holder, object_kind, id, id, provenance, state, review);
     char* err = nullptr;
     ASSERT_EQ(sqlite3_exec(conn.raw(), sql, nullptr, nullptr, &err), SQLITE_OK)
         << (err ? err : "");
@@ -326,10 +330,8 @@ TEST(ZvecVectorIndex, OverFetchFindsEligibleBeyondCrowdedExcludedRows) {
     // Insert 25 higher-scoring tom_inferred / statement-object rows (exceeds kOverFetch=4 at k=1).
     for (int i = 0; i < 25; ++i) {
         const std::string id = "tom-" + std::to_string(i);
-        seed_stmt(conn, id.c_str(), "alice", "consolidated");
-        ASSERT_EQ(sqlite3_exec(conn.raw(),
-            ("UPDATE statements SET provenance='tom_inferred', object_kind='statement' "
-             "WHERE id='" + id + "'").c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+        seed_stmt(conn, id.c_str(), "alice", "consolidated", "approved",
+                  "default", "tom_inferred", "statement");
         sqlite_idx.insert(conn, id, "default", exact);
         zvp->insert(conn, id, "default", exact);
     }
@@ -367,10 +369,8 @@ TEST(ZvecVectorIndex, LowCapFallbackFindsValidRowBeyondCapAndSupportsRemove) {
     const std::vector<float> eligible{0.7f, 0.7f, 0.0f, 0.0f};
     for (int i = 0; i < 10; ++i) {
         const std::string id = "tom-cap-" + std::to_string(i);
-        seed_stmt(conn, id.c_str(), "alice", "consolidated");
-        ASSERT_EQ(sqlite3_exec(conn.raw(),
-            ("UPDATE statements SET provenance='tom_inferred', object_kind='statement' "
-             "WHERE id='" + id + "'").c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+        seed_stmt(conn, id.c_str(), "alice", "consolidated", "approved",
+                  "default", "tom_inferred", "statement");
         zvp->insert(conn, id, "default", exact);
     }
     seed_stmt(conn, "real-cap-hit", "alice", "consolidated");
@@ -407,10 +407,8 @@ TEST(ZvecVectorIndex, LowCapFallbackUnionsStatementVectorsSuppressesTombstonesAn
     const std::vector<float> zv_vec{0.6f, 0.8f, 0.0f, 0.0f};
     for (int i = 0; i < 6; ++i) {
         const std::string id = "tom-u-" + std::to_string(i);
-        seed_stmt(conn, id.c_str(), "alice", "consolidated");
-        ASSERT_EQ(sqlite3_exec(conn.raw(),
-            ("UPDATE statements SET provenance='tom_inferred', object_kind='statement' "
-             "WHERE id='" + id + "'").c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+        seed_stmt(conn, id.c_str(), "alice", "consolidated", "approved",
+                  "default", "tom_inferred", "statement");
         zvp->insert(conn, id, "default", exact);
     }
 
@@ -467,10 +465,8 @@ TEST(ZvecVectorIndex, ExternalOnlyVectorsFoundBeyondCapAndClearedByClearTenant) 
     const std::vector<float> eligible{0.6f, 0.8f, 0.0f, 0.0f};
     for (int i = 0; i < 6; ++i) {
         const std::string id = "tom-ext-" + std::to_string(i);
-        seed_stmt(conn, id.c_str(), "alice", "consolidated");
-        ASSERT_EQ(sqlite3_exec(conn.raw(),
-            ("UPDATE statements SET provenance='tom_inferred', object_kind='statement' "
-             "WHERE id='" + id + "'").c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+        seed_stmt(conn, id.c_str(), "alice", "consolidated", "approved",
+                  "default", "tom_inferred", "statement");
         zvp->insert(conn, id, "default", exact);
     }
 
@@ -546,10 +542,8 @@ TEST(ZvecVectorIndex, NormalAndFallbackReturnCosineSimilarityAndSuppressExternal
     zvp->set_max_fetch_k_for_test(4);
     for (int i = 0; i < 6; ++i) {
         const std::string id = "tom-sim-" + std::to_string(i);
-        seed_stmt(conn, id.c_str(), "bob", "consolidated");
-        ASSERT_EQ(sqlite3_exec(conn.raw(),
-            ("UPDATE statements SET provenance='tom_inferred', object_kind='statement' "
-             "WHERE id='" + id + "'").c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+        seed_stmt(conn, id.c_str(), "bob", "consolidated", "approved",
+                  "default", "tom_inferred", "statement");
         zvp->insert(conn, id, "default", q);
     }
     SqliteBlobVectorIndex blob_idx;
@@ -578,6 +572,45 @@ TEST(ZvecVectorIndex, NormalAndFallbackReturnCosineSimilarityAndSuppressExternal
     EXPECT_NEAR(fb_hits[1].score, 0.8, 0.01);
     EXPECT_EQ(fb_hits[2].stmt_id, "ext-worst");
     EXPECT_LT(std::abs(fb_hits[2].score), 0.01);
+
+    zvp.reset();
+    std::filesystem::remove_all(coll);
+}
+
+TEST(ZvecVectorIndex, SearchTopKMaxIntAvoidsOverflowAndClearTenantExternalHonorsSkipIds) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    const std::string coll = temp_coll("maxint_skip");
+    std::filesystem::remove_all(coll);
+    auto zvp = std::make_unique<ZvecVectorIndex>(coll, 4);
+
+    const std::vector<float> q{1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> mid{0.8f, 0.6f, 0.0f, 0.0f};
+    seed_stmt(conn, "s-keep", "alice", "consolidated");
+    seed_stmt(conn, "s-clear", "alice", "consolidated");
+    zvp->insert(conn, "s-keep", "default", q);
+    zvp->insert(conn, "s-clear", "default", mid);
+
+    SearchScope scope;
+    scope.tenant_id = "default";
+    scope.holder_id = "alice";
+    scope.visible_only = true;
+    // Additional P3: k = INT_MAX must not overflow or over-reserve memory.
+    const auto all_hits = zvp->search_topk(conn, q, std::numeric_limits<int>::max(), scope);
+    EXPECT_EQ(id_set(all_hits), (std::set<std::string>{"s-keep", "s-clear"}));
+
+    // Drop SQL mirror rows to simulate external-only entries and skip s-keep during clear.
+    ASSERT_EQ(sqlite3_exec(
+        conn.raw(), "DELETE FROM zvec_vectors WHERE tenant_id='default'", nullptr, nullptr, nullptr),
+        SQLITE_OK);
+    std::size_t ext_failed = 0;
+    const std::unordered_set<std::string> skip_ids{"s-keep"};
+    const std::size_t removed = zvp->clear_tenant_external("default", &ext_failed, &skip_ids);
+    EXPECT_EQ(removed, 1u);
+    EXPECT_EQ(ext_failed, 0u);
+
+    const auto after_hits = zvp->search_topk(conn, q, 10, scope);
+    EXPECT_EQ(id_set(after_hits), (std::set<std::string>{"s-keep"}));
 
     zvp.reset();
     std::filesystem::remove_all(coll);

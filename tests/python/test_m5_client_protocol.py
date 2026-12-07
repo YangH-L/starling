@@ -1128,3 +1128,21 @@ def test_http_client_0042_advance_and_use_holder_cutoff_roundtrip(tmp_path):
                 alice.close()
         finally:
             client.close()
+
+
+def test_admin_list_snapshots_returns_digest_and_note(tmp_path):
+    app, _fakes = _make_app(tmp_path)
+    with TestClient(app) as tc:
+        tc.app.state.pool._monotonic_ms = _Clock()
+        client = _connect_tc(tc)
+        try:
+            client.create_world("w-snaps")
+            snap = client.snapshot("w-snaps", note="checkpoint | actio.legacy_as_of={\"alice\":\"2026-06-01T00:00:00Z\"}")
+            snaps = client.list_snapshots("w-snaps")
+            assert len(snaps) == 1
+            assert snaps[0]["snapshot_id"] == snap["snapshot_id"]
+            assert snaps[0]["digest"] == snap["digest"]
+            assert "actio.legacy_as_of=" in snaps[0]["note"]
+            assert "path" not in snaps[0]
+        finally:
+            client.close()

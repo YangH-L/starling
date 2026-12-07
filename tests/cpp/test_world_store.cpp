@@ -4394,8 +4394,9 @@ TEST(WorldStoreDigest, LegacyV40V41AndV42SnapshotsRollbackWithoutFalseCorruption
                   "restore_digest_mismatch");
     }
 
-    // 3. Round 3 (9c701693) v42 snapshot (without holder_read_cutoffs in digest) rolls back cleanly,
-    //    and Round 4 (03ae4d6, checksum 753aa066...) rejects tampered digests while honoring canonical.
+    // 3. Round 3 (9c701693, checksum 6b035b09...) v42 snapshot (with witness_provenance included
+    //    and without holder_read_cutoffs) rolls back cleanly; tampering witness_provenance or
+    //    statements fails restore_digest_mismatch; unproduced v42 checksums are rejected.
     {
         const TempDir tmp;
         auto reg = registry_with_world(tmp, "sim-1");
@@ -4411,9 +4412,20 @@ TEST(WorldStoreDigest, LegacyV40V41AndV42SnapshotsRollbackWithoutFalseCorruption
             "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
             "audience_json,turn_index,observed_at,provenance,content_id) VALUES"
             "('sim-1','eng-r3','c0','alice','s3','[\"alice\"]',0,'2026-01-01T00:00:00Z','source_time','cid-r3');"
-            "DELETE FROM schema_migrations WHERE version >= 43;");
-        // Capture Round 3 (9c701693) digest before holder_read_cutoffs existed in the digest.
-        const std::string r3_no_cutoff_digest = library_digest(world.db_path, "sim-1");
+            "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) VALUES"
+            "('pres-r3-leg','sim-1','alice','eng-r3','2026-01-01T00:00:00Z','default','legacy'),"
+            "('pres-r3-auth','sim-1','bob','eng-r3','2026-01-02T00:00:00Z','default','authoritative');"
+            "DELETE FROM schema_migrations WHERE version >= 43;"
+            "UPDATE schema_migrations SET checksum='6b035b09c195c03964ffb89f0916ed5ea6628ea816835a575b34bd1e7813bdc4' "
+            "WHERE version=42;");
+        // Capture exact Round 3 (9c701693) digest (with witness_provenance included, before holder_read_cutoffs).
+        std::string r3_no_cutoff_digest;
+        {
+            auto conn = persistence::Connection::open_read_only(world.db_path);
+            r3_no_cutoff_digest = memoryops::detail::legacy_v42_original_digest_for_test(conn, "sim-1");
+        }
+        ASSERT_NE(r3_no_cutoff_digest, library_digest(world.db_path, "sim-1"));
+
         exec_sql_unmigrated(
             world.db_path,
             "INSERT INTO holder_read_cutoffs(tenant_id,holder_id,cutoff_ts) VALUES"
@@ -4425,7 +4437,29 @@ TEST(WorldStoreDigest, LegacyV40V41AndV42SnapshotsRollbackWithoutFalseCorruption
         const auto ok = rollback_world(reg, "sim-1", snap.id, RollbackOptions{});
         EXPECT_EQ(ok.digest, library_digest(world.db_path, "sim-1"));
 
-        // Tampering any statement MUST fail restore_digest_mismatch.
+        // Unknown v42 checksum must NOT accept any legacy format (tight v42 gate).
+        exec_sql_unmigrated(
+            snap.path,
+            "UPDATE schema_migrations SET checksum='0000000000000000000000000000000000000000000000000000000000000000' "
+            "WHERE version=42;");
+        EXPECT_EQ(code_of([&] { (void)rollback_world(reg, "sim-1", snap.id, RollbackOptions{}); }),
+                  "restore_digest_mismatch");
+        exec_sql_unmigrated(
+            snap.path,
+            "UPDATE schema_migrations SET checksum='6b035b09c195c03964ffb89f0916ed5ea6628ea816835a575b34bd1e7813bdc4' "
+            "WHERE version=42;");
+
+        // Tampering witness_provenance MUST fail restore_digest_mismatch.
+        exec_sql_unmigrated(
+            snap.path,
+            "UPDATE cognizer_presence_log SET witness_provenance='legacy' WHERE id='pres-r3-auth'");
+        EXPECT_EQ(code_of([&] { (void)rollback_world(reg, "sim-1", snap.id, RollbackOptions{}); }),
+                  "restore_digest_mismatch");
+        exec_sql_unmigrated(
+            snap.path,
+            "UPDATE cognizer_presence_log SET witness_provenance='authoritative' WHERE id='pres-r3-auth'");
+
+        // Tampering any statement MUST also fail restore_digest_mismatch.
         exec_sql_unmigrated(snap.path, "UPDATE statements SET object_value='tampered' WHERE id='st-r3'");
         EXPECT_EQ(code_of([&] { (void)rollback_world(reg, "sim-1", snap.id, RollbackOptions{}); }),
                   "restore_digest_mismatch");

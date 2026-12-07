@@ -17,12 +17,16 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace starling::memoryops {
@@ -1645,6 +1649,156 @@ TEST(SharedSourceEvents, Round6GroupReplayCombosAndDuplicateTurnIndex) {
                       *adapter, kTenant, "k-r6-dup", {"ann", "bo", "di"}, dup_turns,
                       "2026-06-06T00:00:00Z", kEpoch, false, "ann").outcome,
                   "idempotent");
+    }
+}
+
+TEST(SharedSourceEvents, LegacySupersetGroupRejectedAndSameTurnTextDisambiguatedByObservedAtAndTurnId) {
+    auto now_utc_nanos = []() -> std::string {
+        const auto now = std::chrono::system_clock::now();
+        auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
+        if (secs > now) {
+            secs -= std::chrono::seconds{1};
+        }
+        const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(now - secs).count();
+        const std::time_t t = std::chrono::system_clock::to_time_t(secs);
+        std::tm tm{};
+        gmtime_r(&t, &tm);
+        char buf[40];
+        std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ",
+                      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                      tm.tm_hour, tm.tm_min, tm.tm_sec,
+                      static_cast<long long>(nanos));
+        return std::string(buf);
+    };
+
+    // 1. P2-1: Pre-existing strict superset group:all={alice,bob,carol} MUST be rejected with EventConflict
+    //    when replaying a legacy v1 receipt written for group:team={alice,bob}, while a subsequent
+    //    backdated addition of di to group:team STILL returns idempotent.
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        cognizer::KnowledgeFrontier frontier(*adapter);
+        frontier.record_group_membership(kTenant, "alice", "all", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "bob", "all", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "carol", "all", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "alice", "team", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "bob", "team", "2026-06-01T00:00:00Z", conn);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const std::string created_ts = now_utc_nanos();
+
+        const Json orig = Json::array({
+            make_turn("alice", "team brief only", "s-p2-1", 0, {"alice", "bob"},
+                      "2026-06-02T00:00:00Z", "source_time"),
+        });
+        const Json sha_doc = {
+            {"allow_observer_only", false},
+            {"created_at", created_ts},
+            {"epoch_iso", kEpoch},
+            {"turns", orig},
+        };
+        const std::string leg_sha = crypto::sha256_hex(sha_doc.dump());
+        ASSERT_EQ(retain_shared_source_event(
+                      *adapter, kTenant, "k-p2-1", {"alice", "bob", "carol", "di"}, orig.dump(),
+                      created_ts, kEpoch, false, "alice").outcome,
+                  "accepted");
+        conn.exec(
+            "UPDATE shared_source_events SET receipt_version=1, resolved_audience_json='', "
+            "request_sha256='', payload_sha256='" + leg_sha + "' "
+            "WHERE tenant_id='default' AND event_key='k-p2-1';");
+
+        // Pre-existing strict superset group:all={alice,bob,carol} MUST throw EventConflict!
+        const std::string replay_all = Json::array({
+            make_turn("alice", "team brief only", "s-p2-1", 0, {"group:all"},
+                      "2026-06-02T00:00:00Z", "source_time"),
+        }).dump();
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-p2-1", {"alice", "bob", "carol", "di"}, replay_all,
+                         created_ts, kEpoch, false, "alice"),
+                     EventConflict);
+
+        // Subsequent backdated addition of di to group:team (recorded_at > created_ts) STILL returns idempotent!
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        frontier.record_group_membership(kTenant, "di", "team", "2026-06-01T00:00:00Z", conn);
+        const std::string replay_team = Json::array({
+            make_turn("alice", "team brief only", "s-p2-1", 0, {"group:team"},
+                      "2026-06-02T00:00:00Z", "source_time"),
+        }).dump();
+        const auto ok_team = retain_shared_source_event(
+            *adapter, kTenant, "k-p2-1", {"alice", "bob", "carol", "di"}, replay_team,
+            created_ts, kEpoch, false, "alice");
+        EXPECT_EQ(ok_team.outcome, "idempotent");
+        EXPECT_EQ(ok_team.resolved_audience, (std::vector<std::string>{"alice", "bob"}));
+    }
+
+    // 2. Actio P2-6: Two turns sharing (session_id, turn_index=0, speaker="alice", text="same line")
+    //    with different observed_at, turn_id, and group:g1 vs group:g2 (where g2 sorts before g1 in engram_refs),
+    //    followed by backdated membership changes -> identical replay returns idempotent with both
+    //    original IDs and audiences in order!
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        cognizer::KnowledgeFrontier frontier(*adapter);
+        frontier.record_group_membership(kTenant, "alice", "g1", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "zoe", "g1", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "alice", "g2", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "bob", "g2", "2026-06-01T00:00:00Z", conn);
+
+        Json t0 = make_turn("alice", "same line", "s-same-txt", 0, {"group:g1"},
+                            "2026-06-05T00:00:00Z", "source_time");
+        t0["turn_id"] = "tid-1";
+        Json t1 = make_turn("alice", "same line", "s-same-txt", 0, {"group:g2"},
+                            "2026-06-05T00:01:00Z", "source_time");
+        t1["turn_id"] = "tid-2";
+        const std::string turns_json = Json::array({t0, t1}).dump();
+
+        const auto init = retain_shared_source_event(
+            *adapter, kTenant, "k-same-txt", {"alice", "bob", "zoe"}, turns_json,
+            "2026-06-06T00:00:00Z", kEpoch, false, "alice");
+        ASSERT_EQ(init.outcome, "accepted");
+        ASSERT_EQ(init.engram_refs.size(), 2U);
+        ASSERT_EQ(init.unit_content_ids.size(), 2U);
+
+        // Backdate membership changes on both g1 and g2.
+        conn.exec(
+            "UPDATE cognizer_group_membership SET left_at='2026-06-03T00:00:00Z' "
+            "WHERE tenant_id='default' AND group_id='g1' AND cognizer_id='zoe';"
+            "UPDATE cognizer_group_membership SET left_at='2026-06-03T00:00:00Z' "
+            "WHERE tenant_id='default' AND group_id='g2' AND cognizer_id='alice';");
+
+        const auto replay = retain_shared_source_event(
+            *adapter, kTenant, "k-same-txt", {"alice", "bob", "zoe"}, turns_json,
+            "2026-06-06T00:00:00Z", kEpoch, false, "alice");
+        EXPECT_EQ(replay.outcome, "idempotent");
+        EXPECT_EQ(replay.engram_refs, init.engram_refs);
+        EXPECT_EQ(replay.unit_content_ids, init.unit_content_ids);
+        EXPECT_EQ(replay.resolved_audience, (std::vector<std::string>{"alice", "bob", "zoe"}));
+
+        // Legacy receipt replay with same speaker/text disambiguated by observed_at + turn_id:
+        // bob is only in t1 (g2), zoe is only in t0 (g1), and only alice is in both turns!
+        Json leg0 = make_turn("alice", "same line", "s-same-txt", 0, {"alice", "zoe"},
+                              "2026-06-05T00:00:00Z", "source_time");
+        leg0["turn_id"] = "tid-1";
+        Json leg1 = make_turn("alice", "same line", "s-same-txt", 0, {"alice", "bob"},
+                              "2026-06-05T00:01:00Z", "source_time");
+        leg1["turn_id"] = "tid-2";
+        const Json sha_doc = {
+            {"allow_observer_only", false},
+            {"created_at", "2026-06-06T00:00:00Z"},
+            {"epoch_iso", kEpoch},
+            {"turns", Json::array({leg0, leg1})},
+        };
+        conn.exec(
+            "UPDATE shared_source_events SET receipt_version=1, resolved_audience_json='', "
+            "request_sha256='', payload_sha256='v2:" + crypto::sha256_hex(sha_doc.dump()) + "' "
+            "WHERE tenant_id='default' AND event_key='k-same-txt';");
+        const auto leg_replay = retain_shared_source_event(
+            *adapter, kTenant, "k-same-txt", {"alice", "bob", "zoe"}, turns_json,
+            "2026-06-06T00:00:00Z", kEpoch, false, "alice");
+        EXPECT_EQ(leg_replay.outcome, "idempotent");
+        EXPECT_EQ(leg_replay.engram_refs, init.engram_refs);
+        EXPECT_EQ(leg_replay.unit_content_ids, init.unit_content_ids);
+        EXPECT_EQ(leg_replay.resolved_audience, (std::vector<std::string>{"alice", "bob", "zoe"}));
     }
 }
 

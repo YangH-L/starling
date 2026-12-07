@@ -13,10 +13,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <map>
 #include <random>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace starling::neocortex {
@@ -36,6 +39,24 @@ std::string cg_random_hex_32() {
                   static_cast<unsigned long long>(a),
                   static_cast<unsigned long long>(b));
     return std::string(buf, 32);
+}
+
+std::string cg_now_utc_nanos_iso8601() {
+    const auto now = std::chrono::system_clock::now();
+    auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
+    if (secs > now) {
+        secs -= std::chrono::seconds{1};
+    }
+    const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(now - secs).count();
+    const std::time_t t = std::chrono::system_clock::to_time_t(secs);
+    std::tm tm{};
+    gmtime_r(&t, &tm);
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ",
+                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                  tm.tm_hour, tm.tm_min, tm.tm_sec,
+                  static_cast<long long>(nanos));
+    return std::string(buf);
 }
 
 // Minimal JSON string escaping.
@@ -198,7 +219,7 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
     v.tenant_id = std::string(tenant_id);
     v.cg_ref = std::string(cg_ref);
     const std::string effective_as_of = as_of_iso8601.empty()
-        ? persistence::detail::iso8601_utc(std::chrono::system_clock::now())
+        ? cg_now_utc_nanos_iso8601()
         : std::string(as_of_iso8601);
     const bool valid_as_of =
         persistence::canonical_utc_timestamp_key(effective_as_of).has_value();
@@ -222,47 +243,6 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
     auto j = nlohmann::json::parse(content, nullptr, false);
 
     std::unordered_map<std::string, std::unordered_set<std::string>> vis_cache;
-    auto cg_row_allows = [&](std::string_view sid, std::string_view expected_status,
-                             std::vector<std::vector<std::string>>& fallback_party_sets,
-                             bool* saw_matching_cg_row) -> bool {
-        *saw_matching_cg_row = false;
-        fallback_party_sets.clear();
-        if (!persistence::detail::table_exists(db, "common_ground")) {
-            return true;
-        }
-        const char* cg_q =
-            "SELECT status, COALESCE(parties_json, '[]'), COALESCE(superseded_by, '') "
-            "FROM common_ground WHERE tenant_id = ?1 AND statement_id = ?2";
-        sqlite3_stmt* cg_raw = nullptr;
-        if (sqlite3_prepare_v2(db, cg_q, -1, &cg_raw, nullptr) != SQLITE_OK) {
-            return false;
-        }
-        StmtHandle cg_h(cg_raw);
-        bind_sv(cg_h.get(), 1, tenant_id);
-        bind_sv(cg_h.get(), 2, sid);
-        bool any_row_for_scope = false;
-        bool active_match = false;
-        while (sqlite3_step(cg_h.get()) == SQLITE_ROW) {
-            const std::string st = persistence::detail::column_text_exact(cg_h.get(), 0);
-            const std::string pjson = persistence::detail::column_text_exact(cg_h.get(), 1);
-            const std::string sup = persistence::detail::column_text_exact(cg_h.get(), 2);
-            const auto row_parties = schema::parse_common_ground_parties_json(pjson);
-            if (scoped_parties) {
-                if (!row_parties || *row_parties != *scoped_parties) {
-                    continue;
-                }
-            }
-            any_row_for_scope = true;
-            if (st == expected_status && sup.empty()) {
-                active_match = true;
-                if (row_parties && row_parties->size() >= 2) {
-                    fallback_party_sets.push_back(*row_parties);
-                }
-            }
-        }
-        *saw_matching_cg_row = any_row_for_scope;
-        return !any_row_for_scope || active_match;
-    };
 
     auto any_evidence_erased = [&](std::string_view evidence_json) -> bool {
         const auto parsed = nlohmann::json::parse(
@@ -353,124 +333,106 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
         return t(0) + " " + t(1) + " " + t(2);
     };
 
-    if (!as_of_iso8601.empty()) {
-        if (!valid_as_of) {
-            return v;
+    if (!valid_as_of) {
+        return v;
+    }
+
+    std::unordered_set<std::string> ledger_stmt_ids;
+    std::unordered_set<std::string> seen_grounded;
+    std::unordered_set<std::string> seen_unack;
+    std::unordered_set<std::string> seen_div;
+    if (persistence::detail::table_exists(db, "common_ground")) {
+        const char* cg_hist_sql =
+            "SELECT id, statement_id, status, COALESCE(parties_json, '[]'), "
+            "       COALESCE(created_at, ''), COALESCE(grounded_at, ''), "
+            "       COALESCE(expired_at, ''), COALESCE(superseded_by, ''), "
+            "       COALESCE(updated_at, '') "
+            "FROM common_ground WHERE tenant_id = ?1 ORDER BY rowid ASC";
+        sqlite3_stmt* cg_raw = nullptr;
+        if (sqlite3_prepare_v2(db, cg_hist_sql, -1, &cg_raw, nullptr) != SQLITE_OK) {
+            throw make_sqlite_error(db, "CommonGroundContainer::read historical prepare");
         }
-        if (persistence::detail::table_exists(db, "common_ground")) {
-            const char* cg_hist_sql =
-                "SELECT id, statement_id, status, COALESCE(parties_json, '[]'), "
-                "       COALESCE(created_at, ''), COALESCE(grounded_at, ''), "
-                "       COALESCE(expired_at, ''), COALESCE(superseded_by, ''), "
-                "       COALESCE(updated_at, '') "
-                "FROM common_ground WHERE tenant_id = ?1 ORDER BY rowid ASC";
-            sqlite3_stmt* cg_raw = nullptr;
-            if (sqlite3_prepare_v2(db, cg_hist_sql, -1, &cg_raw, nullptr) != SQLITE_OK) {
-                throw make_sqlite_error(db, "CommonGroundContainer::read historical prepare");
-            }
-            StmtHandle cg_h(cg_raw);
-            bind_sv(cg_h.get(), 1, tenant_id);
-            bool saw_scope_cg_row = false;
-            std::unordered_set<std::string> seen_grounded;
-            std::unordered_set<std::string> seen_unack;
-            std::unordered_set<std::string> seen_div;
-            while (sqlite3_step(cg_h.get()) == SQLITE_ROW) {
-                auto col = [&](int idx) {
-                    return persistence::detail::column_text_exact(cg_h.get(), idx);
-                };
-                const std::string pjson = col(3);
-                const auto row_parties = schema::parse_common_ground_parties_json(pjson);
-                if (scoped_parties) {
-                    if (!row_parties || *row_parties != *scoped_parties) {
-                        continue;
-                    }
-                }
-                saw_scope_cg_row = true;
-                const std::string cg_id = col(0);
-                const std::string sid = col(1);
-                const std::string cur_status = col(2);
-                const std::string created_at = col(4);
-                const std::string grounded_at = col(5);
-                const std::string expired_at = col(6);
-                const std::string sup = col(7);
-                const std::string updated_at = col(8);
-                const auto hist = tom::common_ground::resolve_state_as_of(
-                    db, tenant_id, cg_id, cur_status, created_at, grounded_at,
-                    expired_at, sup, updated_at, effective_as_of);
-                if (hist.superseded ||
-                    (hist.status != "grounded" && hist.status != "asserted_unack" &&
-                     hist.status != "suspected_diverge")) {
+        StmtHandle cg_h(cg_raw);
+        bind_sv(cg_h.get(), 1, tenant_id);
+        while (sqlite3_step(cg_h.get()) == SQLITE_ROW) {
+            auto col = [&](int idx) {
+                return persistence::detail::column_text_exact(cg_h.get(), idx);
+            };
+            const std::string pjson = col(3);
+            const auto row_parties = schema::parse_common_ground_parties_json(pjson);
+            if (scoped_parties) {
+                if (!row_parties || *row_parties != *scoped_parties) {
                     continue;
                 }
-                const auto& check_parties = scoped_parties ? scoped_parties : row_parties;
-                auto rendered = render_statement_if_eligible(sid, check_parties);
-                if (!rendered) {
-                    continue;
-                }
-                if (hist.status == "grounded") {
-                    if (seen_grounded.insert(sid).second) {
-                        v.grounded.push_back(std::move(*rendered));
-                    }
-                } else if (hist.status == "asserted_unack") {
-                    if (seen_unack.insert(sid).second) {
-                        v.asserted_unack.push_back(std::move(*rendered));
-                    }
-                } else if (hist.status == "suspected_diverge") {
-                    if (seen_div.insert(sid).second) {
-                        v.suspected_diverge.push_back(std::move(*rendered));
-                    }
-                }
             }
-            if (saw_scope_cg_row) {
-                return v;
+            const std::string cg_id = col(0);
+            const std::string sid = col(1);
+            if (sid.empty()) {
+                continue;
             }
-        }
-        if (!container_created_at.empty()) {
-            const auto cmp = persistence::try_compare_timestamps(
-                container_created_at, effective_as_of);
-            if (!cmp.has_value() || *cmp > 0) {
-                return v;
+            ledger_stmt_ids.insert(sid);
+            const std::string cur_status = col(2);
+            const std::string created_at = col(4);
+            const std::string grounded_at = col(5);
+            const std::string expired_at = col(6);
+            const std::string sup = col(7);
+            const std::string updated_at = col(8);
+            const auto hist = tom::common_ground::resolve_state_as_of(
+                db, tenant_id, cg_id, cur_status, created_at, grounded_at,
+                expired_at, sup, updated_at, effective_as_of);
+            if (hist.superseded ||
+                (hist.status != "grounded" && hist.status != "asserted_unack" &&
+                 hist.status != "suspected_diverge")) {
+                continue;
+            }
+            const auto& check_parties = scoped_parties ? scoped_parties : row_parties;
+            auto rendered = render_statement_if_eligible(sid, check_parties);
+            if (!rendered) {
+                continue;
+            }
+            if (hist.status == "grounded") {
+                if (seen_grounded.insert(sid).second) {
+                    v.grounded.push_back(std::move(*rendered));
+                }
+            } else if (hist.status == "asserted_unack") {
+                if (seen_unack.insert(sid).second) {
+                    v.asserted_unack.push_back(std::move(*rendered));
+                }
+            } else if (hist.status == "suspected_diverge") {
+                if (seen_div.insert(sid).second) {
+                    v.suspected_diverge.push_back(std::move(*rendered));
+                }
             }
         }
     }
 
-    auto render_if_eligible = [&](const std::string& sid, std::string_view expected_status)
-        -> std::optional<std::string> {
-        if (sid.empty() || !valid_as_of) return std::nullopt;
-        std::vector<std::vector<std::string>> row_party_sets;
-        bool saw_cg_row = false;
-        if (!cg_row_allows(sid, expected_status, row_party_sets, &saw_cg_row)) {
-            return std::nullopt;
+    if (!as_of_iso8601.empty() && !container_created_at.empty()) {
+        const auto cmp = persistence::try_compare_timestamps(
+            container_created_at, effective_as_of);
+        if (!cmp.has_value() || *cmp > 0) {
+            return v;
         }
-        auto rendered = render_statement_if_eligible(sid, scoped_parties);
-        if (!rendered) return std::nullopt;
-        if (!scoped_parties && !row_party_sets.empty()) {
-            bool any_eligible = false;
-            for (const auto& rp : row_party_sets) {
-                if (tom::common_ground::statement_is_eligible_for_parties(
-                        adapter_, tenant_id, sid, rp, effective_as_of,
-                        include_volatile, &vis_cache)) {
-                    any_eligible = true;
-                    break;
-                }
-            }
-            if (!any_eligible) return std::nullopt;
-        }
-        return rendered;
-    };
-    auto fill = [&](const char* key, std::vector<std::string>& out) {
+    }
+
+    auto fill = [&](const char* key,
+                    std::vector<std::string>& out,
+                    std::unordered_set<std::string>& seen_set) {
         if (j.is_object() && j.contains(key) && j[key].is_array()) {
             for (const auto& e : j[key]) {
                 if (!e.is_string()) continue;
-                if (auto rendered = render_if_eligible(e.get<std::string>(), key)) {
-                    out.push_back(std::move(*rendered));
+                const std::string sid = e.get<std::string>();
+                if (sid.empty() || ledger_stmt_ids.contains(sid)) continue;
+                if (auto rendered = render_statement_if_eligible(sid, scoped_parties)) {
+                    if (seen_set.insert(sid).second) {
+                        out.push_back(std::move(*rendered));
+                    }
                 }
             }
         }
     };
-    fill("grounded", v.grounded);
-    fill("asserted_unack", v.asserted_unack);
-    fill("suspected_diverge", v.suspected_diverge);
+    fill("grounded", v.grounded, seen_grounded);
+    fill("asserted_unack", v.asserted_unack, seen_unack);
+    fill("suspected_diverge", v.suspected_diverge, seen_div);
     return v;
 }
 

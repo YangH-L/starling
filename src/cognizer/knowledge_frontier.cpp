@@ -9,6 +9,9 @@
 #include <sqlite3.h>
 
 #include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <ctime>
 #include <initializer_list>
 #include <optional>
 #include <random>
@@ -34,6 +37,24 @@ std::string normalize_ts(std::string_view ts) {
         return *norm;
     }
     return std::string(ts);
+}
+
+std::string now_utc_nanos_iso8601() {
+    const auto now = std::chrono::system_clock::now();
+    auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
+    if (secs > now) {
+        secs -= std::chrono::seconds{1};
+    }
+    const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(now - secs).count();
+    const std::time_t t = std::chrono::system_clock::to_time_t(secs);
+    std::tm tm{};
+    gmtime_r(&t, &tm);
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ",
+                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                  tm.tm_hour, tm.tm_min, tm.tm_sec,
+                  static_cast<long long>(nanos));
+    return std::string(buf);
 }
 
 void reject_embedded_nul(std::string_view value, std::string_view field_name) {
@@ -364,12 +385,39 @@ bool is_episodic_close_action(std::string_view action) {
     return action == "close";
 }
 
+bool is_episodic_tell_action(std::string_view action) {
+    return action == "tell" || action == "inform";
+}
+
+bool is_episodic_content_action(std::string_view action) {
+    return action == "see" || action == "look" || action == "open" || action == "reveal";
+}
+
 bool cognizer_present_at_episodic_event(sqlite3* db,
                                         std::string_view tenant_id,
                                         std::string_view cognizer_id,
                                         std::string_view target_stmt_id) {
     if (target_stmt_id.empty()) {
         return false;
+    }
+    std::unordered_set<std::string> ps_events;
+    if (table_exists(db, "perception_state")) {
+        sqlite3_stmt* ps_raw = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT source_event_id FROM perception_state "
+                "WHERE tenant_id = ?1 AND cognizer_id = ?2",
+                -1, &ps_raw, nullptr) == SQLITE_OK) {
+            StmtHandle ps_h(ps_raw);
+            bind_sv(ps_h.get(), 1, tenant_id);
+            bind_sv(ps_h.get(), 2, cognizer_id);
+            while (sqlite3_step(ps_h.get()) == SQLITE_ROW) {
+                const std::string ev_id = column_text_exact(ps_h.get(), 0);
+                if (!ev_id.empty()) {
+                    ps_events.insert(ev_id);
+                }
+            }
+        }
     }
     sqlite3_stmt* raw = nullptr;
     const char* sql =
@@ -405,6 +453,8 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
         const bool is_enter = is_episodic_enter_action(verb) || is_episodic_enter_action(act_l);
         const bool is_leave = is_episodic_leave_action(verb) || is_episodic_leave_action(act_l);
         const bool is_close = is_episodic_close_action(verb) || is_episodic_close_action(act_l);
+        const bool is_tell = is_episodic_tell_action(verb) || is_episodic_tell_action(act_l);
+        const bool is_content = is_episodic_content_action(verb) || is_episodic_content_action(act_l);
 
         if (sid == target_stmt_id) {
             const auto cog_it = agent_room.find(std::string(cognizer_id));
@@ -452,6 +502,28 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
                         }
                     }
                 }
+                if (ps_events.contains(sid)) {
+                    agent_room[std::string(cognizer_id)] = room;
+                }
+            }
+        } else if (!is_tell && !is_content && !loc.empty()) {
+            if (!subj.empty() && !agent_room.contains(subj)) {
+                agent_room[subj] = loc;
+            }
+            const auto parsed =
+                nlohmann::json::parse(participants, nullptr, /*allow_exceptions=*/false);
+            if (parsed.is_array()) {
+                for (const auto& item : parsed) {
+                    if (item.is_string() && !item.get_ref<const std::string&>().empty()) {
+                        const std::string& who = item.get_ref<const std::string&>();
+                        if (!agent_room.contains(who)) {
+                            agent_room[who] = loc;
+                        }
+                    }
+                }
+            }
+            if (ps_events.contains(sid) && !agent_room.contains(std::string(cognizer_id))) {
+                agent_room[std::string(cognizer_id)] = loc;
             }
         }
     }
@@ -898,11 +970,12 @@ void KnowledgeFrontier::record_group_membership(
         throw std::invalid_argument("cognizer_id must be a concrete non-group identity");
     }
     const std::string norm_ts = normalize_ts(at_iso8601);
+    const std::string recorded_at = now_utc_nanos_iso8601();
     sqlite3_stmt* stmt = nullptr;
     const char* sql =
         "INSERT INTO cognizer_group_membership "
         "  (tenant_id, group_id, cognizer_id, joined_at, left_at, recorded_at) "
-        "VALUES (?1, ?2, ?3, ?4, NULL, datetime('now')) "
+        "VALUES (?1, ?2, ?3, ?4, NULL, ?5) "
         "ON CONFLICT (tenant_id, group_id, cognizer_id, joined_at) DO NOTHING";
     sqlite3_prepare_v2(conn.raw(), sql, -1, &stmt, nullptr);
     StmtHandle h(stmt);
@@ -910,6 +983,7 @@ void KnowledgeFrontier::record_group_membership(
     bind_sv(h.get(), 2, group_id);
     bind_sv(h.get(), 3, cognizer_id);
     bind_sv(h.get(), 4, norm_ts);
+    bind_sv(h.get(), 5, recorded_at);
     if (sqlite3_step(h.get()) != SQLITE_DONE) {
         throw std::runtime_error(std::string("record_group_membership INSERT: ") + sqlite3_errmsg(conn.raw()));
     }

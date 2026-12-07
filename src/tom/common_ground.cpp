@@ -375,6 +375,53 @@ CommonGroundHistoricalState resolve_state_as_of(
             }
             if (saw_act) {
                 if (hist_status == "asserted_unack" &&
+                    !grounded_at.empty() &&
+                    ts_le_as_of(grounded_at, as_of_iso8601)) {
+                    bool has_ack_by_grounded = false;
+                    bool has_downgrade_between = false;
+                    {
+                        sqlite3_stmt* chk_raw = nullptr;
+                        if (sqlite3_prepare_v2(
+                                db,
+                                "SELECT 1 FROM grounding_acts "
+                                "WHERE tenant_id = ?1 AND common_ground_id = ?2 AND act = 'acknowledge' "
+                                "  AND starling_ts_key(?3) IS NOT NULL "
+                                "  AND starling_ts_key(occurred_at) IS NOT NULL "
+                                "  AND starling_ts_key(occurred_at) <= starling_ts_key(?3) LIMIT 1",
+                                -1, &chk_raw, nullptr) == SQLITE_OK) {
+                            StmtHandle chk_h(chk_raw);
+                            bind_sv(chk_h.get(), 1, tenant_id);
+                            bind_sv(chk_h.get(), 2, cg_id);
+                            bind_sv(chk_h.get(), 3, grounded_at);
+                            has_ack_by_grounded = (sqlite3_step(chk_h.get()) == SQLITE_ROW);
+                        }
+                    }
+                    if (!has_ack_by_grounded) {
+                        sqlite3_stmt* dg_raw = nullptr;
+                        if (sqlite3_prepare_v2(
+                                db,
+                                "SELECT 1 FROM grounding_acts "
+                                "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
+                                "  AND act IN ('repair','unground','timeout','withdraw','expire') "
+                                "  AND starling_ts_key(?3) IS NOT NULL "
+                                "  AND starling_ts_key(?4) IS NOT NULL "
+                                "  AND starling_ts_key(occurred_at) IS NOT NULL "
+                                "  AND starling_ts_key(occurred_at) >= starling_ts_key(?3) "
+                                "  AND starling_ts_key(occurred_at) <= starling_ts_key(?4) LIMIT 1",
+                                -1, &dg_raw, nullptr) == SQLITE_OK) {
+                            StmtHandle dg_h(dg_raw);
+                            bind_sv(dg_h.get(), 1, tenant_id);
+                            bind_sv(dg_h.get(), 2, cg_id);
+                            bind_sv(dg_h.get(), 3, grounded_at);
+                            bind_sv(dg_h.get(), 4, as_of_iso8601);
+                            has_downgrade_between = (sqlite3_step(dg_h.get()) == SQLITE_ROW);
+                        }
+                    }
+                    if (!has_ack_by_grounded && !has_downgrade_between) {
+                        hist_status = "grounded";
+                    }
+                }
+                if (hist_status == "asserted_unack" &&
                     cur_status == "suspected_diverge" &&
                     grounded_at.empty() &&
                     !updated_at.empty() &&

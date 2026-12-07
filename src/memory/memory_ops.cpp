@@ -8,6 +8,7 @@
 #include <set>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_set>
 #include <variant>
 
 #include <sqlite3.h>
@@ -1056,25 +1057,44 @@ ClearTenantOutcome clear_tenant(persistence::SqliteAdapter& adapter,
     }
     // 外部索引非事务性:只在 SQLite 提交后动它,回滚时不会出现「行在、向量没了」。
     if (index != nullptr) {
+        std::unordered_set<std::string> failed_stmt_ids;
         for (const auto& stmt_id : vector_ids) {
             try {
                 index->remove(conn, stmt_id, tenant_id);
                 ++out.vectors_removed;
             } catch (const std::exception&) {
                 ++out.vector_remove_failed;
+                failed_stmt_ids.insert(stmt_id);
             }
         }
-        if (!vector_ids.empty() && persistence::detail::table_exists(conn.raw(), "zvec_vectors")) {
-            persistence::Stmt cleanup_tombstones(
-                conn.raw(), "DELETE FROM zvec_vectors WHERE tenant_id=?1 AND deleted=1");
-            cleanup_tombstones.bind(tenant_id);
-            cleanup_tombstones.step_done();
+        if (!vector_ids.empty() && persistence::detail::table_exists(conn.raw(), "zvec_vectors") &&
+            persistence::detail::column_exists(conn.raw(), "zvec_vectors", "deleted")) {
+            if (failed_stmt_ids.empty()) {
+                persistence::Stmt cleanup_tombstones(
+                    conn.raw(), "DELETE FROM zvec_vectors WHERE tenant_id=?1 AND deleted=1");
+                cleanup_tombstones.bind(tenant_id);
+                cleanup_tombstones.step_done();
+            } else {
+                persistence::Stmt del_one(
+                    conn.raw(),
+                    "DELETE FROM zvec_vectors WHERE tenant_id=?1 AND stmt_id=?2 AND deleted=1");
+                for (const auto& sid : vector_ids) {
+                    if (!failed_stmt_ids.contains(sid)) {
+                        sqlite3_reset(del_one.raw());
+                        del_one.bind(tenant_id, sid);
+                        del_one.step_done();
+                    }
+                }
+            }
         }
+        std::size_t ext_failed = 0;
         try {
             out.vectors_removed += static_cast<std::int64_t>(
-                index->clear_tenant_external(tenant_id));
+                index->clear_tenant_external(tenant_id, &ext_failed, &failed_stmt_ids));
+            out.vector_remove_failed += static_cast<std::int64_t>(ext_failed);
         } catch (const std::exception&) {
-            ++out.vector_remove_failed;
+            out.vector_remove_failed +=
+                static_cast<std::int64_t>(ext_failed > 0 ? ext_failed : 1U);
         }
     }
     return out;

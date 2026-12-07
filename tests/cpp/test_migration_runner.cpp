@@ -834,3 +834,126 @@ TEST(MigrationRunner, PerceptionPositionCyclicPermutationHugeRowidAndEnterBystan
     }
     fs::remove_all(tmp_dir);
 }
+
+TEST(MigrationRunner, InitialPresenceBystanderAtEnterAndReversedEpisodicSeqRepair) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() /
+        ("starling-mig-bystander-seq-" + std::to_string(::getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+
+    // 1. P2-8: Bo starts already present in room1 (Bo places a box in room1 without an earlier enter),
+    //    then Ann enters room1 -> BOTH frozen v41 AND upgraded v44 retain Bo's witness row for Ann's enter!
+    {
+        const fs::path room_db = tmp_dir / "initial_bystander.db";
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(room_db);
+            auto& conn = rw->connection();
+            conn.exec(
+                "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+                "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+                "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+                "('eng-bo-put','default','user_provided','store','standard','public','sp1','facade','1','1',0,'[]',1,'hbp','keep','2026-06-01T00:00:00Z'),"
+                "('eng-ann-r1','default','user_provided','store','standard','public','sp2','facade','1','1',0,'[]',1,'har','keep','2026-06-01T00:00:00Z');"
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+                "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+                "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+                "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+                "('ev-bo-put','default','cog','first_person','cognizer','Bo','put','entity','box','hbp1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:01Z',0.5,'{}',0.0,'2026-06-01T00:00:01Z','user_input','[{\"engram_id\":\"eng-bo-put\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:01Z','2026-06-01T00:00:01Z'),"
+                "('ev-ann-r1','default','cog','first_person','cognizer','Ann','enter','entity','room1','har1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z','user_input','[{\"engram_id\":\"eng-ann-r1\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z');"
+                "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+                "('ev-bo-put','default',1,'room1','[\"Bo\"]','put'),"
+                "('ev-ann-r1','default',2,'room1','[\"Ann\"]','enter');");
+            starling::cognizer::PerceptionReconstructor(conn, *rw).reconstruct_strict("default", {"Bo"});
+            EXPECT_EQ(count_rows(conn.raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 3);
+
+            // Downgrade to pre-0042 schema (witness_provenance absent).
+            conn.exec(
+                "DROP TABLE IF EXISTS holder_read_cutoffs;"
+                "DROP TABLE IF EXISTS commitment_transitions;"
+                "DROP TABLE IF EXISTS source_unit_backfill_unresolved;"
+                "DROP TABLE IF EXISTS zvec_vectors;"
+                "ALTER TABLE shared_source_events DROP COLUMN resolved_audience_json;"
+                "ALTER TABLE shared_source_events DROP COLUMN receipt_version;"
+                "ALTER TABLE shared_source_events DROP COLUMN request_sha256;"
+                "ALTER TABLE statements DROP COLUMN audience_authoritative;"
+                "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;"
+                "ALTER TABLE commitment_triggers DROP COLUMN fired_at;"
+                "DELETE FROM schema_migrations WHERE version >= 42;");
+            rw->close();
+        }
+        {
+            auto ro = starling::persistence::SqliteAdapter::open_read_only(
+                room_db, starling::persistence::ReadOnlyFreeze::Frozen);
+            starling::cognizer::KnowledgeFrontier frontier(*ro);
+            const auto vis = frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z");
+            EXPECT_TRUE(vis.contains("eng-bo-put"));
+            EXPECT_TRUE(vis.contains("eng-ann-r1"));
+            ro->close();
+        }
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(room_db);
+            EXPECT_EQ(count_rows(rw->connection().raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 3);
+            EXPECT_EQ(count_rows(rw->connection().raw(),
+                "SELECT COUNT(*) FROM cognizer_presence_log WHERE witness_provenance='authoritative'"), 3);
+            starling::cognizer::KnowledgeFrontier frontier(*rw);
+            EXPECT_TRUE(frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z")
+                            .contains("eng-ann-r1"));
+            rw->close();
+        }
+    }
+
+    // 2. Additional P2 #1: 3 equal-timestamp episodic events with seq=1,2,3 (box2), then reverse
+    //    episodic_events.seq to 3,2,1 and reopen writable -> signature mismatch repairs perception_state
+    //    positions and is_common_knowledge returns box0!
+    {
+        const fs::path seq_db = tmp_dir / "ep_seq.db";
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(seq_db);
+            rw->connection().exec(
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+                "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+                "affect_json,activation,last_accessed,provenance,evidence_json,consolidation_state,review_status,"
+                "nesting_depth,created_at,updated_at) VALUES"
+                "('eq-0','default','alice','first_person','cognizer','alice','put','entity','ball','h0','v1','occurred','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[]','consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+                "('eq-1','default','alice','first_person','cognizer','alice','move','entity','ball','h1','v1','occurred','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[]','consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+                "('eq-2','default','alice','first_person','cognizer','alice','move','entity','ball','h2','v1','occurred','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[]','consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+                "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+                "('eq-0','default',1,'box0','[\"alice\"]','put'),"
+                "('eq-1','default',2,'box1','[\"alice\"]','move'),"
+                "('eq-2','default',3,'box2','[\"alice\"]','move');"
+                "INSERT INTO perception_state(tenant_id,cognizer_id,theme_id,state_dim,state_value,observed_at,position,source_event_id) VALUES"
+                "('default','alice','ball','location','box0','2026-06-01T00:00:00Z',0,'eq-0'),"
+                "('default','alice','ball','location','box1','2026-06-01T00:00:00Z',1,'eq-1'),"
+                "('default','alice','ball','location','box2','2026-06-01T00:00:00Z',2,'eq-2');");
+            rw->close();
+        }
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(seq_db);
+            starling::cognizer::KnowledgeFrontier frontier(*rw);
+            const auto ck = starling::tom::mentalizing::is_common_knowledge(
+                *rw, frontier, {"alice"}, "ball", "default", "2026-06-02T00:00:00Z");
+            EXPECT_TRUE(ck.is_ck);
+            EXPECT_EQ(ck.ck_value, "box2");
+
+            rw->connection().exec(
+                "UPDATE episodic_events SET seq = CASE statement_id "
+                "WHEN 'eq-0' THEN 3 WHEN 'eq-1' THEN 2 WHEN 'eq-2' THEN 1 ELSE seq END;");
+            rw->close();
+        }
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(seq_db);
+            starling::cognizer::KnowledgeFrontier frontier(*rw);
+            const auto ck = starling::tom::mentalizing::is_common_knowledge(
+                *rw, frontier, {"alice"}, "ball", "default", "2026-06-02T00:00:00Z");
+            EXPECT_TRUE(ck.is_ck);
+            EXPECT_EQ(ck.ck_value, "box0");
+            rw->close();
+        }
+    }
+    fs::remove_all(tmp_dir);
+}

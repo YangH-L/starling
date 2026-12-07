@@ -12,6 +12,7 @@
 // 已是异步 SAVEPOINT 路径);zvec collection 持久化在 store_path(独立于 SQLite ACID 锚)。
 #include <memory>
 #include <string>
+#include <unordered_set>
 
 #include "starling/vector/vector_index.hpp"
 
@@ -32,7 +33,10 @@ public:
                 const std::vector<float>& query, int k, const SearchScope&) override;
     void remove(persistence::Connection&, std::string_view stmt_id,
                 std::string_view tenant_id) override;
-    std::size_t clear_tenant_external(std::string_view tenant_id) override;
+    std::size_t clear_tenant_external(
+        std::string_view tenant_id,
+        std::size_t* failed_out = nullptr,
+        const std::unordered_set<std::string>* skip_stmt_ids = nullptr) override;
 
     // Test hook for exercising cap fallback without seeding 65,536 vectors.
     void set_max_fetch_k_for_test(int cap) { max_fetch_k_ = cap; }

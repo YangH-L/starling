@@ -256,3 +256,44 @@ TEST(CommitmentPending, SameSecondLegacyBrokenAndRenegotiatedUpsertIgnored) {
     EXPECT_FALSE(saw_old);
     EXPECT_TRUE(saw_new);
 }
+
+TEST(CommitmentPending, LiveTriggerModeFiltersFutureFiredAtWhileKeepingLegacyAndPastTriggers) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    CommitmentEngine ce(*adapter);
+
+    seed_commit_stmt(db, "c-live-null", "legacy null fired_at");
+    seed_commit_stmt(db, "c-live-empty", "empty fired_at");
+    seed_commit_stmt(db, "c-live-past", "past fired_at");
+    seed_commit_stmt(db, "c-live-future", "future fired_at");
+
+    for (const char* cid : {"c-live-null", "c-live-empty", "c-live-past", "c-live-future"}) {
+        ce.create_from_statement(conn, cid, "default", "2026-06-10T00:00:00Z", "2026-06-01T00:00:00Z");
+    }
+
+    ASSERT_EQ(sqlite3_exec(
+        db,
+        "INSERT INTO commitment_triggers(id,commitment_stmt_id,tenant_id,kind,spec_json,status,fired_at,created_at) VALUES"
+        "('tr-lnull','c-live-null','default','time','{}','fired',NULL,'2026-06-01T00:00:00Z'),"
+        "('tr-lempty','c-live-empty','default','event','{}','fired','','2026-06-01T00:00:00Z'),"
+        "('tr-lpast','c-live-past','default','event','{}','fired','2026-06-03T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('tr-lfut','c-live-future','default','event','{}','fired','2099-01-01T00:00:00Z','2026-06-01T00:00:00Z');",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    const auto rows = ce.pending(
+        conn, "default", "alice", "bob", "2026-06-05T00:00:00Z",
+        /*include_volatile=*/false, /*live_trigger_mode=*/true);
+    ASSERT_EQ(rows.size(), 4u);
+    int checked = 0;
+    for (const auto& r : rows) {
+        if (r.stmt_id == "c-live-null" || r.stmt_id == "c-live-empty" || r.stmt_id == "c-live-past") {
+            EXPECT_TRUE(r.fired) << r.stmt_id;
+            ++checked;
+        } else if (r.stmt_id == "c-live-future") {
+            EXPECT_FALSE(r.fired) << r.stmt_id;
+            ++checked;
+        }
+    }
+    EXPECT_EQ(checked, 4);
+}

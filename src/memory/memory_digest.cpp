@@ -483,7 +483,7 @@ enum class DigestMode : std::uint8_t {
     kCanonical,
     kLegacyV40ThreeKey,
     kLegacyV41RawContentId,
-    kLegacyV42WithCutoffsRawContentId,
+    kLegacyV42Original9c701693,
     kLegacyV42OmitContentId,
 };
 
@@ -564,7 +564,8 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
                     continue;
                 }
             }
-            if (table == "cognizer_presence_log" && name == "witness_provenance" &&
+            if (mode != DigestMode::kLegacyV42Original9c701693 &&
+                table == "cognizer_presence_log" && name == "witness_provenance" &&
                 value.is_string() &&
                 (value.get_ref<const std::string&>() == "legacy" ||
                  value.get_ref<const std::string&>() == "authoritative")) {
@@ -782,7 +783,9 @@ std::string digest_with_mode(persistence::Connection& conn,
         };
         return crypto::sha256_hex(library.dump());
     }
-    const bool include_cutoffs = (mode != DigestMode::kLegacyV41RawContentId);
+    const bool include_cutoffs =
+        (mode != DigestMode::kLegacyV41RawContentId &&
+         mode != DigestMode::kLegacyV42Original9c701693);
     const bool has_shared_events = has_tenant_rows(conn, "shared_source_events", tenant);
     const bool has_source_units = has_tenant_rows(conn, "source_unit_meta", tenant);
     const bool has_cutoffs = include_cutoffs && has_tenant_rows(conn, "holder_read_cutoffs", tenant);
@@ -869,18 +872,29 @@ bool matches_compatible_legacy_digest(persistence::Connection& conn,
             v42_checksum = column_text(q.raw(), 0);
         }
     }
+    constexpr std::string_view kRound3V42OriginalChecksum =
+        "6b035b09c195c03964ffb89f0916ed5ea6628ea816835a575b34bd1e7813bdc4";
     constexpr std::string_view kRound4V42Checksum =
         "753aa066328c309a3179eae4e8dcfe47cb4883e05d15533e2008612e6c34de4b";
-    if (v42_checksum == kRound4V42Checksum &&
-        digest_with_mode(conn, tenant, DigestMode::kLegacyV42OmitContentId) == expected_digest) {
-        return true;
+    if (v42_checksum == kRound3V42OriginalChecksum) {
+        return digest_with_mode(conn, tenant, DigestMode::kLegacyV42Original9c701693) ==
+               expected_digest;
     }
-    if (digest_with_mode(conn, tenant, DigestMode::kLegacyV41RawContentId) == expected_digest) {
-        return true;
+    if (v42_checksum == kRound4V42Checksum) {
+        return digest_with_mode(conn, tenant, DigestMode::kLegacyV42OmitContentId) ==
+               expected_digest;
     }
-    return digest_with_mode(conn, tenant, DigestMode::kLegacyV42WithCutoffsRawContentId) ==
-           expected_digest;
+    return false;
 }
+
+namespace detail {
+
+std::string legacy_v42_original_digest_for_test(persistence::Connection& conn,
+                                                std::string_view tenant) {
+    return digest_with_mode(conn, tenant, DigestMode::kLegacyV42Original9c701693);
+}
+
+}  // namespace detail
 
 std::map<std::string, std::string> content_ids(persistence::Connection& conn,
                                                std::string_view tenant,

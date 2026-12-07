@@ -242,6 +242,9 @@ def test_open_and_call_shapes(svc):
 def test_admin_shapes(svc):
     service, client = svc
     service.call_results["/admin/restore"] = {"digest": "r" * 64}
+    service.call_results["/admin/list_snapshots"] = {
+        "snapshots": [{"snapshot_id": "snap", "digest": "r" * 64, "note": "n"}]
+    }
     service.call_results["/admin/digest"] = {"digest": "d" * 64}
     service.call_results["/admin/pending_events"] = {"events": []}
     service.call_results["/admin/list_worlds"] = {"worlds": [], "total": 0, "page": 2, "page_size": 5}
@@ -251,6 +254,8 @@ def test_admin_shapes(svc):
     client.fork("w1", "r1", reclaimable=True)
     assert service.bodies("/admin/fork")[-1]["reclaimable"] is True
     client.snapshot("w1", note="n")
+    assert client.list_snapshots("w1") == [{"snapshot_id": "snap", "digest": "r" * 64, "note": "n"}]
+    assert service.bodies("/admin/list_snapshots")[-1] == {"world": "w1"}
     assert client.restore("w1", "snap") == "r" * 64
     assert client.digest("w1") == "d" * 64 and client.pending_events("w1") == []
     assert client.list_worlds(labels={"kind": "x"}, page=2, page_size=5, with_digest=True)["page"] == 2

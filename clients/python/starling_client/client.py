@@ -182,6 +182,10 @@ class Client:
         """Take a held snapshot (never pruned by retention). Returns {snapshot_id, digest}."""
         return self._admin("snapshot", {"world": world, "note": note})
 
+    def list_snapshots(self, world: str) -> list[dict]:
+        """List snapshots of `world` (newest first). Returns [{snapshot_id, digest, note, ...}]."""
+        return list(self._admin("list_snapshots", {"world": world})["snapshots"])
+
     def restore(self, world: str, snapshot_id: str) -> str:
         """Restore `world` to `snapshot_id`; returns the restored digest."""
         return self._admin("restore", {"world": world, "snapshot_id": snapshot_id})["digest"]

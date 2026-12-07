@@ -2,10 +2,12 @@
 #include "starling/neocortex/common_ground_container.hpp"
 #include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/tom/common_ground.hpp"
 #include "starling/tom/common_ground_writer.hpp"
 #include <gtest/gtest.h>
 #include <sqlite3.h>
+#include <chrono>
 #include <string>
 
 using starling::neocortex::CommonGroundContainer;
@@ -344,5 +346,112 @@ TEST(CommonGroundRead, HistoricalContainerReadIgnoresFutureAckRetainsPreWithdraw
             ASSERT_EQ(d.size(), 1u);
             EXPECT_EQ(d[0].status, "suspected_diverge") << ts;
         }
+    }
+
+    // 3. P2-7: Upgraded v42 timeout acknowledged on day 5 backfills day-3 timeout act so
+    //    days 3-4 stay suspected_diverge while day 2 stays asserted_unack and day 5+ is grounded!
+    {
+        auto adapter = SqliteAdapter::open(":memory:");
+        Connection& conn = adapter->connection();
+        sqlite3* db = conn.raw();
+        seed_stmt(db, "s-v42-to-ack", "reack_timeout_target", R"(["alice","bob"])",
+                  /*audience_authoritative=*/1);
+        ASSERT_EQ(sqlite3_exec(db,
+            "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,grounded_at,created_at,updated_at) VALUES"
+            "('cg-v42-to-ack','default','s-v42-to-ack','suspected_diverge','[\"alice\",\"bob\"]',NULL,'2026-06-01T00:00:00Z','2026-06-03T00:00:00Z');"
+            "INSERT INTO grounding_acts(id,tenant_id,common_ground_id,statement_id,act,actor_cognizer_id,occurred_at) VALUES"
+            "('ga-v42-to-assert','default','cg-v42-to-ack','s-v42-to-ack','assert','','2026-06-01T00:00:00Z');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+
+        starling::tom::CommonGroundWriter writer(*adapter);
+        writer.acknowledge(conn, "cg-v42-to-ack", "bob", "2026-06-05T00:00:00Z");
+
+        const auto q2 = starling::tom::common_ground::query(
+            *adapter, "alice", "bob", "default", "2026-06-02T00:00:00Z");
+        ASSERT_EQ(q2.size(), 1u);
+        EXPECT_EQ(q2[0].status, "asserted_unack");
+
+        for (const char* ts : {"2026-06-03T00:00:00Z", "2026-06-04T00:00:00Z"}) {
+            const auto qd = starling::tom::common_ground::query(
+                *adapter, "alice", "bob", "default", ts);
+            ASSERT_EQ(qd.size(), 1u);
+            EXPECT_EQ(qd[0].status, "suspected_diverge") << ts;
+        }
+
+        const auto q5 = starling::tom::common_ground::query(
+            *adapter, "alice", "bob", "default", "2026-06-05T00:00:00Z");
+        ASSERT_EQ(q5.size(), 1u);
+        EXPECT_EQ(q5[0].status, "grounded");
+
+        CommonGroundContainer cg(*adapter);
+        cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+        EXPECT_EQ(cg.read(conn, "default", "alice::bob", "2026-06-02T00:00:00Z").asserted_unack.size(), 1u);
+        EXPECT_EQ(cg.read(conn, "default", "alice::bob", "2026-06-04T00:00:00Z").suspected_diverge.size(), 1u);
+        EXPECT_EQ(cg.read(conn, "default", "alice::bob", "2026-06-05T00:00:00Z").grounded.size(), 1u);
+        EXPECT_EQ(cg.read(conn, "default", "alice::bob").grounded.size(), 1u);
+    }
+}
+
+TEST(CommonGroundRead, LiveReadMatchesChronologicalReplayAndKeepsMaterializedLegacyAlongsideUnrelatedCg) {
+    // 1. Additional P2 #2: Day-4 repair followed by late-arriving day-3 ack + rebuild:
+    //    BOTH omitted as_of AND explicit current UTC resolve chronologically to suspected_diverge.
+    {
+        auto adapter = SqliteAdapter::open(":memory:");
+        Connection& conn = adapter->connection();
+        sqlite3* db = conn.raw();
+        seed_stmt(db, "s-late-ack", "late_ack_dock", R"(["alice","bob"])",
+                  /*audience_authoritative=*/1);
+        starling::tom::CommonGroundWriter writer(*adapter);
+        const std::string cg_id = writer.assert_(
+            conn, "default", "s-late-ack", {"alice", "bob"}, "2026-06-01T00:00:00Z");
+        writer.repair(conn, cg_id, "bob", "2026-06-04T00:00:00Z");
+        writer.acknowledge(conn, cg_id, "bob", "2026-06-03T00:00:00Z");
+
+        CommonGroundContainer cg(*adapter);
+        cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+
+        const std::string explicit_now =
+            starling::persistence::detail::iso8601_utc(std::chrono::system_clock::now());
+        const auto v_live = cg.read(conn, "default", "alice::bob");
+        const auto v_exp = cg.read(conn, "default", "alice::bob", explicit_now);
+        EXPECT_TRUE(v_live.grounded.empty());
+        EXPECT_TRUE(v_exp.grounded.empty());
+        ASSERT_EQ(v_live.suspected_diverge.size(), 1u);
+        ASSERT_EQ(v_exp.suspected_diverge.size(), 1u);
+        EXPECT_NE(v_live.suspected_diverge[0].find("late_ack_dock"), std::string::npos);
+        EXPECT_NE(v_exp.suspected_diverge[0].find("late_ack_dock"), std::string::npos);
+    }
+
+    // 2. Additional P2 #3: Legacy materialized-only grounded schedule on day 2 + unrelated
+    //    day-5 assert in common_ground for same party scope still returns day-2 schedule!
+    {
+        auto adapter = SqliteAdapter::open(":memory:");
+        Connection& conn = adapter->connection();
+        sqlite3* db = conn.raw();
+        seed_stmt(db, "s-mat-legacy", "mat_legacy_ferry", R"(["alice","bob"])",
+                  /*audience_authoritative=*/1);
+        seed_stmt(db, "s-other-unack", "unrelated_new_draft", R"(["alice","bob"])",
+                  /*audience_authoritative=*/1);
+        ASSERT_EQ(sqlite3_exec(db,
+            "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,"
+            "content_json,version,created_at,updated_at) VALUES("
+            "'c-mat-leg','default','common_ground','alice::bob','{}',"
+            "'{\"grounded\":[\"s-mat-legacy\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+            "1,'2026-06-02T00:00:00Z','2026-06-02T00:00:00Z');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+        starling::tom::CommonGroundWriter writer(*adapter);
+        (void)writer.assert_(conn, "default", "s-other-unack", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+
+        CommonGroundContainer cg(*adapter);
+        const auto v_exp = cg.read(conn, "default", "alice::bob", "2026-06-06T00:00:00Z");
+        ASSERT_EQ(v_exp.grounded.size(), 1u);
+        EXPECT_NE(v_exp.grounded[0].find("mat_legacy_ferry"), std::string::npos);
+        ASSERT_EQ(v_exp.asserted_unack.size(), 1u);
+        EXPECT_NE(v_exp.asserted_unack[0].find("unrelated_new_draft"), std::string::npos);
+
+        const auto v_live = cg.read(conn, "default", "alice::bob");
+        ASSERT_EQ(v_live.grounded.size(), 1u);
+        EXPECT_NE(v_live.grounded[0].find("mat_legacy_ferry"), std::string::npos);
+        ASSERT_EQ(v_live.asserted_unack.size(), 1u);
     }
 }

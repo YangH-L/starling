@@ -60,4 +60,11 @@ inline constexpr std::string_view kMissingRef = "missing";
     persistence::Connection& conn, std::string_view tenant,
     const std::vector<std::string>& stmt_ids);
 
+namespace detail {
+// Test-only helper returning the exact 9c701693 v42 digest (with witness_provenance
+// included in source_presence, raw source_unit_meta.content_id, and no holder_read_cutoffs).
+[[nodiscard]] std::string legacy_v42_original_digest_for_test(
+    persistence::Connection& conn, std::string_view tenant);
+}  // namespace detail
+
 }  // namespace starling::memoryops

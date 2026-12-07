@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -166,6 +167,13 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
     auto r = coll_->Upsert(docs);
     if (!r.has_value())
         throw std::runtime_error("ZvecVectorIndex::insert: " + r.error().message());
+    const auto& upsert_statuses = r.value();
+    if (upsert_statuses.size() != docs.size() || !upsert_statuses[0].ok()) {
+        const std::string detail = upsert_statuses.empty()
+            ? "empty write results"
+            : upsert_statuses[0].message();
+        throw std::runtime_error("ZvecVectorIndex::insert: " + detail);
+    }
 
     // Pre-v1 stores used bare stmt_id as the global PK. Remove that alias after
     // the tenant-scoped upsert so rolling re-embedding cannot return duplicates.
@@ -176,6 +184,15 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
     if (!cleanup.has_value())
         throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " +
                                  cleanup.error().message());
+    const auto& cleanup_statuses = cleanup.value();
+    if (cleanup_statuses.size() != legacy_pks.size() ||
+        (!cleanup_statuses[0].ok() &&
+         cleanup_statuses[0].code() != zvec::StatusCode::NOT_FOUND)) {
+        const std::string detail = cleanup_statuses.empty()
+            ? "empty write results"
+            : cleanup_statuses[0].message();
+        throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " + detail);
+    }
 
     if (tx_guard.has_value()) {
         tx_guard->commit();
@@ -197,7 +214,10 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
     // P2 #7 + P2 #6: 当被排除的候选占满初始 over-fetch 窗口时,加倍 fetch_k 重试,
     // 若到达 max_fetch_k_ 上限仍未凑足 k 个且库中仍有候选,则退回 authoritative zvec_vectors 合格全集完成精排。
     const int cap = std::clamp(max_fetch_k_, 1, kZvecMaxTopK);
-    int fetch_k = std::min(cap, std::max(k * kOverFetch, 16));
+    const std::int64_t desired_fetch =
+        std::max<std::int64_t>(static_cast<std::int64_t>(k) * kOverFetch, 16);
+    int fetch_k = static_cast<int>(
+        std::min(static_cast<std::int64_t>(cap), desired_fetch));
     constexpr std::size_t kSqlBatch = 500;
 
     std::vector<ScoredId> out;
@@ -229,7 +249,7 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
                 hit_fetch_cap = true;
                 break;
             }
-            fetch_k = std::min(cap, fetch_k * 2);
+            fetch_k = (fetch_k > cap / 2) ? cap : (fetch_k * 2);
             continue;
         }
 
@@ -238,7 +258,7 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
             conn.raw(), scope, cand, kSqlBatch, "ZvecVectorIndex::search_topk prepare");
 
         out.clear();
-        out.reserve(static_cast<std::size_t>(k));
+        out.reserve(std::min(static_cast<std::size_t>(k), cand.size()));
         std::unordered_set<std::string> emitted;
         for (const auto& c : cand) {
             if (passed.count(c.stmt_id) && emitted.insert(c.stmt_id).second) {
@@ -254,7 +274,7 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
             hit_fetch_cap = true;
             break;
         }
-        fetch_k = std::min(cap, fetch_k * 2);
+        fetch_k = (fetch_k > cap / 2) ? cap : (fetch_k * 2);
     }
     if (hit_fetch_cap && static_cast<int>(out.size()) < k) {
         const bool has_zvec_table = persistence::detail::table_exists(conn.raw(), "zvec_vectors");
@@ -399,7 +419,10 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
     return out;
 }
 
-std::size_t ZvecVectorIndex::clear_tenant_external(std::string_view tenant_id) {
+std::size_t ZvecVectorIndex::clear_tenant_external(
+        std::string_view tenant_id,
+        std::size_t* failed_out,
+        const std::unordered_set<std::string>* skip_stmt_ids) {
     validate_tenant_filter_id(tenant_id);
     if (dim_ <= 0) return 0;
 
@@ -430,6 +453,12 @@ std::size_t ZvecVectorIndex::clear_tenant_external(std::string_view tenant_id) {
         pks.reserve(docs.size());
         for (const auto& d : docs) {
             std::string pk(d->pk());
+            if (skip_stmt_ids != nullptr && !skip_stmt_ids->empty()) {
+                if (const auto sid = detail::decode_zvec_statement_id(pk, tenant_id);
+                    sid.has_value() && skip_stmt_ids->contains(*sid)) {
+                    continue;
+                }
+            }
             if (!failed_keys.contains(pk) && attempted_pks.insert(pk).second) {
                 pks.push_back(std::move(pk));
             }
@@ -447,11 +476,24 @@ std::size_t ZvecVectorIndex::clear_tenant_external(std::string_view tenant_id) {
                                      del.error().message());
         const auto& statuses = del.value();
         for (std::size_t i = 0; i < pks.size(); ++i) {
-            if (i < statuses.size() && statuses[i].ok()) {
-                ++removed;
+            if (i < statuses.size()) {
+                if (statuses[i].ok()) {
+                    ++removed;
+                } else if (statuses[i].code() != zvec::StatusCode::NOT_FOUND) {
+                    failed_keys.insert(pks[i]);
+                }
             } else {
                 failed_keys.insert(pks[i]);
             }
+        }
+    }
+    if (!failed_keys.empty()) {
+        if (failed_out != nullptr) {
+            *failed_out += failed_keys.size();
+        } else {
+            throw std::runtime_error(
+                "ZvecVectorIndex::clear_tenant_external: failed to delete " +
+                std::to_string(failed_keys.size()) + " external vector key(s)");
         }
     }
     return removed;
@@ -487,10 +529,20 @@ void ZvecVectorIndex::remove(persistence::Connection& conn,
     std::vector<std::string> pks{
         detail::encode_zvec_primary_key(tenant_id, stmt_id), std::string(stmt_id)};
     auto r = coll_->Delete(pks);
-    if (!r.has_value())
-        throw std::runtime_error("ZvecVectorIndex::remove: " + r.error().message());
     if (tx_guard.has_value()) {
         tx_guard->commit();
+    }
+    if (!r.has_value())
+        throw std::runtime_error("ZvecVectorIndex::remove: " + r.error().message());
+    const auto& statuses = r.value();
+    for (std::size_t i = 0; i < pks.size(); ++i) {
+        if (i >= statuses.size()) {
+            throw std::runtime_error("ZvecVectorIndex::remove: incomplete delete status list");
+        }
+        if (!statuses[i].ok() && statuses[i].code() != zvec::StatusCode::NOT_FOUND) {
+            throw std::runtime_error("ZvecVectorIndex::remove (" + pks[i] + "): " +
+                                     statuses[i].message());
+        }
     }
 }
 

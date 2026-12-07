@@ -681,6 +681,24 @@ def _admin_delete_snapshot(pool, args: _SnapshotIdArgs) -> dict:
     return {}
 
 
+def _admin_list_snapshots(pool, args: _WorldArgs) -> dict:
+    snaps = pool.snapshots(args.world)
+    ordered = sorted(snaps, key=lambda snap: snap["created_at"], reverse=True)
+    rows = [
+        {
+            "snapshot_id": str(row["id"]),
+            "digest": "" if row.get("digest") is None else str(row["digest"]),
+            "note": "" if row.get("note") is None else str(row["note"]),
+            "created_at": str(row["created_at"]),
+            "kind": str(row["kind"]),
+            "reason": "" if row.get("reason") is None else str(row["reason"]),
+            "size_bytes": int(row["size_bytes"]),
+        }
+        for row in ordered
+    ]
+    return {"snapshots": rows}
+
+
 def _with_engine(pool, world: str, fn):
     """不开句柄的世界级读（digest、pending_events）：持一份 build=True 的租约（世界没开着就打开它）调引擎。"""
     with pool.lease(world) as engine:
@@ -728,6 +746,7 @@ _ADMIN = {
     "fork": (_ForkArgs, _admin_fork),
     "upgrade_seed": (_UpgradeSeedArgs, _admin_upgrade_seed),
     "snapshot": (_SnapshotArgs, _admin_snapshot),
+    "list_snapshots": (_WorldArgs, _admin_list_snapshots),
     "restore": (_SnapshotIdArgs, _admin_restore),
     "delete_snapshot": (_SnapshotIdArgs, _admin_delete_snapshot),
     "digest": (_WorldArgs, _admin_digest),
