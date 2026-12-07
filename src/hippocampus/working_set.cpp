@@ -182,15 +182,29 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
 
     // relevant_memories(+affect 峰值)← 语义召回,goal 为空则两区缺省。
     std::vector<retrieval::SemanticScored> hits;
-    if (!p.goal.empty()) {
+    if (!p.goal.empty() && p.recall_k > 0) {
         retrieval::SemanticRetrieverParams rp;
         rp.tenant_id          = p.tenant_id;
         rp.holder_id          = p.agent_id;
         rp.holder_perspective = "first_person";
         rp.query_text         = p.goal;
-        rp.k                  = p.recall_k;
+        rp.k                  = p.strict_holder_scope
+            ? (p.recall_k >= 60 ? std::max(p.recall_k, 256) : p.recall_k * 4 + 16)
+            : p.recall_k;
         rp.include_volatile   = p.include_volatile;
-        hits = retriever.vector_recall(adapter.connection(), rp).rows;
+        auto raw_hits = retriever.vector_recall(adapter.connection(), rp).rows;
+        if (p.strict_holder_scope) {
+            for (auto& h : raw_hits) {
+                if (h.row.object_kind == "statement" ||
+                    h.row.provenance == "tom_inferred") {
+                    continue;
+                }
+                hits.push_back(std::move(h));
+                if (static_cast<int>(hits.size()) >= p.recall_k) break;
+            }
+        } else {
+            hits = std::move(raw_hits);
+        }
         if (!hits.empty()) {
             std::string s;
             for (const auto& h : hits) {

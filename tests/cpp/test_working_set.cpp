@@ -148,6 +148,7 @@ TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
     embedding::StubEmbeddingAdapter embedder(8);
     vector::SqliteBlobVectorIndex index;
     const auto emb = embedder.embed("ally_engineer").vector;
+    index.insert(conn, "s-alice-tom2", "default", emb);
     index.insert(conn, "s-alice-1", "default", emb);
 
     retrieval::SemanticRetriever retriever(*adapter, embedder, index);
@@ -157,6 +158,7 @@ TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
     strict_p.agent_id = "alice";
     strict_p.interlocutor = "carol";
     strict_p.goal = "ally_engineer";
+    strict_p.recall_k = 1;
     strict_p.include_volatile = true;
     strict_p.strict_holder_scope = true;
 
@@ -167,6 +169,7 @@ TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
     EXPECT_NE(rendered.find("role: ally_engineer"), std::string::npos) << rendered;
     EXPECT_NE(rendered.find("hobby: chess_player"), std::string::npos) << rendered;
     EXPECT_NE(rendered.find("## Relevant memories"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("- carol role ally_engineer"), std::string::npos) << rendered;
     EXPECT_NE(rendered.find("## Current tone"), std::string::npos) << rendered;
     EXPECT_EQ(rendered.find("bob_private_carol"), std::string::npos) << rendered;
     EXPECT_EQ(rendered.find("secret_self_marker"), std::string::npos) << rendered;
@@ -177,6 +180,7 @@ TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
     EXPECT_EQ(rendered.find("dave_marker"), std::string::npos) << rendered;
     EXPECT_EQ(rendered.find("raw-stmt-uuid-999"), std::string::npos) << rendered;
     EXPECT_EQ(rendered.find("believes:"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("carol believes"), std::string::npos) << rendered;
 
     bool found_persona_title = false;
     for (const auto& blk : strict_cb.blocks) {
