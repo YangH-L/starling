@@ -159,6 +159,7 @@ def test_remember_control_bytes_fail_before_writing_and_cutoff_requires_bool(tmp
             lambda: mem._core.nested_beliefs("bob", use_holder_cutoff="false"),
             lambda: mem._core.commitments(use_holder_cutoff="false"),
             lambda: mem._core.retain_source_turns("k", [], ["alice"], advance_holder_cutoff="false"),
+            lambda: mem._core.retain_source_turns("k", [], ["alice"], legacy_v1_replay_only="false"),
         ):
             with pytest.raises(TypeError):
                 fn()

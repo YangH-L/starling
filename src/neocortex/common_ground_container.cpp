@@ -92,6 +92,8 @@ void CommonGroundContainer::rebuild(
     std::vector<std::string> asserted_unack;
     std::vector<std::string> suspected_diverge;
     std::unordered_set<std::string> all_ledger_sids;
+    std::unordered_map<std::string, std::string> min_ledger_created_at;
+    std::unordered_set<std::string> undated_ledger_sids;
     std::unordered_set<std::string> seen_grounded;
     std::unordered_set<std::string> seen_unack;
     std::unordered_set<std::string> seen_div;
@@ -102,7 +104,8 @@ void CommonGroundContainer::rebuild(
         const auto scoped_parties = schema::common_ground_parties_from_ref(cg_ref);
         std::unordered_map<std::string, std::unordered_set<std::string>> vis_cache;
         const char* sel_sql =
-            "SELECT statement_id, status, parties_json, COALESCE(superseded_by, '') "
+            "SELECT statement_id, status, parties_json, COALESCE(superseded_by, ''), "
+            "       COALESCE(created_at, '') "
             "FROM common_ground WHERE tenant_id=?";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db, sel_sql, -1, &raw, nullptr) != SQLITE_OK)
@@ -117,8 +120,24 @@ void CommonGroundContainer::rebuild(
                 if (!row_parties || *row_parties != *scoped_parties) continue;
             }
             const std::string sid = persistence::detail::column_text_exact(h.get(), 0);
+            const std::string row_created_at = persistence::detail::column_text_exact(h.get(), 4);
             if (!sid.empty()) {
                 all_ledger_sids.insert(sid);
+                if (row_created_at.empty() ||
+                    !persistence::canonical_utc_timestamp_key(row_created_at).has_value()) {
+                    undated_ledger_sids.insert(sid);
+                } else {
+                    auto it = min_ledger_created_at.find(sid);
+                    if (it == min_ledger_created_at.end()) {
+                        min_ledger_created_at.emplace(sid, row_created_at);
+                    } else {
+                        const auto cmp = persistence::try_compare_timestamps(
+                            row_created_at, it->second);
+                        if (cmp.has_value() && *cmp < 0) {
+                            it->second = row_created_at;
+                        }
+                    }
+                }
             }
             const std::string sta = persistence::detail::column_text_exact(h.get(), 1);
             const std::string sup = persistence::detail::column_text_exact(h.get(), 3);
@@ -143,13 +162,17 @@ void CommonGroundContainer::rebuild(
     }
 
     // Check if a row exists already, and preserve materialized-only legacy items
-    // (entries absent from common_ground whose underlying statement still exists).
+    // (entries absent from common_ground or materialized strictly before their
+    // earliest common_ground row whose underlying statement still exists).
     std::string existing_id;
     int64_t existing_version = 0;
     std::string existing_content_json;
+    std::string existing_created_at;
+    std::string existing_updated_at;
     {
         const char* sel_sql =
-            "SELECT id, version, COALESCE(content_json, '{}') FROM containers "
+            "SELECT id, version, COALESCE(content_json, '{}'), "
+            "       COALESCE(created_at, ''), COALESCE(updated_at, '') FROM containers "
             "WHERE tenant_id=? AND holder_id=? AND kind='common_ground' LIMIT 1";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db, sel_sql, -1, &raw, nullptr) != SQLITE_OK)
@@ -161,8 +184,15 @@ void CommonGroundContainer::rebuild(
             existing_id = persistence::detail::column_text_exact(h.get(), 0);
             existing_version = sqlite3_column_int64(h.get(), 1);
             existing_content_json = persistence::detail::column_text_exact(h.get(), 2);
+            existing_created_at = persistence::detail::column_text_exact(h.get(), 3);
+            existing_updated_at = persistence::detail::column_text_exact(h.get(), 4);
         }
     }
+
+    std::vector<std::string> legacy_mat_grounded;
+    std::vector<std::string> legacy_mat_unack;
+    std::vector<std::string> legacy_mat_div;
+    std::unordered_set<std::string> legacy_mat_seen;
 
     if (!existing_id.empty() && !existing_content_json.empty()) {
         const auto old_j =
@@ -179,9 +209,39 @@ void CommonGroundContainer::rebuild(
                 throw make_sqlite_error(db, "CommonGroundContainer::rebuild: prepare legacy check");
             }
             StmtHandle leg_h(leg_raw);
+            auto stmt_is_live = [&](const std::string& sid) -> bool {
+                sqlite3_reset(leg_h.get());
+                sqlite3_clear_bindings(leg_h.get());
+                bind_sv(leg_h.get(), 1, tenant_id);
+                bind_sv(leg_h.get(), 2, sid);
+                return sqlite3_step(leg_h.get()) == SQLITE_ROW;
+            };
+            if (old_j.contains("legacy_materialized") && old_j["legacy_materialized"].is_object()) {
+                const auto& old_lm = old_j["legacy_materialized"];
+                auto carry_legacy_mat = [&](const char* key, std::vector<std::string>& out) {
+                    if (!old_lm.contains(key) || !old_lm[key].is_array()) {
+                        return;
+                    }
+                    for (const auto& item : old_lm[key]) {
+                        if (!item.is_string()) continue;
+                        const std::string sid = item.get<std::string>();
+                        if (sid.empty() || legacy_mat_seen.contains(sid)) continue;
+                        if (stmt_is_live(sid)) {
+                            legacy_mat_seen.insert(sid);
+                            out.push_back(sid);
+                        }
+                    }
+                };
+                carry_legacy_mat("grounded", legacy_mat_grounded);
+                carry_legacy_mat("asserted_unack", legacy_mat_unack);
+                carry_legacy_mat("suspected_diverge", legacy_mat_div);
+            }
+            const std::string& existing_ts =
+                !existing_updated_at.empty() ? existing_updated_at : existing_created_at;
             auto merge_legacy_bucket = [&](const char* key,
                                            std::vector<std::string>& out,
-                                           std::unordered_set<std::string>& seen_bucket) {
+                                           std::unordered_set<std::string>& seen_bucket,
+                                           std::vector<std::string>& legacy_mat_out) {
                 if (!old_j.contains(key) || !old_j[key].is_array()) {
                     return;
                 }
@@ -190,23 +250,37 @@ void CommonGroundContainer::rebuild(
                         continue;
                     }
                     const std::string sid = item.get<std::string>();
-                    if (sid.empty() || all_ledger_sids.contains(sid) ||
-                        seen_bucket.contains(sid)) {
+                    if (sid.empty()) {
                         continue;
                     }
-                    sqlite3_reset(leg_h.get());
-                    sqlite3_clear_bindings(leg_h.get());
-                    bind_sv(leg_h.get(), 1, tenant_id);
-                    bind_sv(leg_h.get(), 2, sid);
-                    if (sqlite3_step(leg_h.get()) == SQLITE_ROW) {
-                        seen_bucket.insert(sid);
-                        out.push_back(sid);
+                    if (!all_ledger_sids.contains(sid)) {
+                        if (seen_bucket.contains(sid)) {
+                            continue;
+                        }
+                        if (stmt_is_live(sid)) {
+                            seen_bucket.insert(sid);
+                            out.push_back(sid);
+                        }
+                        continue;
+                    }
+                    if (legacy_mat_seen.contains(sid) || existing_ts.empty() ||
+                        undated_ledger_sids.contains(sid)) {
+                        continue;
+                    }
+                    if (const auto it = min_ledger_created_at.find(sid);
+                        it != min_ledger_created_at.end()) {
+                        const auto cmp =
+                            persistence::try_compare_timestamps(existing_ts, it->second);
+                        if (cmp.has_value() && *cmp < 0 && stmt_is_live(sid)) {
+                            legacy_mat_seen.insert(sid);
+                            legacy_mat_out.push_back(sid);
+                        }
                     }
                 }
             };
-            merge_legacy_bucket("grounded", grounded, seen_grounded);
-            merge_legacy_bucket("asserted_unack", asserted_unack, seen_unack);
-            merge_legacy_bucket("suspected_diverge", suspected_diverge, seen_div);
+            merge_legacy_bucket("grounded", grounded, seen_grounded, legacy_mat_grounded);
+            merge_legacy_bucket("asserted_unack", asserted_unack, seen_unack, legacy_mat_unack);
+            merge_legacy_bucket("suspected_diverge", suspected_diverge, seen_div, legacy_mat_div);
         }
     }
 
@@ -225,8 +299,14 @@ void CommonGroundContainer::rebuild(
     std::ostringstream cj;
     cj << "{\"grounded\":" << build_array(grounded)
        << ",\"asserted_unack\":" << build_array(asserted_unack)
-       << ",\"suspected_diverge\":" << build_array(suspected_diverge)
-       << "}";
+       << ",\"suspected_diverge\":" << build_array(suspected_diverge);
+    if (!legacy_mat_grounded.empty() || !legacy_mat_unack.empty() || !legacy_mat_div.empty()) {
+        cj << ",\"legacy_materialized\":{\"grounded\":" << build_array(legacy_mat_grounded)
+           << ",\"asserted_unack\":" << build_array(legacy_mat_unack)
+           << ",\"suspected_diverge\":" << build_array(legacy_mat_div)
+           << "}";
+    }
+    cj << "}";
     const std::string content_json = cj.str();
 
     // ── Step 3: CAS write into containers (kind='common_ground') ─────────────
@@ -285,7 +365,7 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
         persistence::canonical_utc_timestamp_key(effective_as_of).has_value();
     sqlite3* db = conn.raw();
     const char* sql =
-        "SELECT content_json, version, COALESCE(created_at, '') FROM containers"
+        "SELECT content_json, version, COALESCE(created_at, ''), COALESCE(updated_at, '') FROM containers"
         " WHERE tenant_id=?1 AND holder_id=?2 AND kind='common_ground' LIMIT 1";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)
@@ -299,6 +379,7 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
     std::string content = cj ? reinterpret_cast<const char*>(cj) : "{}";
     v.version = sqlite3_column_int(raw, 1);
     const std::string container_created_at = persistence::detail::column_text_exact(raw, 2);
+    const std::string container_updated_at = persistence::detail::column_text_exact(raw, 3);
     v.found = true;
     auto j = nlohmann::json::parse(content, nullptr, false);
 
@@ -397,7 +478,14 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
         return v;
     }
 
-    std::unordered_set<std::string> ledger_stmt_ids;
+    auto ts_le = [](std::string_view lhs, std::string_view rhs) -> bool {
+        const auto cmp = persistence::try_compare_timestamps(lhs, rhs);
+        return cmp.has_value() && *cmp <= 0;
+    };
+
+    std::unordered_set<std::string> ledger_stmt_ids_as_of;
+    std::unordered_map<std::string, std::string> min_ledger_created_at;
+    std::unordered_set<std::string> undated_ledger_sids;
     std::unordered_set<std::string> seen_grounded;
     std::unordered_set<std::string> seen_unack;
     std::unordered_set<std::string> seen_div;
@@ -430,16 +518,33 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
             if (sid.empty()) {
                 continue;
             }
-            ledger_stmt_ids.insert(sid);
             const std::string cur_status = col(2);
             const std::string created_at = col(4);
             const std::string grounded_at = col(5);
             const std::string expired_at = col(6);
             const std::string sup = col(7);
             const std::string updated_at = col(8);
+            if (created_at.empty() ||
+                !persistence::canonical_utc_timestamp_key(created_at).has_value()) {
+                undated_ledger_sids.insert(sid);
+            } else {
+                auto it = min_ledger_created_at.find(sid);
+                if (it == min_ledger_created_at.end()) {
+                    min_ledger_created_at.emplace(sid, created_at);
+                } else {
+                    const auto cmp = persistence::try_compare_timestamps(created_at, it->second);
+                    if (cmp.has_value() && *cmp < 0) {
+                        it->second = created_at;
+                    }
+                }
+            }
             const auto hist = tom::common_ground::resolve_state_as_of(
                 db, tenant_id, cg_id, cur_status, created_at, grounded_at,
                 expired_at, sup, updated_at, effective_as_of);
+            if (!hist.status.empty() || hist.superseded ||
+                (!created_at.empty() && ts_le(created_at, effective_as_of))) {
+                ledger_stmt_ids_as_of.insert(sid);
+            }
             if (hist.superseded ||
                 (hist.status != "grounded" && hist.status != "asserted_unack" &&
                  hist.status != "suspected_diverge")) {
@@ -474,6 +579,38 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
         }
     }
 
+    std::unordered_set<std::string> emitted_sids;
+    if (j.is_object() && j.contains("legacy_materialized") &&
+        j["legacy_materialized"].is_object()) {
+        const auto& lm = j["legacy_materialized"];
+        auto fill_legacy_mat = [&](const char* key,
+                                   std::vector<std::string>& out,
+                                   std::unordered_set<std::string>& seen_set) {
+            if (!lm.contains(key) || !lm[key].is_array()) {
+                return;
+            }
+            for (const auto& e : lm[key]) {
+                if (!e.is_string()) continue;
+                const std::string sid = e.get<std::string>();
+                if (sid.empty() || ledger_stmt_ids_as_of.contains(sid) ||
+                    emitted_sids.contains(sid)) {
+                    continue;
+                }
+                if (auto rendered = render_statement_if_eligible(sid, scoped_parties)) {
+                    emitted_sids.insert(sid);
+                    if (seen_set.insert(sid).second) {
+                        out.push_back(std::move(*rendered));
+                    }
+                }
+            }
+        };
+        fill_legacy_mat("grounded", v.grounded, seen_grounded);
+        fill_legacy_mat("asserted_unack", v.asserted_unack, seen_unack);
+        fill_legacy_mat("suspected_diverge", v.suspected_diverge, seen_div);
+    }
+
+    const std::string& container_ts =
+        !container_updated_at.empty() ? container_updated_at : container_created_at;
     auto fill = [&](const char* key,
                     std::vector<std::string>& out,
                     std::unordered_set<std::string>& seen_set) {
@@ -481,8 +618,24 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
             for (const auto& e : j[key]) {
                 if (!e.is_string()) continue;
                 const std::string sid = e.get<std::string>();
-                if (sid.empty() || ledger_stmt_ids.contains(sid)) continue;
+                if (sid.empty() || ledger_stmt_ids_as_of.contains(sid) ||
+                    emitted_sids.contains(sid)) {
+                    continue;
+                }
+                if (undated_ledger_sids.contains(sid)) {
+                    continue;
+                }
+                if (const auto it = min_ledger_created_at.find(sid);
+                    it != min_ledger_created_at.end()) {
+                    const auto cmp = container_ts.empty()
+                        ? std::nullopt
+                        : persistence::try_compare_timestamps(container_ts, it->second);
+                    if (!cmp.has_value() || *cmp >= 0) {
+                        continue;
+                    }
+                }
                 if (auto rendered = render_statement_if_eligible(sid, scoped_parties)) {
+                    emitted_sids.insert(sid);
                     if (seen_set.insert(sid).second) {
                         out.push_back(std::move(*rendered));
                     }

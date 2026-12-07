@@ -225,8 +225,14 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
 
                 // P2 #6 / P2 #8: Reconstruct common_ground membership at effective_as_of using
                 // the shared act-history + legacy-row helper so future acts never hide valid history.
+                auto ts_le = [](std::string_view lhs, std::string_view rhs) -> bool {
+                    const auto cmp = persistence::try_compare_timestamps(lhs, rhs);
+                    return cmp.has_value() && *cmp <= 0;
+                };
                 std::vector<std::string> candidate_stmt_ids;
-                std::unordered_set<std::string> ledger_stmt_ids;
+                std::unordered_set<std::string> ledger_stmt_ids_as_of;
+                std::unordered_map<std::string, std::string> min_ledger_created_at;
+                std::unordered_set<std::string> undated_ledger_sids;
                 if (persistence::detail::table_exists(db, "common_ground")) {
                     const char* cg_rows_sql =
                         "SELECT id, statement_id, status, parties_json, "
@@ -253,8 +259,8 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                         }
                         const std::string cg_id = col_s(0);
                         const std::string stmt_id = col_s(1);
-                        if (!stmt_id.empty()) {
-                            ledger_stmt_ids.insert(stmt_id);
+                        if (stmt_id.empty()) {
+                            continue;
                         }
                         const std::string cur_status = col_s(2);
                         const std::string created_at = col_s(4);
@@ -262,11 +268,30 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                         const std::string expired_at = col_s(6);
                         const std::string superseded_by = col_s(7);
                         const std::string updated_at = col_s(8);
+                        if (created_at.empty() ||
+                            !persistence::canonical_utc_timestamp_key(created_at).has_value()) {
+                            undated_ledger_sids.insert(stmt_id);
+                        } else {
+                            auto it = min_ledger_created_at.find(stmt_id);
+                            if (it == min_ledger_created_at.end()) {
+                                min_ledger_created_at.emplace(stmt_id, created_at);
+                            } else {
+                                const auto cmp = persistence::try_compare_timestamps(
+                                    created_at, it->second);
+                                if (cmp.has_value() && *cmp < 0) {
+                                    it->second = created_at;
+                                }
+                            }
+                        }
 
                         const auto hist = tom::common_ground::resolve_state_as_of(
                             db, p.tenant_id, cg_id, cur_status, created_at, grounded_at,
                             expired_at, superseded_by, updated_at, effective_as_of);
-                        if (hist.status == "grounded" && !hist.superseded && !stmt_id.empty()) {
+                        if (!hist.status.empty() || hist.superseded ||
+                            (!created_at.empty() && ts_le(created_at, effective_as_of))) {
+                            ledger_stmt_ids_as_of.insert(stmt_id);
+                        }
+                        if (hist.status == "grounded" && !hist.superseded) {
                             candidate_stmt_ids.push_back(stmt_id);
                         }
                     }
@@ -274,8 +299,11 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
 
                 {
                     std::string content_json;
+                    std::string container_created_at;
+                    std::string container_updated_at;
                     const char* cg_sql =
-                        "SELECT content_json FROM containers "
+                        "SELECT content_json, COALESCE(created_at, ''), COALESCE(updated_at, '') "
+                        "FROM containers "
                         "WHERE tenant_id = ?1 AND holder_id = ?2 AND kind = 'common_ground' "
                         "  AND (created_at IS NULL OR created_at = '' "
                         "       OR (starling_ts_key(?3) IS NOT NULL "
@@ -293,17 +321,51 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                     persistence::detail::bind_sv(h.get(), 3, effective_as_of);
                     if (sqlite3_step(h.get()) == SQLITE_ROW) {
                         content_json = persistence::detail::column_text_exact(h.get(), 0);
+                        container_created_at = persistence::detail::column_text_exact(h.get(), 1);
+                        container_updated_at = persistence::detail::column_text_exact(h.get(), 2);
                     }
                     if (!content_json.empty()) {
                         const auto j = nlohmann::json::parse(content_json, nullptr, false);
-                        if (j.is_object() && j.contains("grounded") && j["grounded"].is_array()) {
-                            for (const auto& entry : j["grounded"]) {
-                                if (entry.is_string()) {
+                        std::unordered_set<std::string> legacy_mat_sids;
+                        if (j.is_object() && j.contains("legacy_materialized") &&
+                            j["legacy_materialized"].is_object()) {
+                            const auto& lm = j["legacy_materialized"];
+                            for (const char* bkey : {"grounded", "asserted_unack", "suspected_diverge"}) {
+                                if (!lm.contains(bkey) || !lm[bkey].is_array()) continue;
+                                for (const auto& entry : lm[bkey]) {
+                                    if (!entry.is_string()) continue;
                                     const std::string& sid = entry.get_ref<const std::string&>();
-                                    if (!sid.empty() && !ledger_stmt_ids.contains(sid)) {
+                                    if (sid.empty() || ledger_stmt_ids_as_of.contains(sid) ||
+                                        !legacy_mat_sids.insert(sid).second) {
+                                        continue;
+                                    }
+                                    if (std::string_view(bkey) == "grounded") {
                                         candidate_stmt_ids.push_back(sid);
                                     }
                                 }
+                            }
+                        }
+                        const std::string& container_ts =
+                            !container_updated_at.empty() ? container_updated_at : container_created_at;
+                        if (j.is_object() && j.contains("grounded") && j["grounded"].is_array()) {
+                            for (const auto& entry : j["grounded"]) {
+                                if (!entry.is_string()) continue;
+                                const std::string& sid = entry.get_ref<const std::string&>();
+                                if (sid.empty() || ledger_stmt_ids_as_of.contains(sid) ||
+                                    legacy_mat_sids.contains(sid) ||
+                                    undated_ledger_sids.contains(sid)) {
+                                    continue;
+                                }
+                                if (const auto it = min_ledger_created_at.find(sid);
+                                    it != min_ledger_created_at.end()) {
+                                    const auto cmp = container_ts.empty()
+                                        ? std::nullopt
+                                        : persistence::try_compare_timestamps(container_ts, it->second);
+                                    if (!cmp.has_value() || *cmp >= 0) {
+                                        continue;
+                                    }
+                                }
+                                candidate_stmt_ids.push_back(sid);
                             }
                         }
                     }

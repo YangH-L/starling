@@ -140,6 +140,7 @@ def test_signatures_match_the_spec():
         ("key", POS, None), ("turns", POS, None), ("allowed_holders", POS, None),
         ("created_at", KW, None), ("epoch", KW, "2026-01-01T00:00:00Z"),
         ("allow_observer_only", KW, False), ("advance_holder_cutoff", KW, False),
+        ("legacy_v1_replay_only", KW, False),
     ]
     assert _sig(RemoteMemory.resolve_source_units) == [
         ("content_ids", POS, None), ("as_of", KW, None), ("use_holder_cutoff", KW, False),
@@ -575,6 +576,16 @@ def test_0042_holder_cutoff_and_resolved_audience_wire_args(svc):
     )
     assert ret.resolved_audience == ("alice", "bob")
     assert service.bodies("/call")[-1]["args"]["advance_holder_cutoff"] is True
+    assert "legacy_v1_replay_only" not in service.bodies("/call")[-1]["args"]
+
+    mem.retain_source_turns(
+        "k1",
+        [{"speaker": "alice", "text": "hi", "session_id": "s1", "turn_index": 0, "audience": ["group:crew"]}],
+        ["alice", "bob"],
+        legacy_v1_replay_only=True,
+    )
+    assert service.bodies("/call")[-1]["args"]["legacy_v1_replay_only"] is True
+    assert "advance_holder_cutoff" not in service.bodies("/call")[-1]["args"]
 
     service.call_results["resolve_source_units"] = {"units": {}}
     assert mem.resolve_source_units(["a" * 64], use_holder_cutoff=True) == {}
@@ -609,6 +620,7 @@ def test_0042_holder_cutoff_and_resolved_audience_wire_args(svc):
     # P3 #3: Non-bool cutoff flags ("false") raise TypeError client-side.
     for fn in (
         lambda: mem.retain_source_turns("k1", [], ["bob"], advance_holder_cutoff="false"),
+        lambda: mem.retain_source_turns("k1", [], ["bob"], legacy_v1_replay_only="false"),
         lambda: mem.resolve_source_units(["a" * 64], use_holder_cutoff="false"),
         lambda: mem.plan_query("q", use_holder_cutoff="false"),
         lambda: mem.working_set("alice", use_holder_cutoff="false"),

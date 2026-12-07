@@ -229,7 +229,8 @@ SharedSourceEventOutcome retain_shared_source_event(
     std::string_view epoch_iso = "2026-01-01T00:00:00Z",
     bool allow_observer_only = false,
     std::string_view required_holder = "",
-    bool advance_holder_cutoff = false);
+    bool advance_holder_cutoff = false,
+    bool legacy_v1_replay_only = false);
 
 struct ResolvedSourceUnit {
     std::string content_id;

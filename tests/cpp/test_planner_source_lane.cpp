@@ -577,4 +577,56 @@ TEST(PlannerSourceLane, Schema40ReadOnlySeedRecallsSourcesAndComputesContentId) 
     std::filesystem::remove(db_path);
 }
 
+TEST(PlannerSourceLane, HasFutureVisibleSourcesTracksAsOfAndHolderReadCutoffs) {
+    Rig rig;
+    auto& conn = rig.adapter->connection();
+    // Seed a source unit at 2026-06-15 for cog-self and another at 2026-06-25 ONLY for bob.
+    seed_engram(conn, "eng-self-fut",
+                {Turn{.speaker = "alice",
+                      .text = "alpha future beacon",
+                      .observed_at = "2026-06-15T00:00:00Z",
+                      .audience = {"alice", "cog-self"}}});
+    exec(conn,
+         "UPDATE engrams SET created_at='2026-06-15T00:00:00Z' WHERE id='eng-self-fut';"
+         "UPDATE source_unit_meta SET observed_at='2026-06-15T00:00:00Z' WHERE engram_ref='eng-self-fut';");
+    embed_engram(conn, rig.source_index, "eng-self-fut",
+                 rig.embedder.embed("alpha future beacon").vector);
+    grant_presence(*rig.adapter, "eng-self-fut", {"alice", "cog-self"});
+
+    seed_engram(conn, "eng-bob-only",
+                {Turn{.speaker = "bob",
+                      .text = "beta private future",
+                      .observed_at = "2026-06-25T00:00:00Z",
+                      .audience = {"bob"}}});
+    exec(conn,
+         "UPDATE engrams SET created_at='2026-06-25T00:00:00Z' WHERE id='eng-bob-only';"
+         "UPDATE source_unit_meta SET observed_at='2026-06-25T00:00:00Z' WHERE engram_ref='eng-bob-only';");
+    embed_engram(conn, rig.source_index, "eng-bob-only",
+                 rig.embedder.embed("beta private future").vector);
+    grant_presence(*rig.adapter, "eng-bob-only", {"bob"});
+
+    // 1. Before 2026-06-15: cog-self has an uncovered future visible source -> true.
+    auto q_early = rig.query();
+    q_early.as_of_iso8601 = "2026-06-10T00:00:00Z";
+    q_early.text = "alpha";
+    q_early.source_lane = rig.deps();
+    const auto r_early = rig.planner.run(q_early);
+    EXPECT_TRUE(r_early.receipt.has_future_visible_sources);
+
+    // 2. At 2026-06-15: cog-self's sources are covered (bob's 06-25 source is invisible to cog-self) -> false!
+    auto q_covered = q_early;
+    q_covered.as_of_iso8601 = "2026-06-15T00:00:00Z";
+    const auto r_covered = rig.planner.run(q_covered);
+    EXPECT_FALSE(r_covered.receipt.has_future_visible_sources);
+
+    // 3. With holder_read_cutoffs covering 2026-06-15 + use_holder_cutoff=true on early as_of -> false!
+    exec(conn,
+         "INSERT INTO holder_read_cutoffs(tenant_id, holder_id, cutoff_ts) "
+         "VALUES('default', 'cog-self', '2026-06-15T00:00:00Z');");
+    auto q_cutoff = q_early;
+    q_cutoff.use_holder_cutoff = true;
+    const auto r_cutoff = rig.planner.run(q_cutoff);
+    EXPECT_FALSE(r_cutoff.receipt.has_future_visible_sources);
+}
+
 }  // namespace starling::retrieval

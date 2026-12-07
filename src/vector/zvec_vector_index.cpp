@@ -135,6 +135,64 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
     const bool has_zvec_table = persistence::detail::table_exists(conn.raw(), "zvec_vectors");
     const bool has_deleted_col =
         has_zvec_table && persistence::detail::column_exists(conn.raw(), "zvec_vectors", "deleted");
+    const std::string encoded_pk = detail::encode_zvec_primary_key(tenant_id, stmt_id);
+    const bool has_legacy_alias = (std::string_view(encoded_pk) != stmt_id);
+
+    // Inspect prior state BEFORE mutating SQLite or zvec so a failed legacy-key
+    // delete can cleanly compensate encoded_pk without clobbering prior vectors.
+    std::optional<zvec::Doc> prev_scoped;
+    std::optional<zvec::Doc> prev_bare;
+    if (has_legacy_alias) {
+        const std::vector<std::string> fetch_pks{encoded_pk, std::string(stmt_id)};
+        auto fetch = coll_->Fetch(fetch_pks, std::nullopt, /*include_vector=*/true);
+        if (fetch.has_value()) {
+            const auto& docs_map = fetch.value();
+            if (const auto it = docs_map.find(encoded_pk);
+                it != docs_map.end() && it->second != nullptr) {
+                prev_scoped = *it->second;
+                prev_scoped->set_pk(encoded_pk);
+            }
+            if (const auto it = docs_map.find(std::string(stmt_id));
+                it != docs_map.end() && it->second != nullptr) {
+                prev_bare = *it->second;
+            }
+        } else if (fetch.error().code() == zvec::StatusCode::NOT_FOUND) {
+            // Absent; nothing to preserve.
+        } else if (fetch.error().code() == zvec::StatusCode::NOT_SUPPORTED) {
+            if (has_zvec_table) {
+                const char* prior_sql = has_deleted_col
+                    ? "SELECT vector_blob FROM zvec_vectors "
+                      "WHERE tenant_id=?1 AND stmt_id=?2 AND COALESCE(deleted, 0)=0 LIMIT 1"
+                    : "SELECT vector_blob FROM zvec_vectors "
+                      "WHERE tenant_id=?1 AND stmt_id=?2 LIMIT 1";
+                sqlite3_stmt* prow = nullptr;
+                if (sqlite3_prepare_v2(conn.raw(), prior_sql, -1, &prow, nullptr) != SQLITE_OK)
+                    throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::insert prior select prepare");
+                StmtHandle ph(prow);
+                bind_sv(ph.get(), 1, tenant_id);
+                bind_sv(ph.get(), 2, stmt_id);
+                if (sqlite3_step(ph.get()) == SQLITE_ROW) {
+                    const void* bp = sqlite3_column_blob(ph.get(), 0);
+                    const int bb = sqlite3_column_bytes(ph.get(), 0);
+                    if (bp != nullptr && bb > 0) {
+                        std::string blob(static_cast<const char*>(bp), static_cast<std::size_t>(bb));
+                        std::vector<float> old_vec = from_blob(blob);
+                        if (static_cast<int>(old_vec.size()) == dim_) {
+                            zvec::Doc restored;
+                            restored.set_pk(encoded_pk);
+                            restored.set<std::string>("tenant_id", std::string(tenant_id));
+                            restored.set<std::vector<float>>(kVecField, std::move(old_vec));
+                            prev_scoped = std::move(restored);
+                        }
+                    }
+                }
+            }
+        } else {
+            throw std::runtime_error("ZvecVectorIndex::insert fetch prior: " +
+                                     fetch.error().message());
+        }
+    }
+
     std::optional<persistence::TransactionGuard> tx_guard;
     if (has_zvec_table) {
         tx_guard.emplace(conn);
@@ -159,29 +217,6 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
             throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::insert zvec_vectors step");
     }
 
-    // Pre-v1 stores used bare stmt_id as the global PK. Remove that alias before
-    // the tenant-scoped upsert so rolling re-embedding cannot return duplicates,
-    // and any cleanup failure aborts before mutating the v1 key or SQLite.
-    // A full rebuild is still required to recover historical cross-tenant
-    // collisions because the old key could only retain one tenant's vector.
-    const std::string encoded_pk = detail::encode_zvec_primary_key(tenant_id, stmt_id);
-    if (std::string_view(encoded_pk) != stmt_id) {
-        std::vector<std::string> legacy_pks{std::string(stmt_id)};
-        auto cleanup = coll_->Delete(legacy_pks);
-        if (!cleanup.has_value())
-            throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " +
-                                     cleanup.error().message());
-        const auto& cleanup_statuses = cleanup.value();
-        if (cleanup_statuses.size() != legacy_pks.size() ||
-            (!cleanup_statuses[0].ok() &&
-             cleanup_statuses[0].code() != zvec::StatusCode::NOT_FOUND)) {
-            const std::string err_detail = cleanup_statuses.empty()
-                ? "empty write results"
-                : cleanup_statuses[0].message();
-            throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " + err_detail);
-        }
-    }
-
     zvec::Doc doc;
     doc.set_pk(encoded_pk);
     doc.set<std::string>("tenant_id", std::string(tenant_id));
@@ -196,6 +231,55 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
             ? "empty write results"
             : upsert_statuses[0].message();
         throw std::runtime_error("ZvecVectorIndex::insert: " + err_detail);
+    }
+
+    // Pre-v1 stores used bare stmt_id as the global PK. Remove that alias AFTER
+    // the tenant-scoped upsert succeeds so a failed upsert never deletes the
+    // legacy key, and compensate encoded_pk if legacy-key deletion fails.
+    // A full rebuild is still required to recover historical cross-tenant
+    // collisions because the old key could only retain one tenant's vector.
+    if (has_legacy_alias) {
+        std::vector<std::string> legacy_pks{std::string(stmt_id)};
+        auto cleanup = coll_->Delete(legacy_pks);
+        std::optional<std::string> cleanup_err;
+        if (!cleanup.has_value()) {
+            cleanup_err = cleanup.error().message();
+        } else {
+            const auto& cleanup_statuses = cleanup.value();
+            if (cleanup_statuses.size() != legacy_pks.size() ||
+                (!cleanup_statuses[0].ok() &&
+                 cleanup_statuses[0].code() != zvec::StatusCode::NOT_FOUND)) {
+                cleanup_err = cleanup_statuses.empty()
+                    ? std::string("empty write results")
+                    : cleanup_statuses[0].message();
+            }
+        }
+        if (cleanup_err.has_value()) {
+            if (prev_scoped.has_value()) {
+                std::vector<zvec::Doc> restore{*prev_scoped};
+                (void)coll_->Upsert(restore);
+            } else {
+                auto undo = coll_->Delete(std::vector<std::string>{encoded_pk});
+                const bool undo_ok = undo.has_value() && !undo.value().empty() &&
+                    (undo.value()[0].ok() ||
+                     undo.value()[0].code() == zvec::StatusCode::NOT_FOUND);
+                if (!undo_ok && prev_bare.has_value()) {
+                    const auto bare_tenant = prev_bare->get<std::string>("tenant_id");
+                    const auto bare_vec = prev_bare->get<std::vector<float>>(kVecField);
+                    if ((!bare_tenant.has_value() || *bare_tenant == tenant_id) &&
+                        bare_vec.has_value() &&
+                        static_cast<int>(bare_vec->size()) == dim_) {
+                        zvec::Doc fallback_doc;
+                        fallback_doc.set_pk(encoded_pk);
+                        fallback_doc.set<std::string>("tenant_id", std::string(tenant_id));
+                        fallback_doc.set<std::vector<float>>(kVecField, *bare_vec);
+                        std::vector<zvec::Doc> restore_bare{std::move(fallback_doc)};
+                        (void)coll_->Upsert(restore_bare);
+                    }
+                }
+            }
+            throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " + *cleanup_err);
+        }
     }
 
     if (tx_guard.has_value()) {

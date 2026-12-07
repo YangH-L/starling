@@ -1084,3 +1084,193 @@ TEST(MigrationRunner, ShelfBystanderRetainedAcrossUpgradeAndKitchenNegativeContr
     }
     fs::remove_all(tmp_dir);
 }
+
+TEST(MigrationRunner, UnifiedWitnessSceneSilentBystanderCloseOnShelfAndDepartedOneEventParticipant) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() /
+        ("starling-mig-r8-scene-" + std::to_string(::getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+
+    auto downgrade_to_v41 = [](starling::persistence::Connection& conn) {
+        conn.exec(
+            "DROP TABLE IF EXISTS holder_read_cutoffs;"
+            "DROP TABLE IF EXISTS commitment_transitions;"
+            "DROP TABLE IF EXISTS source_unit_backfill_unresolved;"
+            "DROP TABLE IF EXISTS zvec_vectors;"
+            "ALTER TABLE shared_source_events DROP COLUMN resolved_audience_json;"
+            "ALTER TABLE shared_source_events DROP COLUMN receipt_version;"
+            "ALTER TABLE shared_source_events DROP COLUMN request_sha256;"
+            "ALTER TABLE statements DROP COLUMN audience_authoritative;"
+            "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;"
+            "ALTER TABLE commitment_triggers DROP COLUMN fired_at;"
+            "DELETE FROM schema_migrations WHERE version >= 42;");
+    };
+
+    // 1. New P2 #5: Silent initial bystander (initial_present=["Bo"], Ann enters room, Ann places box on shelf)
+    //    retains ALL 4 presence rows across frozen v41 AND upgraded v44!
+    {
+        const fs::path db_path = tmp_dir / "silent_bystander.db";
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(db_path);
+            auto& conn = rw->connection();
+            conn.exec(
+                "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+                "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+                "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+                "('eng-sb-ent','default','user_provided','store','standard','public','sb1','facade','1','1',0,'[]',1,'hsb1','keep','2026-06-01T00:00:00Z'),"
+                "('eng-sb-put','default','user_provided','store','standard','public','sb2','facade','1','1',0,'[]',1,'hsb2','keep','2026-06-01T00:00:00Z');"
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+                "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+                "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+                "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+                "('ev-sb-ent','default','cog','first_person','cognizer','Ann','enter','entity','room','hsbe1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:01Z',0.5,'{}',0.0,'2026-06-01T00:00:01Z','user_input','[{\"engram_id\":\"eng-sb-ent\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:01Z','2026-06-01T00:00:01Z'),"
+                "('ev-sb-put','default','cog','first_person','cognizer','Ann','place','entity','box','hsbp1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z','user_input','[{\"engram_id\":\"eng-sb-put\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z');"
+                "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+                "('ev-sb-ent','default',1,'room','[\"Ann\"]','enter'),"
+                "('ev-sb-put','default',2,'shelf','[\"Ann\"]','place');");
+            starling::cognizer::PerceptionReconstructor(conn, *rw).reconstruct_strict("default", {"Bo"});
+            EXPECT_EQ(count_rows(conn.raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 4);
+            downgrade_to_v41(conn);
+            rw->close();
+        }
+        {
+            auto ro = starling::persistence::SqliteAdapter::open_read_only(
+                db_path, starling::persistence::ReadOnlyFreeze::Frozen);
+            starling::cognizer::KnowledgeFrontier frontier(*ro);
+            const auto vis = frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z");
+            EXPECT_TRUE(vis.contains("eng-sb-ent"));
+            EXPECT_TRUE(vis.contains("eng-sb-put"));
+            ro->close();
+        }
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(db_path);
+            EXPECT_EQ(count_rows(rw->connection().raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 4);
+            EXPECT_EQ(count_rows(rw->connection().raw(),
+                "SELECT COUNT(*) FROM cognizer_presence_log WHERE witness_provenance='authoritative'"), 4);
+            starling::cognizer::KnowledgeFrontier frontier(*rw);
+            const auto vis = frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z");
+            EXPECT_TRUE(vis.contains("eng-sb-ent"));
+            EXPECT_TRUE(vis.contains("eng-sb-put"));
+            rw->close();
+        }
+    }
+
+    // 2. New P2 #6: Ann & Bo enter room, Ann closes box with location="shelf" ->
+    //    retains ALL 4 presence rows across frozen v41 AND upgraded v44!
+    {
+        const fs::path db_path = tmp_dir / "close_on_shelf.db";
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(db_path);
+            auto& conn = rw->connection();
+            conn.exec(
+                "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+                "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+                "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+                "('eng-cs-ent','default','user_provided','store','standard','public','cs1','facade','1','1',0,'[]',1,'hcs1','keep','2026-06-01T00:00:00Z'),"
+                "('eng-cs-cls','default','user_provided','store','standard','public','cs2','facade','1','1',0,'[]',1,'hcs2','keep','2026-06-01T00:00:00Z');"
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+                "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+                "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+                "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+                "('ev-cs-ent','default','cog','first_person','cognizer','Ann','enter','entity','room','hcse1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:01Z',0.5,'{}',0.0,'2026-06-01T00:00:01Z','user_input','[{\"engram_id\":\"eng-cs-ent\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:01Z','2026-06-01T00:00:01Z'),"
+                "('ev-cs-cls','default','cog','first_person','cognizer','Ann','close','entity','box','hcsc1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z','user_input','[{\"engram_id\":\"eng-cs-cls\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z');"
+                "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+                "('ev-cs-ent','default',1,'room','[\"Ann\",\"Bo\"]','enter'),"
+                "('ev-cs-cls','default',2,'shelf','[\"Ann\"]','close');");
+            starling::cognizer::PerceptionReconstructor(conn, *rw).reconstruct_strict("default", {});
+            EXPECT_EQ(count_rows(conn.raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 4);
+            downgrade_to_v41(conn);
+            rw->close();
+        }
+        {
+            auto ro = starling::persistence::SqliteAdapter::open_read_only(
+                db_path, starling::persistence::ReadOnlyFreeze::Frozen);
+            starling::cognizer::KnowledgeFrontier frontier(*ro);
+            const auto vis = frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z");
+            EXPECT_TRUE(vis.contains("eng-cs-ent"));
+            EXPECT_TRUE(vis.contains("eng-cs-cls"));
+            ro->close();
+        }
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(db_path);
+            EXPECT_EQ(count_rows(rw->connection().raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 4);
+            EXPECT_EQ(count_rows(rw->connection().raw(),
+                "SELECT COUNT(*) FROM cognizer_presence_log WHERE witness_provenance='authoritative'"), 4);
+            starling::cognizer::KnowledgeFrontier frontier(*rw);
+            const auto vis = frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z");
+            EXPECT_TRUE(vis.contains("eng-cs-ent"));
+            EXPECT_TRUE(vis.contains("eng-cs-cls"));
+            rw->close();
+        }
+    }
+
+    // 3. New P2 #7: Departed one-event participant (Bo leaves, participates in shelf placement, Cy enters) ->
+    //    rejects stale Bo-on-Cy-entry witness row in BOTH frozen v41 AND upgraded v44!
+    {
+        const fs::path db_path = tmp_dir / "departed_participant.db";
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(db_path);
+            auto& conn = rw->connection();
+            conn.exec(
+                "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+                "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+                "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+                "('eng-dp-ent','default','user_provided','store','standard','public','dp1','facade','1','1',0,'[]',1,'hdp1','keep','2026-06-01T00:00:00Z'),"
+                "('eng-dp-lv','default','user_provided','store','standard','public','dp2','facade','1','1',0,'[]',1,'hdp2','keep','2026-06-01T00:00:00Z'),"
+                "('eng-dp-put','default','user_provided','store','standard','public','dp3','facade','1','1',0,'[]',1,'hdp3','keep','2026-06-01T00:00:00Z'),"
+                "('eng-dp-cy','default','user_provided','store','standard','public','dp4','facade','1','1',0,'[]',1,'hdp4','keep','2026-06-01T00:00:00Z');"
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+                "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+                "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+                "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+                "('ev-dp-ent','default','cog','first_person','cognizer','Bo','enter','entity','room','hdpe1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:01Z',0.5,'{}',0.0,'2026-06-01T00:00:01Z','user_input','[{\"engram_id\":\"eng-dp-ent\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:01Z','2026-06-01T00:00:01Z'),"
+                "('ev-dp-lv','default','cog','first_person','cognizer','Bo','leave','entity','room','hdpl1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z','user_input','[{\"engram_id\":\"eng-dp-lv\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z'),"
+                "('ev-dp-put','default','cog','first_person','cognizer','Bo','place','entity','box','hdpp1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:03Z',0.5,'{}',0.0,'2026-06-01T00:00:03Z','user_input','[{\"engram_id\":\"eng-dp-put\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:03Z','2026-06-01T00:00:03Z'),"
+                "('ev-dp-cy','default','cog','first_person','cognizer','Cy','enter','entity','room','hdpc1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:04Z',0.5,'{}',0.0,'2026-06-01T00:00:04Z','user_input','[{\"engram_id\":\"eng-dp-cy\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:04Z','2026-06-01T00:00:04Z');"
+                "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+                "('ev-dp-ent','default',1,'room','[\"Bo\"]','enter'),"
+                "('ev-dp-lv','default',2,'room','[\"Bo\"]','leave'),"
+                "('ev-dp-put','default',3,'shelf','[\"Bo\"]','place'),"
+                "('ev-dp-cy','default',4,'room','[\"Cy\"]','enter');");
+            starling::cognizer::PerceptionReconstructor(conn, *rw).reconstruct_strict("default", {});
+            // Inject stale legacy row claiming Bo witnessed Cy's entry after Bo left.
+            conn.exec(
+                "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) VALUES"
+                "('p-dp-stale-bo','default','Bo','eng-dp-cy','2026-06-01T00:00:04Z','default','legacy');");
+            downgrade_to_v41(conn);
+            rw->close();
+        }
+        {
+            auto ro = starling::persistence::SqliteAdapter::open_read_only(
+                db_path, starling::persistence::ReadOnlyFreeze::Frozen);
+            starling::cognizer::KnowledgeFrontier frontier(*ro);
+            const auto vis = frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z");
+            EXPECT_TRUE(vis.contains("eng-dp-put"));
+            EXPECT_FALSE(vis.contains("eng-dp-cy"));
+            ro->close();
+        }
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(db_path);
+            starling::cognizer::KnowledgeFrontier frontier(*rw);
+            const auto vis = frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z");
+            EXPECT_TRUE(vis.contains("eng-dp-put"));
+            EXPECT_FALSE(vis.contains("eng-dp-cy"));
+            EXPECT_EQ(count_rows(rw->connection().raw(),
+                "SELECT COUNT(*) FROM cognizer_presence_log WHERE cognizer_id='Bo' AND engram_id='eng-dp-cy'"), 0);
+            rw->close();
+        }
+    }
+    fs::remove_all(tmp_dir);
+}

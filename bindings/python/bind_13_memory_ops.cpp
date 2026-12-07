@@ -931,14 +931,15 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::vector<std::string>& allowed_holders,
              const std::string& turns_json, const std::string& created_at,
              const std::string& epoch_iso, bool allow_observer_only,
-             const std::string& required_holder, bool advance_holder_cutoff) {
+             const std::string& required_holder, bool advance_holder_cutoff,
+             bool legacy_v1_replay_only) {
               starling::memoryops::SharedSourceEventOutcome r;
               {
                   py::gil_scoped_release release;
                   r = starling::memoryops::retain_shared_source_event(
                       adapter, tenant_id, key, allowed_holders, turns_json,
                       created_at, epoch_iso, allow_observer_only, required_holder,
-                      advance_holder_cutoff);
+                      advance_holder_cutoff, legacy_v1_replay_only);
               }
               return py::dict("outcome"_a = r.outcome,
                               "engram_refs"_a = r.engram_refs,
@@ -956,7 +957,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
           py::arg("epoch_iso") = std::string("2026-01-01T00:00:00Z"),
           py::arg("allow_observer_only") = false,
           py::arg("required_holder") = std::string(),
-          py::arg("advance_holder_cutoff") = false);
+          py::arg("advance_holder_cutoff") = false,
+          py::arg("legacy_v1_replay_only") = false);
 
     m.def("memory_resolve_source_units",
           // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)

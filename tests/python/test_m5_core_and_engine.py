@@ -1048,7 +1048,9 @@ def test_0042_holder_cutoff_and_resolved_audience_across_all_engine_reads(tmp_pa
 
         # Default use_holder_cutoff=False hides future 06-18 / 06-20 entries at as_of=06-05.
         assert eng.resolve_source_units([cid], holder="bob", as_of=early)["units"][cid] == "missing"
-        assert eng.plan_query("lighthouse espresso", holder="bob", as_of=early, filter_source_by_tau=False)["source_results"] == []
+        pq_early = eng.plan_query("lighthouse espresso", holder="bob", as_of=early, filter_source_by_tau=False)
+        assert pq_early["source_results"] == []
+        assert pq_early["receipt"]["has_future_visible_sources"] is True
         assert "cutoff espresso" not in eng.working_set("alice", goal="espresso", holder="bob", as_of=early)["render"]
         assert eng.nested_beliefs("alice", holder="bob", as_of=early) == []
         assert eng.commitments(holder="alice", about="cutoff", as_of=early) == []
@@ -1057,7 +1059,42 @@ def test_0042_holder_cutoff_and_resolved_audience_across_all_engine_reads(tmp_pa
         assert eng.resolve_source_units([cid], holder="bob", as_of=early, use_holder_cutoff=True)["units"][cid]["text"] == "Cutoff group lighthouse signal"
         pq_on = eng.plan_query("lighthouse signal", holder="bob", as_of=early, filter_source_by_tau=False, use_holder_cutoff=True)
         assert pq_on["source_results"]
+        assert pq_on["receipt"]["has_future_visible_sources"] is False
         assert "deliver cutoff milestone" in eng.working_set("bob", goal="espresso", holder="alice", as_of=early, strict_holder_scope=True, use_holder_cutoff=True)["render"]
+
+        # legacy_v1_replay_only rejects missing key & fresh v2 receipt, and accepts downgraded v1 receipt.
+        v1_turns = [{
+            "speaker": "alice",
+            "text": "Cutoff group lighthouse signal",
+            "session_id": "s-cut",
+            "turn_index": 0,
+            "audience": ["group:squad"],
+            "provenance": "source_time",
+            "turn_id": None,
+            "observed_at": "2026-06-20T00:00:00Z",
+        }]
+        with pytest.raises(_core.EventConflict):
+            eng.retain_source_turns(
+                "missing-v1-key", v1_turns, ["alice", "bob"],
+                required_holder="alice", legacy_v1_replay_only=True,
+            )
+        with pytest.raises(_core.EventConflict):
+            eng.retain_source_turns(
+                "cut-key", v1_turns, ["alice", "bob"],
+                required_holder="alice", legacy_v1_replay_only=True,
+            )
+        with sqlite3.connect(eng._db_path) as conn:
+            conn.execute(
+                "UPDATE shared_source_events SET receipt_version=1, request_sha256='' "
+                "WHERE event_key='cut-key'"
+            )
+            conn.commit()
+        v1_ok = eng.retain_source_turns(
+            "cut-key", v1_turns, ["alice", "bob"],
+            required_holder="alice", legacy_v1_replay_only=True,
+        )
+        assert v1_ok["outcome"] == "idempotent"
+        assert v1_ok["resolved_audience"] == ["alice", "bob"]
         assert len(eng.nested_beliefs("alice", holder="bob", as_of=early, use_holder_cutoff=True)) == 1
         assert len(eng.commitments(holder="alice", about="cutoff", as_of=early, use_holder_cutoff=True)) == 1
     finally:

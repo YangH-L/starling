@@ -347,7 +347,9 @@ CommonGroundHistoricalState resolve_state_as_of(
                 "  AND starling_ts_key(?3) IS NOT NULL "
                 "  AND starling_ts_key(occurred_at) IS NOT NULL "
                 "  AND starling_ts_key(occurred_at) <= starling_ts_key(?3) "
-                "ORDER BY starling_ts_key(occurred_at) ASC, rowid ASC",
+                "ORDER BY starling_ts_key(occurred_at) ASC, "
+                "  CASE WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' THEN 0 ELSE 1 END ASC, "
+                "  rowid ASC",
                 -1, &acts_raw, nullptr) == SQLITE_OK) {
             StmtHandle acts_h(acts_raw);
             bind_sv(acts_h.get(), 1, tenant_id);
@@ -431,7 +433,9 @@ CommonGroundHistoricalState resolve_state_as_of(
                             db,
                             "SELECT act FROM grounding_acts "
                             "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
-                            "ORDER BY starling_ts_key(occurred_at) DESC, rowid DESC LIMIT 1",
+                            "ORDER BY starling_ts_key(occurred_at) DESC, "
+                            "  CASE WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' THEN 0 ELSE 1 END DESC, "
+                            "  rowid DESC LIMIT 1",
                             -1, &latest_raw, nullptr) == SQLITE_OK) {
                         StmtHandle latest_h(latest_raw);
                         bind_sv(latest_h.get(), 1, tenant_id);
@@ -456,7 +460,9 @@ CommonGroundHistoricalState resolve_state_as_of(
                     "  AND starling_ts_key(?3) IS NOT NULL "
                     "  AND starling_ts_key(occurred_at) IS NOT NULL "
                     "  AND starling_ts_key(occurred_at) > starling_ts_key(?3) "
-                    "ORDER BY starling_ts_key(occurred_at) ASC, rowid ASC LIMIT 1",
+                    "ORDER BY starling_ts_key(occurred_at) ASC, "
+                    "  CASE WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' THEN 0 ELSE 1 END ASC, "
+                    "  rowid ASC LIMIT 1",
                     -1, &fut_raw, nullptr) == SQLITE_OK) {
                 StmtHandle fut_h(fut_raw);
                 bind_sv(fut_h.get(), 1, tenant_id);
@@ -485,6 +491,9 @@ CommonGroundHistoricalState resolve_state_as_of(
                         if (!grounded_at.empty() && ts_le_as_of(grounded_at, as_of_iso8601)) {
                             return CommonGroundHistoricalState{"grounded", false};
                         }
+                        if (!grounded_at.empty() && ts_gt_as_of(grounded_at, as_of_iso8601)) {
+                            return CommonGroundHistoricalState{"asserted_unack", false};
+                        }
                         if (first_future_act == "repair" || first_future_act == "withdraw" ||
                             first_future_act == "timeout") {
                             return CommonGroundHistoricalState{"asserted_unack", false};
@@ -502,8 +511,8 @@ CommonGroundHistoricalState resolve_state_as_of(
     if (!expired_at.empty() && !ts_gt_as_of(expired_at, as_of_iso8601)) {
         return CommonGroundHistoricalState{"expired", false};
     }
-    if (cur_status == "grounded" && !ts_le_as_of(grounded_at, as_of_iso8601)) {
-        return CommonGroundHistoricalState{"", false};
+    if (cur_status == "grounded" && !grounded_at.empty() && !ts_le_as_of(grounded_at, as_of_iso8601)) {
+        return CommonGroundHistoricalState{"asserted_unack", false};
     }
     if (cur_status == "suspected_diverge" &&
         grounded_at.empty() &&

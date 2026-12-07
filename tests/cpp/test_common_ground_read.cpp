@@ -552,3 +552,54 @@ TEST(CommonGroundRead, LiveReadMatchesChronologicalReplayAndKeepsMaterializedLeg
         EXPECT_TRUE(v_explicit.grounded.empty());
     }
 }
+
+TEST(CommonGroundRead, ReassertSameStatementOnMaterializedLegacyContainerPreservesDay2BeforeAndAfterRebuild) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    seed_stmt(db, "s-same-sched", "harbor_ferry_schedule", R"(["alice","bob"])",
+              /*audience_authoritative=*/1);
+    ASSERT_EQ(sqlite3_exec(db,
+        "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,"
+        "content_json,version,created_at,updated_at) VALUES("
+        "'c-reassert-leg','default','common_ground','alice::bob','{}',"
+        "'{\"grounded\":[\"s-same-sched\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+        "1,'2026-06-02T00:00:00Z','2026-06-02T00:00:00Z');",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    // Day-5 reassertion of the EXACT SAME statement_id into common_ground.
+    starling::tom::CommonGroundWriter writer(*adapter);
+    (void)writer.assert_(conn, "default", "s-same-sched", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+
+    CommonGroundContainer cg(*adapter);
+
+    // BEFORE rebuild: day 2 stays grounded (not asserted_unack), day 5 is asserted_unack (not grounded).
+    const auto pre_d2 = cg.read(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+    ASSERT_EQ(pre_d2.grounded.size(), 1u);
+    EXPECT_NE(pre_d2.grounded[0].find("harbor_ferry_schedule"), std::string::npos);
+    EXPECT_TRUE(pre_d2.asserted_unack.empty());
+
+    const auto pre_d5 = cg.read(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+    EXPECT_TRUE(pre_d5.grounded.empty());
+    ASSERT_EQ(pre_d5.asserted_unack.size(), 1u);
+    EXPECT_NE(pre_d5.asserted_unack[0].find("harbor_ferry_schedule"), std::string::npos);
+
+    // AFTER rebuild: legacy_materialized preserves day-2 grounded across rebuilds while day 5 stays asserted_unack!
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+    const auto post_d2 = cg.read(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+    ASSERT_EQ(post_d2.grounded.size(), 1u);
+    EXPECT_NE(post_d2.grounded[0].find("harbor_ferry_schedule"), std::string::npos);
+    EXPECT_TRUE(post_d2.asserted_unack.empty());
+
+    const auto post_d5 = cg.read(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+    EXPECT_TRUE(post_d5.grounded.empty());
+    ASSERT_EQ(post_d5.asserted_unack.size(), 1u);
+    EXPECT_NE(post_d5.asserted_unack[0].find("harbor_ferry_schedule"), std::string::npos);
+
+    // Second rebuild on day 6 still retains day-2 legacy_materialized history.
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-06T00:00:00Z");
+    const auto post2_d2 = cg.read(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+    ASSERT_EQ(post2_d2.grounded.size(), 1u);
+    EXPECT_NE(post2_d2.grounded[0].find("harbor_ferry_schedule"), std::string::npos);
+    EXPECT_TRUE(post2_d2.asserted_unack.empty());
+}

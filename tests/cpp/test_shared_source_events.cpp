@@ -1816,4 +1816,144 @@ TEST(SharedSourceEvents, LegacySupersetGroupRejectedAndSameTurnTextDisambiguated
     }
 }
 
+TEST(SharedSourceEvents, PreMigrationDistinctSecondBackdateBoRejoinAndLegacyV1ReplayOnly) {
+    // 1. P2-1: Pre-migration distinct-second backdated di in group:team is accepted via
+    //    bus_events wall-clock receipt timestamp; post-upgrade Bo leave June 7 + rejoin June 8
+    //    does NOT inflate max_comm_rec_key for a June 3 turn; pre-existing group:all stays rejected!
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        cognizer::KnowledgeFrontier frontier(*adapter);
+        frontier.record_group_membership(kTenant, "ann", "all", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "bo", "all", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "di", "all", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "ann", "team", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "bo", "team", "2026-06-01T00:00:00Z", conn);
+
+        const Json orig_turns = Json::array({
+            make_turn("ann", "june3 team brief", "s-p21-r8", 0, {"ann", "bo"},
+                      "2026-06-03T00:00:00Z", "source_time"),
+        });
+        const Json sha_doc = {
+            {"allow_observer_only", false},
+            {"created_at", "2026-06-03T00:00:00Z"},
+            {"epoch_iso", kEpoch},
+            {"turns", orig_turns},
+        };
+        const std::string leg_sha = crypto::sha256_hex(sha_doc.dump());
+        const auto init = retain_shared_source_event(
+            *adapter, kTenant, "k-p21-premig", {"ann", "bo", "di"}, orig_turns.dump(),
+            "2026-06-03T00:00:00Z", kEpoch, false, "ann");
+        ASSERT_EQ(init.outcome, "accepted");
+        ASSERT_EQ(init.engram_refs.size(), 1U);
+
+        // Pin deterministic wall-clock timeline BEFORE v43 migration:
+        //   10:00:00.100Z : initial group:all={ann,bo,di} and group:team={ann,bo} recorded
+        //   10:00:00Z     : evidence.appended wall-clock commit (upper bound 10:00:00.999999999Z)
+        //   10:00:01.200Z : di backdated into group:team (distinct later second BEFORE v43)
+        //   10:00:05.000Z : v43 migration applied
+        //   10:00:08.000Z : Bo leaves June 7 & rejoins June 8 (after di was backdated!)
+        conn.exec(
+            "UPDATE cognizer_group_membership SET recorded_at='2026-06-03T10:00:00.100000000Z' "
+            "WHERE tenant_id='default';"
+            "UPDATE shared_source_events SET receipt_version=1, resolved_audience_json='', "
+            "request_sha256='', payload_sha256='" + leg_sha + "' "
+            "WHERE tenant_id='default' AND event_key='k-p21-premig';"
+            "UPDATE schema_migrations SET applied_at='2026-06-03T10:00:05.000000000Z' WHERE version=43;");
+        {
+            persistence::Stmt bu(
+                conn.raw(),
+                "UPDATE bus_events SET created_at='2026-06-03T10:00:00Z' "
+                "WHERE tenant_id='default' AND event_type='evidence.appended' AND primary_id=?1");
+            bu.bind(init.engram_refs[0]);
+            bu.step_done();
+        }
+        frontier.record_group_membership(kTenant, "di", "team", "2026-06-01T00:00:00Z", conn);
+        conn.exec(
+            "UPDATE cognizer_group_membership SET recorded_at='2026-06-03T10:00:01.200000000Z' "
+            "WHERE tenant_id='default' AND group_id='team' AND cognizer_id='di';");
+
+        // Pre-migration distinct-second backdated di in group:team is accepted!
+        const std::string replay_team = Json::array({
+            make_turn("ann", "june3 team brief", "s-p21-r8", 0, {"group:team"},
+                      "2026-06-03T00:00:00Z", "source_time"),
+        }).dump();
+        const auto ok_premig = retain_shared_source_event(
+            *adapter, kTenant, "k-p21-premig", {"ann", "bo", "di"}, replay_team,
+            "2026-06-03T00:00:00Z", kEpoch, false, "ann");
+        EXPECT_EQ(ok_premig.outcome, "idempotent");
+        EXPECT_EQ(ok_premig.resolved_audience, (std::vector<std::string>{"ann", "bo"}));
+
+        // Pre-existing group:all (same wall-clock second before receipt commit) stays rejected!
+        const std::string replay_all = Json::array({
+            make_turn("ann", "june3 team brief", "s-p21-r8", 0, {"group:all"},
+                      "2026-06-03T00:00:00Z", "source_time"),
+        }).dump();
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-p21-premig", {"ann", "bo", "di"}, replay_all,
+                         "2026-06-03T00:00:00Z", kEpoch, false, "ann"),
+                     EventConflict);
+
+        // Post-upgrade Bo leaves June 7 and rejoins June 8 AFTER di was backdated:
+        // June 8 rejoin does NOT cover June 3 so max_comm_rec_key stays at 10:00:00.100Z!
+        conn.exec(
+            "UPDATE cognizer_group_membership SET left_at='2026-06-07T00:00:00Z' "
+            "WHERE tenant_id='default' AND group_id='team' AND cognizer_id='bo' "
+            "  AND joined_at='2026-06-01T00:00:00Z';");
+        frontier.record_group_membership(kTenant, "bo", "team", "2026-06-08T00:00:00Z", conn);
+        conn.exec(
+            "UPDATE cognizer_group_membership SET recorded_at='2026-06-03T10:00:08.000000000Z' "
+            "WHERE tenant_id='default' AND group_id='team' AND cognizer_id='bo' "
+            "  AND joined_at='2026-06-08T00:00:00Z';");
+
+        const auto ok_after_rejoin = retain_shared_source_event(
+            *adapter, kTenant, "k-p21-premig", {"ann", "bo", "di"}, replay_team,
+            "2026-06-03T00:00:00Z", kEpoch, false, "ann");
+        EXPECT_EQ(ok_after_rejoin.outcome, "idempotent");
+        EXPECT_EQ(ok_after_rejoin.resolved_audience, (std::vector<std::string>{"ann", "bo"}));
+    }
+
+    // 2. legacy_v1_replay_only=true: matches v1 receipt, rejects missing key (no write),
+    //    and rejects fresh v2 receipt even on identical payload!
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        const std::string turns = Json::array({
+            make_turn("alice", "v1 replay gate check", "s-v1-gate", 0, {"alice"},
+                      "2026-06-10T00:00:00Z", "source_time"),
+        }).dump();
+
+        // Missing key -> EventConflict and zero rows inserted.
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-missing-v1", {"alice"}, turns,
+                         "2026-06-10T00:00:00Z", kEpoch, false, "alice", false,
+                         /*legacy_v1_replay_only=*/true),
+                     EventConflict);
+        EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM shared_source_events WHERE event_key='k-missing-v1'"), 0);
+
+        // Fresh v2 receipt -> legacy_v1_replay_only rejects with EventConflict.
+        const auto fresh_v2 = retain_shared_source_event(
+            *adapter, kTenant, "k-fresh-v2", {"alice"}, turns,
+            "2026-06-10T00:00:00Z", kEpoch, false, "alice", false,
+            /*legacy_v1_replay_only=*/false);
+        ASSERT_EQ(fresh_v2.outcome, "accepted");
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-fresh-v2", {"alice"}, turns,
+                         "2026-06-10T00:00:00Z", kEpoch, false, "alice", false,
+                         /*legacy_v1_replay_only=*/true),
+                     EventConflict);
+
+        // Downgrade receipt to legacy v1 (receipt_version=1, request_sha256='') -> succeeds idempotently!
+        conn.exec(
+            "UPDATE shared_source_events SET receipt_version=1, request_sha256='' "
+            "WHERE tenant_id='default' AND event_key='k-fresh-v2';");
+        const auto ok_v1 = retain_shared_source_event(
+            *adapter, kTenant, "k-fresh-v2", {"alice"}, turns,
+            "2026-06-10T00:00:00Z", kEpoch, false, "alice", false,
+            /*legacy_v1_replay_only=*/true);
+        EXPECT_EQ(ok_v1.outcome, "idempotent");
+        EXPECT_EQ(ok_v1.resolved_audience, (std::vector<std::string>{"alice"}));
+    }
+}
+
 }  // namespace starling::memoryops

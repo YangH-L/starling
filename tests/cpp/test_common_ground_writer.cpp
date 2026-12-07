@@ -515,3 +515,94 @@ TEST(CommonGroundWriter, LegacyGroundedAfterEarlierRepairPromotesBeforeAndAfterR
     ASSERT_EQ(d3_after.size(), 1u);
     EXPECT_EQ(d3_after[0].status, "grounded");
 }
+
+TEST(CommonGroundWriter, LegacyRepairAtExactGroundedAtAndPreActsRowBetweenCreatedAndGrounded) {
+    // 1. New P2 #2: Legacy row repaired at exact grounded_at timestamp stays suspected_diverge
+    //    at day 3 BOTH before AND after day-5 reaffirmation (synthetic backfilled ack sorts first!).
+    {
+        auto adapter = open_fresh();
+        auto& conn = adapter->connection();
+        CommonGroundWriter writer(*adapter);
+        ASSERT_EQ(sqlite3_exec(
+            conn.raw(),
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+            "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "salience,affect_json,activation,last_accessed,provenance,perceived_by_json,audience_authoritative,"
+            "created_at,updated_at) VALUES"
+            "('stmt-same-ts','default','alice','first_person','cognizer','bob','knows','str','x','h-stmt-same-ts',"
+            "'v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input',"
+            "'[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+            "INSERT INTO common_ground("
+            "id,tenant_id,statement_id,status,parties_json,grounded_at,created_at,updated_at) VALUES"
+            "('cg-same-ts','default','stmt-same-ts','suspected_diverge','[\"alice\",\"bob\"]',"
+            "'2026-06-02T00:00:00Z','2026-06-01T00:00:00Z','2026-06-02T00:00:00Z');"
+            "INSERT INTO grounding_acts("
+            "id,tenant_id,common_ground_id,statement_id,act,actor_cognizer_id,occurred_at) VALUES"
+            "('ga-st-d1','default','cg-same-ts','stmt-same-ts','assert','','2026-06-01T00:00:00Z'),"
+            "('ga-st-d2','default','cg-same-ts','stmt-same-ts','repair','bob','2026-06-02T00:00:00Z');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+
+        const auto d3_before = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-03T00:00:00Z");
+        ASSERT_EQ(d3_before.size(), 1u);
+        EXPECT_EQ(d3_before[0].status, "suspected_diverge");
+
+        writer.acknowledge(conn, "cg-same-ts", "bob", "2026-06-05T00:00:00Z");
+
+        const auto d3_after = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-03T00:00:00Z");
+        ASSERT_EQ(d3_after.size(), 1u);
+        EXPECT_EQ(d3_after[0].status, "suspected_diverge");
+
+        const auto d5_after = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-05T00:00:00Z");
+        ASSERT_EQ(d5_after.size(), 1u);
+        EXPECT_EQ(d5_after[0].status, "grounded");
+    }
+
+    // 2. New P2 #3: Pre-acts grounded row (created_at=D1, grounded_at=D2, 0 acts) returns
+    //    asserted_unack at D1.5 BOTH before AND after day-5 reaffirmation or future expire/unground!
+    {
+        auto adapter = open_fresh();
+        auto& conn = adapter->connection();
+        CommonGroundWriter writer(*adapter);
+        ASSERT_EQ(sqlite3_exec(
+            conn.raw(),
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+            "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "salience,affect_json,activation,last_accessed,provenance,perceived_by_json,audience_authoritative,"
+            "created_at,updated_at) VALUES"
+            "('stmt-pre-ack','default','alice','first_person','cognizer','bob','knows','str','x','h-stmt-pre-ack',"
+            "'v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input',"
+            "'[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('stmt-pre-exp','default','alice','first_person','cognizer','bob','knows','str','y','h-stmt-pre-exp',"
+            "'v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input',"
+            "'[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+            "INSERT INTO common_ground("
+            "id,tenant_id,statement_id,status,parties_json,grounded_at,created_at,updated_at) VALUES"
+            "('cg-pre-ack','default','stmt-pre-ack','grounded','[\"alice\",\"bob\"]',"
+            "'2026-06-02T00:00:00Z','2026-06-01T00:00:00Z','2026-06-02T00:00:00Z'),"
+            "('cg-pre-exp','default','stmt-pre-exp','grounded','[\"alice\",\"bob\"]',"
+            "'2026-06-02T00:00:00Z','2026-06-01T00:00:00Z','2026-06-02T00:00:00Z');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+
+        auto status_of = [&](const std::string& ts, const std::string& cg_id) -> std::string {
+            for (const auto& row : common_ground::query(*adapter, "alice", "bob", "default", ts)) {
+                if (row.id == cg_id) return row.status;
+            }
+            return "";
+        };
+
+        EXPECT_EQ(status_of("2026-06-01T12:00:00Z", "cg-pre-ack"), "asserted_unack");
+        EXPECT_EQ(status_of("2026-06-02T12:00:00Z", "cg-pre-ack"), "grounded");
+        EXPECT_EQ(status_of("2026-06-01T12:00:00Z", "cg-pre-exp"), "asserted_unack");
+
+        writer.acknowledge(conn, "cg-pre-ack", "bob", "2026-06-05T00:00:00Z");
+        writer.expire_ground(conn, "cg-pre-exp", "policy", "2026-06-05T00:00:00Z");
+
+        EXPECT_EQ(status_of("2026-06-01T12:00:00Z", "cg-pre-ack"), "asserted_unack");
+        EXPECT_EQ(status_of("2026-06-02T12:00:00Z", "cg-pre-ack"), "grounded");
+        EXPECT_EQ(status_of("2026-06-01T12:00:00Z", "cg-pre-exp"), "asserted_unack");
+        EXPECT_EQ(status_of("2026-06-02T12:00:00Z", "cg-pre-exp"), "grounded");
+        EXPECT_EQ(status_of("2026-06-05T00:00:00Z", "cg-pre-exp"), "");
+    }
+}

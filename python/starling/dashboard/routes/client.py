@@ -217,6 +217,7 @@ class _RetainSourceTurnsArgs(_Body):
     epoch: str = "2026-01-01T00:00:00Z"
     allow_observer_only: bool = False
     advance_holder_cutoff: bool = False
+    legacy_v1_replay_only: bool = False
 
     @field_validator("key", "epoch")
     @classmethod
@@ -427,6 +428,7 @@ def _retain_source_turns(engine, holder: str, args: _RetainSourceTurnsArgs):
         allow_observer_only=args.allow_observer_only,
         required_holder=holder,
         advance_holder_cutoff=args.advance_holder_cutoff,
+        legacy_v1_replay_only=args.legacy_v1_replay_only,
     )
 
 

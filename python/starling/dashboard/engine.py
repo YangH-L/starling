@@ -1183,7 +1183,8 @@ class DashboardEngine:
                             created_at=None, epoch: str = "2026-01-01T00:00:00Z",
                             allow_observer_only: bool = False,
                             required_holder: str | None = None,
-                            advance_holder_cutoff: bool = False) -> dict:
+                            advance_holder_cutoff: bool = False,
+                            legacy_v1_replay_only: bool = False) -> dict:
         """原子幂等写入左脑原文话轮（无需抽取 LLM）。只读引擎 world_read_only。"""
         self._require_writable()
         with self._lock:
@@ -1192,7 +1193,8 @@ class DashboardEngine:
                 created_at=created_at, epoch=epoch,
                 allow_observer_only=allow_observer_only,
                 holder=required_holder,
-                advance_holder_cutoff=advance_holder_cutoff)
+                advance_holder_cutoff=advance_holder_cutoff,
+                legacy_v1_replay_only=legacy_v1_replay_only)
         if out.get("outcome") == "accepted":
             self._notify_commit()
         return out
@@ -1441,6 +1443,7 @@ class DashboardEngine:
                 "source_truncated": getattr(rc, "source_truncated", 0),
                 "source_degraded_reason": getattr(rc, "source_degraded_reason", ""),
                 "frontier_visible_engrams": getattr(rc, "frontier_visible_engrams", 0),
+                "has_future_visible_sources": bool(getattr(rc, "has_future_visible_sources", False)),
                 "evidence_erased_count": rc.evidence_erased_count,
                 "projection_lag_events": rc.projection_lag_events,
                 "degraded_paths": [{"path": d.path, "reason": d.reason,

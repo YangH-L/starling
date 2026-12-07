@@ -972,7 +972,8 @@ SharedSourceEventOutcome retain_shared_source_event(
     std::string_view epoch_iso,
     bool allow_observer_only,
     std::string_view required_holder,
-    bool advance_holder_cutoff) {
+    bool advance_holder_cutoff,
+    bool legacy_v1_replay_only) {
     if (tenant_id.empty() || persistence::detail::has_disallowed_control_bytes(tenant_id)) {
         throw std::invalid_argument("retain_shared_source_event: tenant_id must be nonempty and valid");
     }
@@ -1038,6 +1039,18 @@ SharedSourceEventOutcome retain_shared_source_event(
     // P1 #7: Inspect existing receipt FIRST inside BEGIN IMMEDIATE so legacy (60d6c19c / R1)
     // receipt retries are validated under their original grammar instead of being rejected early.
     const SharedSourceEventRow existing = read_shared_source_event(conn, tenant_id, key);
+    if (legacy_v1_replay_only) {
+        if (!existing.found) {
+            throw EventConflict(
+                "retain_shared_source_event: legacy_v1_replay_only requires an existing v1 receipt (key=" +
+                std::string(key) + ")");
+        }
+        if (existing.receipt_version != 1 || !existing.request_sha256.empty()) {
+            throw EventConflict(
+                "retain_shared_source_event: key already records a v2 payload (key=" +
+                std::string(key) + ")");
+        }
+    }
     const bool strict_v2 = !existing.found || existing.receipt_version >= 2;
 
     std::string norm_created_at;
@@ -1425,6 +1438,37 @@ SharedSourceEventOutcome retain_shared_source_event(
                 v43_applied_key = normalize_audit_ts_key(column_string(ms.raw(), 0));
             }
         }
+        std::optional<std::string> receipt_wall_end_key;
+        if (!engram_refs.empty() &&
+            persistence::detail::table_exists(conn.raw(), "bus_events")) {
+            persistence::Stmt bq(
+                conn.raw(),
+                "SELECT COALESCE(created_at, '') FROM bus_events "
+                "WHERE tenant_id=?1 AND event_type='evidence.appended' AND primary_id=?2");
+            for (const auto& eng : engram_refs) {
+                if (eng.empty()) {
+                    continue;
+                }
+                sqlite3_reset(bq.raw());
+                sqlite3_clear_bindings(bq.raw());
+                bq.bind(tenant_id, eng);
+                while (bq.step_row()) {
+                    const std::string raw_ts = column_string(bq.raw(), 0);
+                    auto ts_key = normalize_audit_ts_key(raw_ts);
+                    if (!ts_key.has_value()) {
+                        continue;
+                    }
+                    if (raw_ts.find('.') == std::string::npos &&
+                        ts_key->size() == 30U &&
+                        ts_key->compare(19U, 11U, ".000000000Z") == 0) {
+                        ts_key->replace(19U, 11U, ".999999999Z");
+                    }
+                    if (!receipt_wall_end_key.has_value() || *ts_key > *receipt_wall_end_key) {
+                        receipt_wall_end_key = std::move(*ts_key);
+                    }
+                }
+            }
+        }
         auto is_compatible_legacy_group_turn = [&](std::size_t idx,
                                                    const std::vector<std::string>& comm_aud) -> bool {
             if (idx >= turn_explicit_members.size() || idx >= turn_group_ids.size() ||
@@ -1452,6 +1496,28 @@ SharedSourceEventOutcome retain_shared_source_event(
                 std::string left_at;
                 std::string recorded_at;
             };
+            auto row_covers_turn = [&](const GroupMembershipRow& row) -> bool {
+                if (!turn_obs_key.has_value()) {
+                    return false;
+                }
+                const auto join_key =
+                    persistence::canonical_utc_timestamp_key(row.joined_at);
+                const auto left_key = row.left_at.empty()
+                    ? std::optional<std::string>{}
+                    : persistence::canonical_utc_timestamp_key(row.left_at);
+                return join_key.has_value() &&
+                       *join_key <= *turn_obs_key &&
+                       (row.left_at.empty() ||
+                        (left_key.has_value() && *left_key > *turn_obs_key));
+            };
+            auto row_joined_le_turn = [&](const GroupMembershipRow& row) -> bool {
+                if (!turn_obs_key.has_value()) {
+                    return false;
+                }
+                const auto join_key =
+                    persistence::canonical_utc_timestamp_key(row.joined_at);
+                return join_key.has_value() && *join_key <= *turn_obs_key;
+            };
             persistence::Stmt mq(
                 conn.raw(),
                 "SELECT cognizer_id, joined_at, COALESCE(left_at, ''), COALESCE(recorded_at, '') "
@@ -1475,39 +1541,75 @@ SharedSourceEventOutcome retain_shared_source_event(
                     });
                 }
                 bool gid_matched_comm = false;
-                std::optional<std::string> max_comm_rec_key;
+                struct MemberRecKeys {
+                    bool has_covering = false;
+                    bool has_joined_le = false;
+                    std::optional<std::string> max_covering;
+                    std::optional<std::string> max_joined_le;
+                    std::optional<std::string> max_any;
+                };
+                std::map<std::string, MemberRecKeys> comm_member_recs;
+                auto fold_max = [](std::optional<std::string>& dst, const std::string& val) {
+                    if (!dst.has_value() || val > *dst) {
+                        dst = val;
+                    }
+                };
                 for (const auto& row : gid_rows) {
                     group_hist_members.insert(row.member);
                     if (comm_set.contains(row.member)) {
                         gid_matched_comm = true;
+                        auto& mrec = comm_member_recs[row.member];
+                        const bool covers = row_covers_turn(row);
+                        const bool joined_le = row_joined_le_turn(row);
+                        if (covers) {
+                            mrec.has_covering = true;
+                        }
+                        if (joined_le) {
+                            mrec.has_joined_le = true;
+                        }
                         const auto rec_key = normalize_audit_ts_key(row.recorded_at);
-                        if (rec_key.has_value() &&
-                            (!max_comm_rec_key.has_value() || *rec_key > *max_comm_rec_key)) {
-                            max_comm_rec_key = *rec_key;
+                        if (rec_key.has_value()) {
+                            fold_max(mrec.max_any, *rec_key);
+                            if (joined_le) {
+                                fold_max(mrec.max_joined_le, *rec_key);
+                            }
+                            if (covers) {
+                                fold_max(mrec.max_covering, *rec_key);
+                            }
                         }
                     }
                 }
                 if (!gid_matched_comm) {
                     return false;
                 }
+                std::optional<std::string> max_comm_rec_key;
+                for (const auto& [member_id, mrec] : comm_member_recs) {
+                    (void)member_id;
+                    const auto& chosen = mrec.has_covering
+                        ? mrec.max_covering
+                        : (mrec.has_joined_le ? mrec.max_joined_le : mrec.max_any);
+                    if (chosen.has_value()) {
+                        fold_max(max_comm_rec_key, *chosen);
+                    }
+                }
                 if (turn_obs_key.has_value()) {
                     for (const auto& row : gid_rows) {
                         if (comm_set.contains(row.member)) {
                             continue;
                         }
-                        const auto join_key =
-                            persistence::canonical_utc_timestamp_key(row.joined_at);
-                        const auto left_key = row.left_at.empty()
-                            ? std::optional<std::string>{}
-                            : persistence::canonical_utc_timestamp_key(row.left_at);
-                        if (join_key.has_value() &&
-                            *join_key <= *turn_obs_key &&
-                            (row.left_at.empty() ||
-                             (left_key.has_value() && *left_key > *turn_obs_key))) {
+                        if (row_covers_turn(row)) {
                             const auto rec_key = normalize_audit_ts_key(row.recorded_at);
-                            if (rec_key.has_value() &&
-                                ((max_comm_rec_key.has_value() && *rec_key <= *max_comm_rec_key) ||
-                                 (v43_applied_key.has_value() && *rec_key <= *v43_applied_key))) {
+                            if (!rec_key.has_value()) {
+                                return false;
+                            }
+                            if (max_comm_rec_key.has_value() && *rec_key <= *max_comm_rec_key) {
+                                return false;
+                            }
+                            const bool after_v43 =
+                                v43_applied_key.has_value() && *rec_key > *v43_applied_key;
+                            const bool after_receipt_wall =
+                                receipt_wall_end_key.has_value() && *rec_key > *receipt_wall_end_key;
+                            if (!after_v43 && !after_receipt_wall) {
                                 return false;
                             }
                         }

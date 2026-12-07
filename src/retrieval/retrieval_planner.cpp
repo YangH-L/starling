@@ -186,6 +186,76 @@ bool statement_active_at(const StatementRow& row, std::string_view as_of) {
     return true;
 }
 
+bool has_future_visible_sources_after(
+    sqlite3* db,
+    std::string_view tenant_id,
+    std::string_view perspective,
+    std::string_view effective_as_of) {
+    if (effective_as_of.empty() || perspective.empty() ||
+        !persistence::detail::table_exists(db, "source_unit_meta") ||
+        !persistence::detail::table_exists(db, "engrams")) {
+        return false;
+    }
+    const bool has_source_docs = persistence::detail::table_exists(db, "source_documents");
+    const bool has_presence_log = persistence::detail::table_exists(db, "cognizer_presence_log");
+    if (!has_source_docs && !has_presence_log) {
+        return false;
+    }
+    const bool has_presence_prov = has_presence_log &&
+        persistence::detail::column_exists(db, "cognizer_presence_log", "witness_provenance");
+
+    std::string link_clause;
+    if (has_source_docs) {
+        link_clause +=
+            "EXISTS (SELECT 1 FROM source_documents sd "
+            "        WHERE sd.tenant_id = m.tenant_id "
+            "          AND sd.engram_ref = m.engram_ref "
+            "          AND sd.holder_id = ?2)";
+    }
+    if (has_presence_log) {
+        if (!link_clause.empty()) {
+            link_clause += " OR ";
+        }
+        link_clause +=
+            "EXISTS (SELECT 1 FROM cognizer_presence_log p "
+            "        WHERE p.tenant_id = m.tenant_id "
+            "          AND p.engram_id = m.engram_ref "
+            "          AND p.cognizer_id = ?2";
+        if (has_presence_prov) {
+            link_clause += " AND COALESCE(p.witness_provenance, 'authoritative') <> 'statement_inferred'";
+        }
+        link_clause += ")";
+    }
+
+    const std::string sql =
+        "SELECT 1 "
+        "FROM source_unit_meta m "
+        "JOIN engrams e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
+        "WHERE m.tenant_id = ?1 "
+        "  AND e.erased_at IS NULL "
+        "  AND e.retention_mode = 'audit_retain' "
+        "  AND e.payload_inline IS NOT NULL "
+        "  AND m.observed_at IS NOT NULL "
+        "  AND m.observed_at <> '' "
+        "  AND starling_ts_key(?3) IS NOT NULL "
+        "  AND ((starling_ts_key(m.observed_at) IS NOT NULL "
+        "        AND starling_ts_key(m.observed_at) > starling_ts_key(?3)) "
+        "       OR (e.created_at IS NOT NULL AND e.created_at <> '' "
+        "           AND starling_ts_key(e.created_at) IS NOT NULL "
+        "           AND starling_ts_key(e.created_at) > starling_ts_key(?3))) "
+        "  AND (" + link_clause + ") "
+        "LIMIT 1";
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtHandle h(raw);
+    bind_sv(h.get(), 1, tenant_id);
+    bind_sv(h.get(), 2, perspective);
+    bind_sv(h.get(), 3, effective_as_of);
+    return sqlite3_step(h.get()) == SQLITE_ROW;
+}
+
 bool has_incompatible_source_vectors(
     sqlite3* db,
     std::string_view tenant_id,
@@ -500,6 +570,10 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         validate_source_lane(*q.source_lane);
         source_visible = get_perspective_visible();
         rc.frontier_visible_engrams = static_cast<std::int64_t>(source_visible.size());
+        if (!effective_as_of.empty()) {
+            rc.has_future_visible_sources = has_future_visible_sources_after(
+                db, q.tenant_id, perspective, effective_as_of);
+        }
     }
     rc.plan_steps.push_back({"mask",
         need_mask ? "frontier visible_engrams=" + std::to_string(visible.size())

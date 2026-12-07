@@ -793,4 +793,52 @@ TEST(WorkingSet, LiveModeChronologicalCgMaterializedLegacyAndFutureFiredAtTrigge
     EXPECT_EQ(d2_out.find("unrelated_draft"), std::string::npos) << d2_out;
 }
 
+TEST(WorkingSet, ReassertSameStatementOnMaterializedLegacyContainerMatchesDirectRead) {
+    auto adapter = persistence::SqliteAdapter::open(":memory:");
+    auto& conn = adapter->connection();
+    embedding::StubEmbeddingAdapter emb(8);
+    vector::SqliteBlobVectorIndex idx;
+    retrieval::SemanticRetriever retriever(*adapter, emb, idx);
+
+    conn.exec(
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "salience,affect_json,activation,last_accessed,provenance,perceived_by_json,audience_authoritative,"
+        "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+        "('s-ws-reassert','default','alice','first_person','cognizer','bob','knows','str','same_ferry_schedule',"
+        "'h-ws-re','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z',"
+        "'user_input','[\"alice\",\"bob\"]',1,'consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+        "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,content_json,version,created_at,updated_at) VALUES"
+        "('c-ws-re','default','common_ground','alice::bob','{}',"
+        "'{\"grounded\":[\"s-ws-reassert\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+        "1,'2026-06-02T00:00:00Z','2026-06-02T00:00:00Z');");
+
+    tom::CommonGroundWriter writer(*adapter);
+    (void)writer.assert_(conn, "default", "s-ws-reassert", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+
+    auto check_both = [&]() {
+        for (bool strict : {false, true}) {
+            WorkingSetParams d2;
+            d2.tenant_id = "default";
+            d2.agent_id = "bob";
+            d2.interlocutor = "alice";
+            d2.as_of = "2026-06-02T00:00:00Z";
+            d2.strict_holder_scope = strict;
+            const std::string out_d2 = build_working_set(*adapter, retriever, d2).render();
+            EXPECT_NE(out_d2.find("same_ferry_schedule"), std::string::npos) << "strict=" << strict;
+
+            WorkingSetParams d5 = d2;
+            d5.as_of = "2026-06-05T00:00:00Z";
+            const std::string out_d5 = build_working_set(*adapter, retriever, d5).render();
+            EXPECT_EQ(out_d5.find("same_ferry_schedule"), std::string::npos) << "strict=" << strict;
+        }
+    };
+
+    check_both();
+    neocortex::CommonGroundContainer cg(*adapter);
+    cg.rebuild(conn, "default", schema::common_ground_ref({"alice", "bob"}), "2026-06-05T00:00:00Z");
+    check_both();
+}
+
 }  // namespace starling::hippocampus

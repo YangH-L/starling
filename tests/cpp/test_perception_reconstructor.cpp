@@ -634,3 +634,30 @@ TEST(PerceptionReconstructor, EqualInstantEventsRespectSeqOrderAndTieBreakQuerie
     EXPECT_EQ(timeline[0].source_event_id, "ev-10");
     EXPECT_EQ(timeline[1].source_event_id, "ev-20");
 }
+
+TEST(PerceptionReconstructor, StrictMultiRoomEnterAndCloseScopePresenceWitnessesToSameRoom) {
+    auto a = open_migrated();
+    const char* T = "t-strict-room-witness";
+    seed_event_engram(*a, T, "mr0", "Bo",  "enter", "kitchen", "", R"(["Bo"])",  1,
+                      "2026-06-01T00:00:01Z", "eng-mr0", "hmr0");
+    seed_event_engram(*a, T, "mr1", "Ann", "enter", "room",    "", R"(["Ann"])", 2,
+                      "2026-06-01T00:00:02Z", "eng-mr1", "hmr1");
+    seed_event_engram(*a, T, "mr2", "Ann", "close", "box", "shelf", R"(["Ann"])", 3,
+                      "2026-06-01T00:00:03Z", "eng-mr2", "hmr2");
+
+    PerceptionReconstructor recon(a->connection(), *a);
+    recon.reconstruct_strict(T, {});
+
+    starling::cognizer::KnowledgeFrontier frontier(*a);
+    const auto bo_vis = frontier.visible_engrams_at(T, "Bo", "2026-06-02T00:00:00Z");
+    EXPECT_TRUE(bo_vis.contains("eng-mr0"));
+    EXPECT_FALSE(bo_vis.contains("eng-mr1"))
+        << "Bo in kitchen must NOT receive a witness row when Ann enters room";
+    EXPECT_FALSE(bo_vis.contains("eng-mr2"))
+        << "Bo in kitchen must NOT receive a witness row when Ann closes box in room";
+
+    const auto ann_vis = frontier.visible_engrams_at(T, "Ann", "2026-06-02T00:00:00Z");
+    EXPECT_FALSE(ann_vis.contains("eng-mr0"));
+    EXPECT_TRUE(ann_vis.contains("eng-mr1"));
+    EXPECT_TRUE(ann_vis.contains("eng-mr2"));
+}

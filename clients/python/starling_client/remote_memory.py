@@ -116,9 +116,11 @@ class RemoteMemory:
                             created_at: str | None = None,
                             epoch: str = "2026-01-01T00:00:00Z",
                             allow_observer_only: bool = False,
-                            advance_holder_cutoff: bool = False) -> SharedSourceResult:
+                            advance_holder_cutoff: bool = False,
+                            legacy_v1_replay_only: bool = False) -> SharedSourceResult:
         """Atomically retain shared-perception source turns under idempotent `key`."""
         advance = _require_bool(advance_holder_cutoff, "advance_holder_cutoff")
+        legacy_v1 = _require_bool(legacy_v1_replay_only, "legacy_v1_replay_only")
         args: dict = {
             "key": key,
             "turns": [dict(turn) for turn in turns],
@@ -129,6 +131,8 @@ class RemoteMemory:
         }
         if advance:
             args["advance_holder_cutoff"] = True
+        if legacy_v1:
+            args["legacy_v1_replay_only"] = True
         raw = self._call("retain_source_turns", **args)
         return SharedSourceResult(
             outcome=str(raw.get("outcome", "")),

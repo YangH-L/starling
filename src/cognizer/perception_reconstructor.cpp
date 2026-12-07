@@ -16,6 +16,7 @@
 #include "starling/persistence/sqlite_helpers.hpp"
 #include <sqlite3.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <set>
@@ -207,8 +208,19 @@ void PerceptionReconstructor::reconstruct_impl(
             record_frontier(frontier.get(), tenant, perceived_set, ev.evidence_json, ev.observed_at, conn_);
             ++position; continue;  // skip presence update and physical witness branch
         } else if (is_presence_change(ev.predicate)) {
-            // Those present at the moment of an enter/leave witnessed it happening.
-            perceived_set = witnesses;
+            // Those present in the same scene at the moment of an enter/leave witnessed it.
+            const std::string actor_room = room_of(evp.empty() ? std::string() : evp[0]);
+            const std::string ev_room = !ev.location.empty()
+                ? ev.location
+                : (!ev.theme.empty()
+                       ? ev.theme
+                       : (is_leave(ev.predicate) ? actor_room : std::string()));
+            for (const auto& w : witnesses) {
+                if (std::ranges::find(evp, w) != evp.end() ||
+                    same_scene(room_of(w), ev_room)) {
+                    perceived_set.insert(w);
+                }
+            }
             if (is_leave(ev.predicate)) {
                 for (const auto& who : evp) { present.erase(who); }   // gone AFTER this
                 // Do NOT clear agent_room on leave — present.erase already drops them
@@ -216,7 +228,9 @@ void PerceptionReconstructor::reconstruct_impl(
             } else {
                 for (const auto& who : evp) {
                     present.insert(who);          // here from now
-                    agent_room[who] = ev.theme;   // ev.theme = the room entered
+                    if (!ev_room.empty()) {
+                        agent_room[who] = ev_room;   // room entered
+                    }
                 }
             }
         } else if (is_content(ev.predicate)) {  // content event (see/look apparent; open/reveal actual)
@@ -249,8 +263,14 @@ void PerceptionReconstructor::reconstruct_impl(
         } else if (is_close(ev.predicate)) {
             // Closing a container hides its contents but conveys no new state to
             // witnesses — write no perception (physical state change only). Present
-            // cognizers still witnessed the act, so the engram is visible to them.
-            perceived_set = witnesses;
+            // cognizers in the same scene still witnessed the act.
+            const std::string ev_room = room_of(evp.empty() ? std::string() : evp[0]);
+            for (const auto& w : witnesses) {
+                if (std::ranges::find(evp, w) != evp.end() ||
+                    same_scene(room_of(w), ev_room)) {
+                    perceived_set.insert(w);
+                }
+            }
         } else if (!ev.location.empty()) {  // physical location event
             // Room-scope: compute the event's room from the actor (first participant).
             const std::string ev_room = room_of(evp.empty() ? std::string() : evp[0]);

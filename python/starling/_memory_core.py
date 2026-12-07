@@ -605,9 +605,11 @@ class MemoryCore:
                             epoch: str = "2026-01-01T00:00:00Z",
                             allow_observer_only: bool = False,
                             holder: Optional[str] = None,
-                            advance_holder_cutoff: bool = False) -> dict:
+                            advance_holder_cutoff: bool = False,
+                            legacy_v1_replay_only: bool = False) -> dict:
         """M5 左脑原子幂等写入，状态机与统一逻辑时钟在 C++ `memoryops::retain_shared_source_event`。"""
         advance = _require_bool(advance_holder_cutoff, "advance_holder_cutoff")
+        legacy_v1 = _require_bool(legacy_v1_replay_only, "legacy_v1_replay_only")
         turns_json = turns if isinstance(turns, str) else json.dumps(list(turns), ensure_ascii=False)
         if created_at is None:
             created_iso = ""
@@ -620,7 +622,8 @@ class MemoryCore:
             turns_json, created_at=created_iso, epoch_iso=epoch,
             allow_observer_only=bool(allow_observer_only),
             required_holder=holder or "",
-            advance_holder_cutoff=advance)
+            advance_holder_cutoff=advance,
+            legacy_v1_replay_only=legacy_v1)
 
     def resolve_source_units(self, content_ids, *, holder: str | None = None, as_of=None,
                              use_holder_cutoff: bool = False) -> dict:

@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -435,7 +436,95 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
     StmtHandle h(raw);
     bind_sv(h.get(), 1, tenant_id);
 
+    struct EpisodicRow {
+        std::string sid;
+        std::string subj;
+        std::string pred_l;
+        std::string act_l;
+        std::string obj;
+        std::string loc;
+        std::vector<std::string> participants;
+        bool is_enter = false;
+        bool is_leave = false;
+        bool is_close = false;
+        bool is_tell = false;
+    };
+    std::vector<EpisodicRow> rows;
+    while (sqlite3_step(h.get()) == SQLITE_ROW) {
+        EpisodicRow row;
+        row.sid = column_text_exact(h.get(), 0);
+        row.subj = column_text_exact(h.get(), 1);
+        row.pred_l = column_text_exact(h.get(), 2);
+        row.act_l = column_text_exact(h.get(), 3);
+        row.obj = column_text_exact(h.get(), 4);
+        row.loc = column_text_exact(h.get(), 5);
+        const std::string participants = column_text_exact(h.get(), 6);
+        const auto parsed =
+            nlohmann::json::parse(participants, nullptr, /*allow_exceptions=*/false);
+        if (parsed.is_array()) {
+            for (const auto& item : parsed) {
+                if (item.is_string() && !item.get_ref<const std::string&>().empty()) {
+                    row.participants.push_back(item.get<std::string>());
+                }
+            }
+        }
+        const std::string_view verb = !row.pred_l.empty() ? std::string_view(row.pred_l)
+                                                          : std::string_view(row.act_l);
+        row.is_enter = is_episodic_enter_action(verb) || is_episodic_enter_action(row.act_l);
+        row.is_leave = is_episodic_leave_action(verb) || is_episodic_leave_action(row.act_l);
+        row.is_close = is_episodic_close_action(verb) || is_episodic_close_action(row.act_l);
+        row.is_tell = is_episodic_tell_action(verb) || is_episodic_tell_action(row.act_l);
+        rows.push_back(std::move(row));
+    }
+
+    const std::string cog_key(cognizer_id);
+    std::optional<std::size_t> target_idx;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].sid == target_stmt_id) {
+            target_idx = i;
+            break;
+        }
+    }
+    if (!target_idx.has_value()) {
+        return false;
+    }
+
+    auto row_involves = [](const EpisodicRow& r, const std::string& who) -> bool {
+        if (r.subj == who) {
+            return true;
+        }
+        return std::ranges::find(r.participants, who) != r.participants.end();
+    };
+
+    std::size_t first_move_idx = rows.size();
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if ((rows[i].is_enter || rows[i].is_leave) && row_involves(rows[i], cog_key)) {
+            first_move_idx = i;
+            break;
+        }
+    }
+
+    bool initially_present = false;
+    for (std::size_t j = 0; j < first_move_idx; ++j) {
+        if (rows[j].is_tell) {
+            continue;
+        }
+        const bool involves = row_involves(rows[j], cog_key);
+        const bool has_ps = ps_events.contains(rows[j].sid);
+        if (has_ps && !involves) {
+            initially_present = true;
+            break;
+        }
+        if (j < *target_idx && (has_ps || involves)) {
+            initially_present = true;
+            break;
+        }
+    }
+
     std::unordered_set<std::string> present;
+    if (initially_present) {
+        present.insert(cog_key);
+    }
     std::unordered_map<std::string, std::string> agent_room;
     auto room_of = [&](const std::string& who) -> std::string {
         const auto found = agent_room.find(who);
@@ -444,94 +533,51 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
     auto same_scene = [&](const std::string& w_room, const std::string& ev_room) -> bool {
         return w_room.empty() || ev_room.empty() || w_room == ev_room;
     };
-    while (sqlite3_step(h.get()) == SQLITE_ROW) {
-        const std::string sid = column_text_exact(h.get(), 0);
-        const std::string subj = column_text_exact(h.get(), 1);
-        const std::string pred_l = column_text_exact(h.get(), 2);
-        const std::string act_l = column_text_exact(h.get(), 3);
-        const std::string obj = column_text_exact(h.get(), 4);
-        const std::string loc = column_text_exact(h.get(), 5);
-        const std::string participants = column_text_exact(h.get(), 6);
-        const std::string_view verb = !pred_l.empty() ? std::string_view(pred_l)
-                                                      : std::string_view(act_l);
-        const bool is_enter = is_episodic_enter_action(verb) || is_episodic_enter_action(act_l);
-        const bool is_leave = is_episodic_leave_action(verb) || is_episodic_leave_action(act_l);
-        const bool is_close = is_episodic_close_action(verb) || is_episodic_close_action(act_l);
-        const bool is_tell = is_episodic_tell_action(verb) || is_episodic_tell_action(act_l);
 
-        if (sid == target_stmt_id) {
-            const std::string cog_key(cognizer_id);
+    for (std::size_t i = 0; i <= *target_idx; ++i) {
+        const auto& row = rows[i];
+        if (i == *target_idx) {
             if (!present.contains(cog_key)) {
                 return false;
             }
             const std::string cog_room = room_of(cog_key);
-            if (is_enter || is_leave) {
-                const std::string& ev_room = !loc.empty() ? loc : obj;
+            if (row.is_enter) {
+                const std::string& ev_room = !row.loc.empty() ? row.loc : row.obj;
                 return same_scene(cog_room, ev_room);
             }
-            if (is_close) {
-                const std::string ev_room = !loc.empty() ? loc : room_of(subj);
+            if (row.is_leave) {
+                const std::string ev_room = !row.loc.empty()
+                    ? row.loc
+                    : (!row.obj.empty() ? row.obj : room_of(row.subj));
+                return same_scene(cog_room, ev_room);
+            }
+            if (row.is_close) {
+                const std::string ev_room = room_of(row.subj);
                 return same_scene(cog_room, ev_room);
             }
             return false;
         }
 
-        if (is_leave) {
-            if (!subj.empty()) {
-                present.erase(subj);
+        if (row.is_leave) {
+            if (!row.subj.empty()) {
+                present.erase(row.subj);
             }
-            const auto parsed =
-                nlohmann::json::parse(participants, nullptr, /*allow_exceptions=*/false);
-            if (parsed.is_array()) {
-                for (const auto& item : parsed) {
-                    if (item.is_string()) {
-                        present.erase(item.get_ref<const std::string&>());
-                    }
-                }
+            for (const auto& who : row.participants) {
+                present.erase(who);
             }
-        } else if (is_enter) {
-            const std::string& room = !loc.empty() ? loc : obj;
-            if (!subj.empty()) {
-                present.insert(subj);
+        } else if (row.is_enter) {
+            const std::string& room = !row.loc.empty() ? row.loc : row.obj;
+            if (!row.subj.empty()) {
+                present.insert(row.subj);
                 if (!room.empty()) {
-                    agent_room[subj] = room;
+                    agent_room[row.subj] = room;
                 }
             }
-            const auto parsed =
-                nlohmann::json::parse(participants, nullptr, /*allow_exceptions=*/false);
-            if (parsed.is_array()) {
-                for (const auto& item : parsed) {
-                    if (item.is_string() && !item.get_ref<const std::string&>().empty()) {
-                        const std::string& who = item.get_ref<const std::string&>();
-                        present.insert(who);
-                        if (!room.empty()) {
-                            agent_room[who] = room;
-                        }
-                    }
-                }
-            }
-            if (ps_events.contains(sid)) {
-                const std::string cog_key(cognizer_id);
-                present.insert(cog_key);
+            for (const auto& who : row.participants) {
+                present.insert(who);
                 if (!room.empty()) {
-                    agent_room[cog_key] = room;
+                    agent_room[who] = room;
                 }
-            }
-        } else if (!is_tell) {
-            if (!subj.empty()) {
-                present.insert(subj);
-            }
-            const auto parsed =
-                nlohmann::json::parse(participants, nullptr, /*allow_exceptions=*/false);
-            if (parsed.is_array()) {
-                for (const auto& item : parsed) {
-                    if (item.is_string() && !item.get_ref<const std::string&>().empty()) {
-                        present.insert(item.get_ref<const std::string&>());
-                    }
-                }
-            }
-            if (ps_events.contains(sid)) {
-                present.insert(std::string(cognizer_id));
             }
         }
     }

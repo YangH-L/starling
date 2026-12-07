@@ -53,6 +53,8 @@ std::string random_hex_32() {
     return std::string(buf, 32);
 }
 
+constexpr std::string_view kLegacyBackfillMetadata = R"({"legacy_backfill":true})";
+
 // Insert a grounding_acts audit row.
 void log_act(sqlite3* db,
              std::string_view tenant_id,
@@ -60,12 +62,13 @@ void log_act(sqlite3* db,
              std::string_view act,
              std::string_view actor,
              std::string_view statement_id,
-             std::string_view now_iso) {
+             std::string_view now_iso,
+             std::string_view metadata_json = "{}") {
     const std::string act_id = random_hex_32();
     const char* sql =
         "INSERT INTO grounding_acts"
         "(id,tenant_id,common_ground_id,act,actor_cognizer_id,statement_id,occurred_at,metadata_json)"
-        " VALUES(?,?,?,?,?,?,?,'{}')" ;
+        " VALUES(?,?,?,?,?,?,?,?)";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)
         throw make_sqlite_error(db, "log_act prepare");
@@ -77,6 +80,7 @@ void log_act(sqlite3* db,
     bind_sv(h.get(), 5, actor);
     bind_sv(h.get(), 6, statement_id);
     bind_sv(h.get(), 7, now_iso);
+    bind_sv(h.get(), 8, metadata_json);
     if (sqlite3_step(h.get()) != SQLITE_DONE)
         throw make_sqlite_error(db, "log_act step");
 }
@@ -142,7 +146,9 @@ void backfill_legacy_timeout_if_missing(sqlite3* db,
             db,
             "SELECT act FROM grounding_acts "
             "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
-            "ORDER BY starling_ts_key(occurred_at) DESC, rowid DESC LIMIT 1",
+            "ORDER BY starling_ts_key(occurred_at) DESC, "
+            "  CASE WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' THEN 0 ELSE 1 END DESC, "
+            "  rowid DESC LIMIT 1",
             -1, &raw, nullptr) != SQLITE_OK) {
         throw make_sqlite_error(db, "backfill_legacy_timeout_if_missing prepare");
     }
@@ -152,11 +158,14 @@ void backfill_legacy_timeout_if_missing(sqlite3* db,
     const int step_rc = sqlite3_step(h.get());
     if (step_rc != SQLITE_ROW) {
         if (!old_created_at.empty() && ts_le(old_created_at, old_updated_at)) {
-            log_act(db, tenant_id, cg_id, "assert", "", old_stmt_id, old_created_at);
+            log_act(db, tenant_id, cg_id, "assert", "", old_stmt_id, old_created_at,
+                    kLegacyBackfillMetadata);
         }
-        log_act(db, tenant_id, cg_id, "timeout", "", old_stmt_id, old_updated_at);
+        log_act(db, tenant_id, cg_id, "timeout", "", old_stmt_id, old_updated_at,
+                kLegacyBackfillMetadata);
     } else if (persistence::detail::column_text_exact(h.get(), 0) == "assert") {
-        log_act(db, tenant_id, cg_id, "timeout", "", old_stmt_id, old_updated_at);
+        log_act(db, tenant_id, cg_id, "timeout", "", old_stmt_id, old_updated_at,
+                kLegacyBackfillMetadata);
     }
 }
 
@@ -274,7 +283,7 @@ void CommonGroundWriter::acknowledge(persistence::Connection& conn,
         bind_sv(ah.get(), 3, pre.grounded_at);
         if (sqlite3_step(ah.get()) != SQLITE_ROW) {
             log_act(db, pre.tenant_id, cg_id, "acknowledge", "",
-                    pre.statement_id, pre.grounded_at);
+                    pre.statement_id, pre.grounded_at, kLegacyBackfillMetadata);
         }
     }
     log_act(db, pre.tenant_id, cg_id, "acknowledge", actor, "", now_iso);
