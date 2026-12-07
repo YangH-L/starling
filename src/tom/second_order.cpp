@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "starling/bus/statement_writer.hpp"
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/store/sqlite_statement_store.hpp"
 #include "starling/extractor/extracted_statement.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
@@ -25,8 +26,7 @@ using persistence::detail::bind_sv;
 namespace {
 
 std::string col(sqlite3_stmt* h, int i) {
-    const char* t = reinterpret_cast<const char*>(sqlite3_column_text(h, i));
-    return t ? t : "";
+    return persistence::detail::column_text_exact(h, i);
 }
 
 struct SourceRow {
@@ -312,13 +312,22 @@ Outcome maybe_persist_second_order(persistence::Connection& conn,
         if (!observers.empty() && !audience_authoritative) {
             // Legacy per_holder fallback ({holder_id, interlocutor}): never fabricate
             // second-order rows for an un-audited interlocutor; model only if an
-            // explicit kind='self' cognizer actually witnessed the statement.
+            // explicit kind='self' cognizer appears in observers AND is backed by
+            // independent non-statement witness evidence when an engram is attached.
             const std::string self_id = lookup_self(db, tenant_id);
             if (self_id.empty())       { out.reason = "skip_no_self"; return out; }
             if (src.holder == self_id) { out.reason = "skip_self_holder"; return out; }
             if (std::find(observers.begin(), observers.end(), self_id) == observers.end()) {
                 out.reason = "skip_not_perceived";
                 return out;
+            }
+            const std::string eng = first_engram(src.evidence_json);
+            if (!eng.empty() || has_explicit_engram_ref(src.evidence_json)) {
+                const auto w = cognizer::check_non_statement_witness(db, tenant_id, self_id, eng);
+                if (!w.authorized && w.saw_metadata) {
+                    out.reason = "skip_unwitnessed_interlocutor";
+                    return out;
+                }
             }
             return write_nested(conn, tenant_id, self_id, src.holder,
                                 source_stmt_id, src);

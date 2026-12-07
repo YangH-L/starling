@@ -84,6 +84,8 @@ def parse_now(now: "Optional[str | datetime]") -> datetime:
 
 def _utc_iso(ts: "Optional[str | datetime]") -> str:
     """Format an optional ISO-8601 string or datetime as canonical UTC `...Z`."""
+    if isinstance(ts, str):
+        return _core.normalize_utc_timestamp(ts, False)
     dt = parse_now(ts).astimezone(timezone.utc)
     if dt.microsecond:
         frac = f"{dt.microsecond:06d}".rstrip("0")

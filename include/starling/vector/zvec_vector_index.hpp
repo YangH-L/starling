@@ -33,9 +33,13 @@ public:
     void remove(persistence::Connection&, std::string_view stmt_id,
                 std::string_view tenant_id) override;
 
+    // Test hook for exercising cap fallback without seeding 65,536 vectors.
+    void set_max_fetch_k_for_test(int cap) { max_fetch_k_ = cap; }
+
 private:
     std::shared_ptr<zvec::Collection> coll_;
     int dim_;
+    int max_fetch_k_ = 65536;
 };
 
 }  // namespace starling::vector

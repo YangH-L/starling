@@ -83,8 +83,8 @@ bool allow_tom_inferred_write(
         "   AND predicate            = ?"
         "   AND canonical_object_hash = ?"
         "   AND provenance           = 'tom_inferred'"
-        "   AND observed_at          >= ?"
-        "   AND observed_at          <= ?"
+        "   AND starling_ts_key(observed_at) >= starling_ts_key(?)"
+        "   AND starling_ts_key(observed_at) <= starling_ts_key(?)"
         " LIMIT 1",
         -1, &raw, nullptr) != SQLITE_OK) {
         throw std::runtime_error(

@@ -313,4 +313,110 @@ TEST(WorkingSet, BoundedValidityCommonGroundFilterAndTomCrowding) {
     EXPECT_NE(rendered.find("## Current tone"), std::string::npos) << rendered;
 }
 
+TEST(WorkingSet, StrictWorkingSetRendersPolarityAndEvaluatesHistoricalCommitmentsAtAsOf) {
+    auto adapter = persistence::SqliteAdapter::open(":memory:");
+    persistence::MigrationRunner(adapter->connection().raw()).migrate_to_latest();
+    auto& conn = adapter->connection();
+
+    auto insert_stmt = [&](const std::string& id, const std::string& holder,
+                           const std::string& subj, const std::string& pred,
+                           const std::string& obj, const std::string& pol,
+                           const std::string& observed, const std::string& pb_json,
+                           const std::string& affect_json = "{}") {
+        persistence::Stmt st(
+            conn.raw(),
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,"
+            "predicate,object_kind,object_value,canonical_object_hash,"
+            "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "salience,affect_json,activation,last_accessed,provenance,evidence_json,"
+            "perceived_by_json,consolidation_state,review_status,nesting_depth,"
+            "created_at,updated_at) VALUES("
+            "?1,'default',?2,'first_person','cognizer',?3,?4,'str',?5,?6,'v1',"
+            "'BELIEVES',?7,0.9,?8,0.8,?9,0.0,?8,'user_input','[]',?10,"
+            "'consolidated','approved',0,?8,?8)");
+        st.bind(id, holder, subj, pred, obj, "h-" + id, pol, observed, affect_json, pb_json);
+        st.step_done();
+    };
+
+    // P1 #11: Negated & unknown statements across persona, common_ground, and relevant_memories.
+    insert_stmt("s-neg-mem", "bob", "bob", "likes", "tea", "neg",
+                "2026-06-01T00:00:00.500000Z", R"(["alice","bob"])");
+    insert_stmt("s-unk-cg", "alice", "alice", "trusts", "rumor", "unknown",
+                "2026-06-01T00:00:00Z", R"(["alice","bob"])");
+    insert_stmt("s-neg-pers", "bob", "alice", "prefers", "spicy_food", "neg",
+                "2026-06-01T00:00:00Z", R"(["bob"])");
+    // Future-observed statement whose affect (anger=0.9) and text must stay hidden at T1 = .4Z,
+    // and submillisecond gate (.000400Z vs .000100Z) must distinguish instants.
+    insert_stmt("s-fut-subms", "bob", "bob", "likes", "future_subms_marker", "pos",
+                "2026-06-01T00:00:00.000400Z", R"(["alice","bob"])", R"({"anger":0.9})");
+    // Future commitment created at T_fut, and past commitment settled later at T_settled.
+    insert_stmt("s-cmt-past", "bob", "alice", "promises", "past_task", "pos",
+                "2026-06-01T00:00:00Z", R"(["bob"])");
+    insert_stmt("s-cmt-fut", "bob", "alice", "promises", "future_task", "pos",
+                "2026-06-10T00:00:00Z", R"(["bob"])");
+    conn.exec(
+        "INSERT INTO commitments(tenant_id,stmt_id,state,broken_count,deadline,created_at,updated_at) VALUES"
+        "('default','s-cmt-past','FULFILLED',0,'2026-06-05T00:00:00Z','2026-06-01T00:00:00Z','2026-06-08T00:00:00Z'),"
+        "('default','s-cmt-fut','ACTIVE',0,'2026-06-20T00:00:00Z','2026-06-10T00:00:00Z','2026-06-10T00:00:00Z')");
+    conn.exec(
+        "INSERT INTO commitment_triggers(id,commitment_stmt_id,tenant_id,kind,spec_json,status,created_at) VALUES"
+        "('tr-past','s-cmt-past','default','time','{\"at\":\"2026-06-06T00:00:00Z\"}','fired','2026-06-01T00:00:00Z')");
+    {
+        persistence::Stmt p_ins(
+            conn.raw(),
+            "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,"
+            "content_json,version,created_at,updated_at) VALUES"
+            "('pers-bob','default','persona','bob','{}','{\"traits\":[\"s-neg-pers\"],\"preferences\":[],\"habits\":[]}',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('cg-ab','default','common_ground',?1,'{}','{\"grounded\":[\"s-unk-cg\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z')");
+        p_ins.bind(schema::common_ground_ref({"alice", "bob"}));
+        p_ins.step_done();
+    }
+
+    embedding::StubEmbeddingAdapter embedder(8);
+    vector::SqliteBlobVectorIndex index;
+    index.insert(conn, "s-neg-mem", "default", embedder.embed("tea").vector);
+    index.insert(conn, "s-fut-subms", "default", embedder.embed("tea").vector);
+
+    retrieval::SemanticRetriever retriever(*adapter, embedder, index);
+    WorkingSetParams p;
+    p.tenant_id = "default";
+    p.agent_id = "bob";
+    p.interlocutor = "alice";
+    p.goal = "tea";
+    p.recall_k = 5;
+    p.include_volatile = true;
+    p.strict_holder_scope = true;
+    p.as_of = "2026-06-01T00:00:00.000100Z";
+
+    // At T = 00:00:00.000100Z: future submillisecond row (.000400Z) & half-sec neg (.5Z) NOT yet observed!
+    const std::string early = build_working_set(*adapter, retriever, p).render();
+    EXPECT_EQ(early.find("future_subms_marker"), std::string::npos) << early;
+    EXPECT_EQ(early.find("anger"), std::string::npos) << early;
+
+    // At T = 2026-06-02T00:00:00Z: negative polarity renders NOT (...), unknown renders UNKNOWN (...),
+    // s-cmt-past is STILL pending (not yet fulfilled at 06-08 and not yet fired at 06-06), future_task absent.
+    p.as_of = "2026-06-02T00:00:00Z";
+    const std::string at_june2 = build_working_set(*adapter, retriever, p).render();
+    EXPECT_NE(at_june2.find("NOT (bob likes tea)"), std::string::npos) << at_june2;
+    EXPECT_NE(at_june2.find("UNKNOWN (alice trusts rumor)"), std::string::npos) << at_june2;
+    EXPECT_NE(at_june2.find("NOT (prefers: spicy_food)"), std::string::npos) << at_june2;
+    EXPECT_NE(at_june2.find("## Pending commitments"), std::string::npos) << at_june2;
+    EXPECT_NE(at_june2.find("- alice promises past_task"), std::string::npos) << at_june2;
+    EXPECT_EQ(at_june2.find("DUE"), std::string::npos) << at_june2;
+    EXPECT_EQ(at_june2.find("future_task"), std::string::npos) << at_june2;
+
+    // At T = 2026-06-07T00:00:00Z: s-cmt-past IS fired (06-06 <= 06-07 < settled 06-08) -> DUE!
+    p.as_of = "2026-06-07T00:00:00Z";
+    const std::string at_june7 = build_working_set(*adapter, retriever, p).render();
+    EXPECT_NE(at_june7.find("## Pending commitments"), std::string::npos) << at_june7;
+    EXPECT_NE(at_june7.find("DUE: alice promises past_task"), std::string::npos) << at_june7;
+
+    // At T = 2026-06-09T00:00:00Z: s-cmt-past is settled (06-08), s-cmt-fut not created yet -> no pending commitments!
+    p.as_of = "2026-06-09T00:00:00Z";
+    const std::string at_june9 = build_working_set(*adapter, retriever, p).render();
+    EXPECT_EQ(at_june9.find("## Pending commitments"), std::string::npos) << at_june9;
+    EXPECT_EQ(at_june9.find("future_task"), std::string::npos) << at_june9;
+}
+
 }  // namespace starling::hippocampus

@@ -22,6 +22,7 @@
 #include "starling/memory/memory_events.hpp"
 #include "starling/memory/memory_ops.hpp"
 #include "starling/persistence/connection.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/store/episodic_event_store.hpp"
 
 namespace starling::bindings {
@@ -652,6 +653,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
                   {"failed", out.failed},
                   {"source_embedded", out.source_embedded},
                   {"source_failed", out.source_failed},
+                  {"exhausted", out.exhausted},
+                  {"source_exhausted", out.source_exhausted},
               };
           },
           py::arg("adapter"), py::arg("worker"), py::arg("now_iso"),
@@ -1005,6 +1008,26 @@ void bind_13_memory_ops(pybind11::module_& m) {
     // .errno 与 .filename。
     // 只译 filesystem_error;完整性检查失败(runtime_error)与 SQLite 层错误
     // (persistence::SqliteError,runtime_error 的子类)照常走默认的 RuntimeError。
+    m.def("normalize_utc_timestamp",
+          [](const std::string& raw, bool require_tz) {
+              const auto norm = starling::persistence::normalize_utc_timestamp(raw, require_tz);
+              if (!norm.has_value()) {
+                  throw std::invalid_argument("invalid ISO-8601 timestamp");
+              }
+              return *norm;
+          },
+          py::arg("raw"), py::arg("require_tz") = false);
+
+    m.def("canonical_utc_timestamp_key",
+          [](const std::string& raw) {
+              const auto key = starling::persistence::canonical_utc_timestamp_key(raw);
+              if (!key.has_value()) {
+                  throw std::invalid_argument("invalid ISO-8601 timestamp");
+              }
+              return *key;
+          },
+          py::arg("raw"));
+
     m.def("memory_backup_to",
           [](starling::persistence::SqliteAdapter& adapter, const std::string& dest) {
               struct FsFailure {

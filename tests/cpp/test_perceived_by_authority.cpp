@@ -235,4 +235,26 @@ TEST(PerceivedByAuthority, ScopePartiesClearedWhenAudienceExcludesInterlocutor) 
     EXPECT_EQ(scope[0], "<null>");
 }
 
+TEST(PerceivedByAuthority, OptInDesireRetainsObservingHolderWhenSubjectOutsideAuthoritativeAudience) {
+    auto adapter = make_adapter();
+    seed_engram(adapter->connection(), "eng-desire", "default");
+    FakeLLMAdapter llm;
+    llm.set_default_response(LLMResponse{
+        .raw_xml = R"JSON([{"holder":"narrator","holder_perspective":"INFERRED","subject":"Bob","predicate":"wants","object":"tea","modality":"DESIRES","polarity":"POS","nesting_depth":0}])JSON",
+        .ok = true,
+    });
+    ValidationPolicy policy;
+    policy.attribute_first_order_mental_to_holder = true;
+    Extractor extractor(adapter->connection(), llm, "", policy);
+    extractor.run("eng-desire", {1, 2, 3}, "alice", "default", {}, "", {"alice"});
+
+    const auto holders = column_values(adapter->connection(), "holder_id", "default");
+    const auto subjects = column_values(adapter->connection(), "subject_id", "default");
+    const auto perceived = column_values(adapter->connection(), "perceived_by_json", "default");
+    ASSERT_EQ(holders.size(), 1U);
+    EXPECT_EQ(holders[0], "alice");
+    EXPECT_EQ(subjects[0], "Bob");
+    EXPECT_EQ(perceived[0], R"(["alice"])");
+}
+
 }  // namespace starling::extractor

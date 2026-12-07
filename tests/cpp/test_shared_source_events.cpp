@@ -1,4 +1,5 @@
 #include "starling/cognizer/knowledge_frontier.hpp"
+#include "starling/crypto/sha256.hpp"
 #include "starling/extractor/claim_contract.hpp"
 #include "starling/extractor/fake_llm_adapter.hpp"
 #include "starling/governance/world_store.hpp"
@@ -654,6 +655,140 @@ TEST(SharedSourceEvents, Schema40CompatibilityMigrationBackfillAndActioFractiona
                   expected_cid);
         rw->close();
     }
+}
+
+TEST(SharedSourceEvents, Legacy60d6c19cOffsetReceiptAndEmptyContentIdAliasesRoundTrip) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+
+    // 1. P1 #9: Seed an authentic pre-normalization 60d6c19c shared_source_events receipt
+    //    computed over raw "+02:00" offset timestamps. Replay with same payload is idempotent;
+    //    tampered payload or unauthorized holder fails cleanly.
+    const std::string raw_created = "2026-07-02T12:00:00.25+02:00";
+    const std::string raw_obs = "2026-07-02T12:00:00.250+02:00";
+    const Json turns_legacy = Json::array({
+        {{"speaker", "alice"}, {"text", "offset replay line"}, {"audience", {"alice"}},
+         {"session_id", "s-off"}, {"turn_index", 0}, {"provenance", "source_time"},
+         {"turn_id", nullptr}, {"observed_at", raw_obs}}
+    });
+    const Json legacy_sha_doc = {
+        {"allow_observer_only", false},
+        {"created_at", raw_created},
+        {"epoch_iso", kEpoch},
+        {"turns", turns_legacy},
+    };
+    const std::string legacy_sha = crypto::sha256_hex(legacy_sha_doc.dump());
+    const std::string retained_json = retrieval::retain_source_turns(
+        *adapter, kTenant, {"alice"}, turns_legacy.dump(), "2026-07-02T10:00:00.25Z");
+    const auto retained = Json::parse(retained_json);
+    const std::string eng_id = retained["engram_refs"].at(0).get<std::string>();
+    const std::string canon_cid = retained["unit_content_ids"].at(0).get<std::string>();
+    const std::string legacy_cid = retrieval::legacy_raw_source_unit_content_id(
+        "s-off", 0, "alice", "offset replay line", {"alice"}, raw_obs, "source_time");
+    ASSERT_NE(legacy_cid, canon_cid);
+
+    {
+        persistence::Stmt ins(
+            conn.raw(),
+            "INSERT INTO shared_source_events("
+            "tenant_id,event_key,payload_sha256,seq,engram_refs_json,unit_content_ids_json,"
+            "documents,turns,audience_rows,created_at) "
+            "VALUES(?1,'k-60d',?2,1,?3,?4,1,1,1,?5)");
+        ins.bind(kTenant, legacy_sha, Json::array({eng_id}).dump(),
+                 Json::array({legacy_cid}).dump(), raw_created);
+        ins.step_done();
+    }
+
+    const auto idem = retain_shared_source_event(
+        *adapter, kTenant, "k-60d", {"alice"}, turns_legacy.dump(), raw_created, kEpoch);
+    EXPECT_EQ(idem.outcome, "idempotent");
+    EXPECT_EQ(idem.unit_content_ids, (std::vector<std::string>{legacy_cid}));
+
+    // Tampered text on the same legacy key raises EventConflict.
+    const Json tampered_turns = Json::array({
+        {{"speaker", "alice"}, {"text", "tampered text"}, {"audience", {"alice"}},
+         {"session_id", "s-off"}, {"turn_index", 0}, {"provenance", "source_time"},
+         {"turn_id", nullptr}, {"observed_at", raw_obs}}
+    });
+    EXPECT_THROW((void)retain_shared_source_event(
+                     *adapter, kTenant, "k-60d", {"alice"}, tampered_turns.dump(),
+                     raw_created, kEpoch),
+                 EventConflict);
+
+    // Clear stored content_id and restore raw +02:00 observed_at (simulating unmigrated 60d6c19c metadata):
+    // BOTH canonical UTC cid and raw legacy cid (exact + 12-hex prefix) resolve cleanly without
+    // triggering a false ambiguous_source_prefix!
+    {
+        persistence::Stmt upd(
+            conn.raw(),
+            "UPDATE source_unit_meta SET observed_at=?1, content_id='' WHERE engram_ref=?2");
+        upd.bind(raw_obs, eng_id);
+        upd.step_done();
+    }
+    const auto resolved = resolve_source_units(
+        *adapter, frontier, kTenant, "alice",
+        {canon_cid, canon_cid.substr(0, 12), legacy_cid, legacy_cid.substr(0, 12)},
+        "2026-07-02T10:00:00.25Z");
+    ASSERT_TRUE(resolved.at(canon_cid).has_value());
+    ASSERT_TRUE(resolved.at(canon_cid.substr(0, 12)).has_value());
+    ASSERT_TRUE(resolved.at(legacy_cid).has_value());
+    ASSERT_TRUE(resolved.at(legacy_cid.substr(0, 12)).has_value());
+}
+
+TEST(SharedSourceEvents, NanosecondRetentionConflictAndSubMillisecondEarliestPresence) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+
+    const Json t_a = Json::array({
+        make_turn("alice", "nano conflict check", "s-nano", 0, {"alice"},
+                  "2026-06-01T02:00:00.123456781Z", "source_time"),
+    });
+    const Json t_b = Json::array({
+        make_turn("alice", "nano conflict check", "s-nano", 0, {"alice"},
+                  "2026-06-01T02:00:00.123456789Z", "source_time"),
+    });
+    const auto saved = retain_shared_source_event(
+        *adapter, kTenant, "k-nano-conflict", {"alice"}, t_a.dump(),
+        "2026-06-01T02:00:00.123456781Z", kEpoch);
+    EXPECT_EQ(saved.outcome, "accepted");
+    // Same key with .123456781Z vs .123456789Z must produce EventConflict (no rounding!).
+    EXPECT_THROW((void)retain_shared_source_event(
+                     *adapter, kTenant, "k-nano-conflict", {"alice"}, t_b.dump(),
+                     "2026-06-01T02:00:00.123456789Z", kEpoch),
+                 EventConflict);
+
+    // Earliest presence selection over mixed-width & submillisecond turns in one engram:
+    // ".5Z" and "Z" in the same second MUST pick "Z" (earliest), NOT ".5Z"!
+    const Json mixed_widths = Json::array({
+        make_turn("alice", "half second", "s-mix", 0, {"alice", "bob"},
+                  "2026-06-01T02:00:00.5Z", "source_time"),
+        make_turn("alice", "whole second", "s-mix", 1, {"alice", "bob"},
+                  "2026-06-01T02:00:00Z", "source_time"),
+    });
+    const auto mix_res = retain_shared_source_event(
+        *adapter, kTenant, "k-mix-pres", {"alice", "bob"}, mixed_widths.dump(),
+        "2026-06-01T02:00:01Z", kEpoch, true, "alice");
+    ASSERT_EQ(mix_res.engram_refs.size(), 1u);
+    const std::string pres_ts = text_cell(
+        conn,
+        "SELECT observed_at FROM cognizer_presence_log WHERE cognizer_id='bob' AND engram_id=?1",
+        mix_res.engram_refs[0]);
+    EXPECT_EQ(pres_ts, "2026-06-01T02:00:00Z");
+
+    // 9-digit nanosecond & year-9999 as_of resolve_source_units.
+    const std::string& nano_cid = saved.unit_content_ids.at(0);
+    EXPECT_TRUE(resolve_source_units(
+                    *adapter, frontier, kTenant, "alice", {nano_cid},
+                    "2026-06-01T02:00:00.123456789Z")
+                    .at(nano_cid)
+                    .has_value());
+    EXPECT_TRUE(resolve_source_units(
+                    *adapter, frontier, kTenant, "alice", {nano_cid},
+                    "9999-12-31T23:59:59.5Z")
+                    .at(nano_cid)
+                    .has_value());
 }
 
 }  // namespace starling::memoryops

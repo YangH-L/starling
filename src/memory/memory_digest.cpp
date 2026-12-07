@@ -20,6 +20,7 @@
 #include <nlohmann/json.hpp>
 
 #include "starling/crypto/sha256.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/stmt.hpp"
 #include "starling/schema/canonicalize.hpp"
 
@@ -132,17 +133,13 @@ Json cell_to_json(sqlite3_stmt* stmt, int col) {
                                   : std::string();
         }
         default: {
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-            const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, col));
-            return text != nullptr ? std::string(text) : std::string();
+            return persistence::detail::column_text_exact(stmt, col);
         }
     }
 }
 
 std::string column_text(sqlite3_stmt* stmt, int col) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, col));
-    return text != nullptr ? std::string(text) : std::string();
+    return persistence::detail::column_text_exact(stmt, col);
 }
 
 // engram UUID → "engram:<content_hash>",本租户没这个 engram 时 → kMissingRef。
@@ -362,6 +359,8 @@ std::vector<StatementNorm> read_statements(persistence::Connection& conn,
     out.reserve(ordered_ids.size());
     for (const auto& sid : ordered_ids) {
         (void)resolve(sid);
+    }
+    for (const auto& sid : ordered_ids) {
         out.push_back(std::move(by_id.at(sid)));
     }
     return out;

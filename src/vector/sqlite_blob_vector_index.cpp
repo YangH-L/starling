@@ -13,8 +13,59 @@
 namespace starling::vector {
 
 using starling::persistence::detail::bind_sv;
+using starling::persistence::detail::column_text_exact;
 using starling::persistence::detail::make_sqlite_error;
 using starling::persistence::StmtHandle;
+
+std::string search_scope_sql_where(std::string_view alias) {
+    const std::string p = alias.empty() ? std::string() : (std::string(alias) + ".");
+    return
+        "   AND (:scope_holder = '' OR " + p + "holder_id = :scope_holder)"
+        "   AND (:scope_persp = '' OR " + p + "holder_perspective = :scope_persp)"
+        "   AND (:scope_visible_only = 0 OR ((" + p + "consolidation_state IN ('consolidated','archived')"
+        "                                     OR (:scope_include_volatile = 1 AND " + p + "consolidation_state = 'volatile'))"
+        "                                    AND " + p + "review_status NOT IN ('rejected','pending_review')))"
+        "   AND (:scope_exclude_tom = 0 OR " + p + "provenance <> 'tom_inferred')"
+        "   AND (:scope_exclude_stmt_obj = 0 OR " + p + "object_kind <> 'statement')"
+        "   AND (:scope_viewer = '' OR " + p + "perceived_by_json IS NULL OR " + p + "perceived_by_json = ''"
+        "        OR (json_valid(" + p + "perceived_by_json) AND json_type(" + p + "perceived_by_json) = 'array'"
+        "            AND (json_array_length(" + p + "perceived_by_json) = 0"
+        "                 OR EXISTS (SELECT 1 FROM json_each(" + p + "perceived_by_json) AS _pb"
+        "                            WHERE _pb.value = :scope_viewer))))"
+        "   AND (:scope_as_of = '' OR ("
+        "        starling_ts_key(:scope_as_of) IS NOT NULL"
+        "        AND (" + p + "observed_at IS NULL OR " + p + "observed_at = ''"
+        "             OR (starling_ts_key(" + p + "observed_at) IS NOT NULL"
+        "                 AND starling_ts_key(" + p + "observed_at) <= starling_ts_key(:scope_as_of)))"
+        "        AND (" + p + "valid_from IS NULL OR " + p + "valid_from = ''"
+        "             OR (starling_ts_key(" + p + "valid_from) IS NOT NULL"
+        "                 AND starling_ts_key(" + p + "valid_from) <= starling_ts_key(:scope_as_of)))"
+        "        AND (" + p + "valid_to IS NULL OR " + p + "valid_to = ''"
+        "             OR (starling_ts_key(" + p + "valid_to) IS NOT NULL"
+        "                 AND starling_ts_key(" + p + "valid_to) > starling_ts_key(:scope_as_of)))))";
+}
+
+void bind_search_scope_where(sqlite3_stmt* stmt, const SearchScope& scope) {
+    auto bind_named_sv = [&](const char* name, std::string_view val) {
+        const int idx = sqlite3_bind_parameter_index(stmt, name);
+        if (idx > 0) bind_sv(stmt, idx, val);
+    };
+    auto bind_named_int = [&](const char* name, int val) {
+        const int idx = sqlite3_bind_parameter_index(stmt, name);
+        if (idx > 0) sqlite3_bind_int(stmt, idx, val);
+    };
+    const std::string holder = scope.holder_id.value_or("");
+    const std::string persp = scope.holder_perspective.value_or("");
+    const std::string as_of = scope.as_of_iso8601.value_or("");
+    bind_named_sv(":scope_holder", holder);
+    bind_named_sv(":scope_persp", persp);
+    bind_named_int(":scope_visible_only", scope.visible_only ? 1 : 0);
+    bind_named_int(":scope_include_volatile", scope.include_volatile ? 1 : 0);
+    bind_named_int(":scope_exclude_tom", scope.exclude_tom_inferred ? 1 : 0);
+    bind_named_int(":scope_exclude_stmt_obj", scope.exclude_statement_objects ? 1 : 0);
+    bind_named_sv(":scope_viewer", holder);
+    bind_named_sv(":scope_as_of", as_of);
+}
 
 void SqliteBlobVectorIndex::insert(
     persistence::Connection& conn,
@@ -59,41 +110,25 @@ std::vector<ScoredId> SqliteBlobVectorIndex::search_topk(
 {
     if (k <= 0) return {};
 
-    const char* sql =
+    const std::string sql =
         "SELECT v.stmt_id, v.index_vector"
         " FROM statement_vectors v"
         " JOIN statements s ON s.id = v.stmt_id AND s.tenant_id = v.tenant_id"
-        " WHERE v.tenant_id = ?1 AND v.status = 'embedded'"
-        "   AND (?2 = '' OR s.holder_id = ?2)"
-        "   AND (?3 = '' OR s.holder_perspective = ?3)"
-        "   AND (?4 = 0 OR ((s.consolidation_state IN ('consolidated','archived')"
-        "                    OR (?5 = 1 AND s.consolidation_state = 'volatile'))"
-        "                   AND s.review_status NOT IN ('rejected','pending_review')))"
-        "   AND (?6 = 0 OR s.provenance <> 'tom_inferred')"
-        "   AND (?7 = 0 OR s.object_kind <> 'statement')";
+        " WHERE v.tenant_id = :scope_tenant AND v.status = 'embedded'" +
+        search_scope_sql_where("s");
 
     sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+    if (sqlite3_prepare_v2(conn.raw(), sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
         throw make_sqlite_error(conn.raw(), "SqliteBlobVectorIndex::search_topk prepare");
     StmtHandle h(raw);
 
-    bind_sv(h.get(), 1, scope.tenant_id);
-
-    const std::string holder = scope.holder_id.value_or("");
-    bind_sv(h.get(), 2, holder);
-
-    const std::string perspective = scope.holder_perspective.value_or("");
-    bind_sv(h.get(), 3, perspective);
-
-    sqlite3_bind_int(h.get(), 4, scope.visible_only ? 1 : 0);
-    sqlite3_bind_int(h.get(), 5, scope.include_volatile ? 1 : 0);
-    sqlite3_bind_int(h.get(), 6, scope.exclude_tom_inferred ? 1 : 0);
-    sqlite3_bind_int(h.get(), 7, scope.exclude_statement_objects ? 1 : 0);
+    const int tenant_idx = sqlite3_bind_parameter_index(h.get(), ":scope_tenant");
+    bind_sv(h.get(), tenant_idx, scope.tenant_id);
+    bind_search_scope_where(h.get(), scope);
 
     std::vector<ScoredId> results;
     while (sqlite3_step(h.get()) == SQLITE_ROW) {
-        const char* id_ptr = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
-        std::string sid(id_ptr ? id_ptr : "");
+        std::string sid = column_text_exact(h.get(), 0);
 
         const void* blob_ptr = sqlite3_column_blob(h.get(), 1);
         int blob_bytes = sqlite3_column_bytes(h.get(), 1);

@@ -173,11 +173,11 @@ TEST(MentalizingVisible, WhatDoesXThinkYBelievesIncludeVolatile) {
             "predicate,object_kind,object_value,canonical_object_hash,"
             "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
             "salience,affect_json,activation,last_accessed,provenance,evidence_json,"
-            "consolidation_state,review_status,nesting_depth,created_at,updated_at) "
+            "perceived_by_json,consolidation_state,review_status,nesting_depth,created_at,updated_at) "
             "VALUES('leaf-1','t1','bob','first_person','entity','proj','status',"
             "'str','ready','h-leaf','v1','believes','pos',0.8,"
             "'2026-06-10T09:00:00Z',0.5,'{}',0.0,'2026-06-10T09:00:00Z','user_input',"
-            "'[]','volatile','approved',0,'2026-06-10T09:00:00Z','2026-06-10T09:00:00Z')");
+            "'[]','[\"alice\",\"bob\"]','volatile','approved',0,'2026-06-10T09:00:00Z','2026-06-10T09:00:00Z')");
         leaf.step_done();
     }
     {
@@ -330,6 +330,74 @@ TEST(MentalizingVisible, SocialQueriesEnforceObservedAtAlongsideValidity) {
                                     "2026-06-20T00:00:00Z").size(), 1u);
     EXPECT_EQ(predict_X_would(*adapter, "alice", "deliver", kTenant,
                               "2026-06-20T00:00:00Z").commitments.size(), 1u);
+}
+
+TEST(MentalizingVisible, UnwitnessedEmptyPerceivedByForeignStatementBlockedAndDeeperTruncationRedacted) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+
+    auto insert_stmt = [&](const std::string& id, const std::string& holder,
+                           const std::string& subject, const std::string& pred,
+                           const std::string& kind, const std::string& obj,
+                           const std::string& observed_at, const std::string& evidence_json,
+                           const std::string& perceived_by_json, int depth = 0) {
+        persistence::Stmt st(
+            conn.raw(),
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,"
+            "predicate,object_kind,object_value,canonical_object_hash,"
+            "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "salience,affect_json,activation,last_accessed,provenance,evidence_json,"
+            "perceived_by_json,consolidation_state,review_status,nesting_depth,"
+            "created_at,updated_at) VALUES("
+            "?1,'t1',?2,'first_person','cognizer',?3,?4,?5,?6,?7,'v1','believes','pos',0.9,"
+            "?8,0.5,'{}',0.0,?8,'user_input',?9,?10,'consolidated','approved',?11,?8,?8)");
+        st.bind(id, holder, subject, pred, kind, obj, "h-" + id,
+                observed_at, evidence_json, perceived_by_json, depth);
+        st.step_done();
+    };
+
+    // 1. Level-1 foreign statement with BOTH empty perceived_by and empty evidence_json must be blocked.
+    insert_stmt("inner-bare-priv", "bob", "proj", "code", "str", "unwitnessed_secret",
+                "2026-06-10T00:00:00Z", "[]", "[]", 0);
+    insert_stmt("outer-bare", "alice", "bob", "believes", "statement", "inner-bare-priv",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice"])", 1);
+
+    // 2. Deeper chain: mid-vis (seen by alice) -> secret-target-uuid (bob-only, empty perceived_by):
+    // truncation stops before level 2 AND redacts mid-vis.object_value so target UUID is not leaked.
+    insert_stmt("secret-target-uuid-999", "carol", "proj", "code", "str", "top_secret_carol",
+                "2026-06-10T00:00:00Z", "[]", "[]", 0);
+    insert_stmt("mid-vis", "bob", "carol", "believes", "statement", "secret-target-uuid-999",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice","bob"])", 1);
+    insert_stmt("outer-deeper", "alice", "bob", "believes", "statement", "mid-vis",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice"])", 1);
+
+    const auto got = what_does_X_think_Y_believes(
+        *adapter, "alice", "bob", kTenant, "2026-06-12T12:00:00Z");
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].outer.id, "outer-deeper");
+    EXPECT_EQ(got[0].inner.id, "mid-vis");
+    EXPECT_EQ(got[0].inner.object_value, "[redacted]");
+    ASSERT_EQ(got[0].chain.size(), 1u);
+    EXPECT_EQ(got[0].chain[0].object_value, "[redacted]");
+    EXPECT_EQ(got[0].inner.object_value.find("secret-target-uuid-999"), std::string::npos);
+}
+
+TEST(MentalizingVisible, NanosecondAndYear9999AsOfPrecision) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    seed_commitment(conn, "c-nano", "alice", "ship nano patch", "[]",
+                    "consolidated", "approved", "NULL", "NULL", "ACTIVE", "2026-07-01T00:00:00Z");
+    conn.exec("UPDATE statements SET observed_at='2026-06-01T02:00:00.123456789Z' WHERE id='c-nano'");
+    conn.exec("UPDATE commitments SET created_at='2026-06-01T02:00:00.123456789Z' WHERE stmt_id='c-nano'");
+
+    EXPECT_TRUE(who_committed_visible(
+        *adapter, frontier, "alice", "nano", kTenant, "2026-06-01T02:00:00.123456781Z").empty());
+    EXPECT_EQ(who_committed_visible(
+        *adapter, frontier, "alice", "nano", kTenant, "2026-06-01T02:00:00.123456789Z").size(), 1u);
+    EXPECT_EQ(who_committed_visible(
+        *adapter, frontier, "alice", "nano", kTenant, "9999-12-31T23:59:59.5Z").size(), 1u);
 }
 
 }  // namespace starling::tom::mentalizing

@@ -91,8 +91,7 @@ public:
     int64_t last_insert_rowid() const noexcept;
 
 private:
-    explicit Connection(SqliteHandle handle, bool immutable = false)
-        : handle_(std::move(handle)), immutable_(immutable) {}
+    explicit Connection(SqliteHandle handle, bool immutable = false);
     SqliteHandle handle_;
     bool immutable_ = false;
 };

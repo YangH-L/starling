@@ -47,6 +47,9 @@ SemanticResult SemanticRetriever::vector_recall(persistence::Connection& conn,
     scope.include_volatile = params.include_volatile;
     scope.exclude_tom_inferred = params.exclude_tom_inferred;
     scope.exclude_statement_objects = params.exclude_statement_objects;
+    if (!params.as_of_iso8601.empty()) {
+        scope.as_of_iso8601 = params.as_of_iso8601;
+    }
 
     // Step 3: top-k search (visibility/privacy predicate pushed into search).
     auto scored = index_.search_topk(conn, q, params.k, scope);
@@ -71,6 +74,7 @@ SemanticResult SemanticRetriever::vector_recall(persistence::Connection& conn,
         f.tenant_id = params.tenant_id;
         f.id_in = {s.stmt_id};
         f.consolidation_states = states;
+        f.as_of_iso8601 = params.as_of_iso8601;
         const auto rows = meta.query_statements(f);
         if (rows.empty()) continue;
         ++result.receipt.candidate_counts.fetched;

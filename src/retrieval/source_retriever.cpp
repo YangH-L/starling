@@ -9,6 +9,7 @@
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
@@ -85,9 +86,7 @@ StmtHandle prepare(sqlite3* db, const char* sql) {
     return StmtHandle(raw);
 }
 std::string column(sqlite3_stmt* st,int i) {
-    const auto* p=sqlite3_column_text(st,i);
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    return p != nullptr?reinterpret_cast<const char*>(p):"";
+    return persistence::detail::column_text_exact(st, i);
 }
 // ASCII words and individual UTF-8 code points: a deterministic, language-agnostic baseline.
 std::vector<std::string> terms(const std::string& text) {
@@ -167,6 +166,7 @@ struct Source {
     std::string claim_rejection;
     std::vector<Json> claims;
     double source_julian=0;
+    std::string source_ts_key;
     double score=0;
 };
 
@@ -288,17 +288,21 @@ std::map<std::string, ClaimView> load_claim_views(
         "predicate,object_kind,object_value,modality,polarity,confidence,observed_at,"
         "provenance,nesting_depth,semantic_claim_json,source_spans_json "
         "FROM statements WHERE tenant_id=?1 AND holder_id=?2"
-        " AND (valid_from IS NULL OR valid_from = '' OR valid_from <= ?3)"
-        " AND (valid_to IS NULL OR valid_to = '' OR valid_to > ?3)";
+        " AND starling_ts_key(?3) IS NOT NULL"
+        " AND (observed_at IS NULL OR observed_at = '' OR (starling_ts_key(observed_at) IS NOT NULL AND starling_ts_key(observed_at) <= starling_ts_key(?3)))"
+        " AND (valid_from IS NULL OR valid_from = '' OR (starling_ts_key(valid_from) IS NOT NULL AND starling_ts_key(valid_from) <= starling_ts_key(?3)))"
+        " AND (valid_to IS NULL OR valid_to = '' OR (starling_ts_key(valid_to) IS NOT NULL AND starling_ts_key(valid_to) > starling_ts_key(?3)))"
+        " AND (perceived_by_json IS NULL OR perceived_by_json = ''"
+        "      OR (json_valid(perceived_by_json) AND json_type(perceived_by_json) = 'array'"
+        "          AND (json_array_length(perceived_by_json) = 0"
+        "               OR EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb WHERE _pb.value = ?2))))";
     auto* raw = static_cast<sqlite3_stmt*>(nullptr);
     if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK) {
         throw persistence::detail::make_sqlite_error(conn.raw(), "claim metadata prepare");
 }
     persistence::StmtHandle stmt(raw);
     auto text_at = [](sqlite3_stmt* s, int i) {
-        const auto* p = sqlite3_column_text(s, i);
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        return p != nullptr ? std::string(reinterpret_cast<const char*>(p)) : std::string();
+        return persistence::detail::column_text_exact(s, i);
     };
     for (const auto& holder : q.allowed_holders) {
         sqlite3_reset(raw); sqlite3_clear_bindings(raw);
@@ -394,12 +398,12 @@ std::map<std::string, ClaimView> load_claim_views(
     return views;
 }
 bool chronological(const Source& a,const Source& b) {
-    if (a.source_julian!=b.source_julian) { return a.source_julian<b.source_julian;
-}
-    if (a.session!=b.session) { return a.session<b.session;
-}
-    if (a.turn_position!=b.turn_position) { return a.turn_position<b.turn_position;
-}
+    const bool a_known = std::isfinite(a.source_julian);
+    const bool b_known = std::isfinite(b.source_julian);
+    if (a_known != b_known) { return a_known; }
+    if (a_known && a.source_ts_key != b.source_ts_key) { return a.source_ts_key < b.source_ts_key; }
+    if (a.session!=b.session) { return a.session<b.session; }
+    if (a.turn_position!=b.turn_position) { return a.turn_position<b.turn_position; }
     return a.order<b.order;
 }
 
@@ -1295,6 +1299,27 @@ std::string source_unit_content_id(std::string_view session_id,
     return crypto::sha256_hex(canonical.dump());
 }
 
+std::string legacy_raw_source_unit_content_id(std::string_view session_id,
+                                              std::int64_t turn_index,
+                                              std::string_view speaker,
+                                              std::string_view text,
+                                              const std::vector<std::string>& sorted_audience,
+                                              std::string_view observed_at,
+                                              std::string_view provenance) {
+    std::vector<std::string> audience = sorted_audience;
+    std::ranges::sort(audience);
+    const Json legacy = {
+        {"audience", audience},
+        {"observed_at", observed_at},
+        {"provenance", provenance},
+        {"session_id", session_id},
+        {"speaker", speaker},
+        {"text", text},
+        {"turn_index", turn_index},
+    };
+    return crypto::sha256_hex(legacy.dump());
+}
+
 namespace {
 
 std::string trim_ascii_copy(std::string_view value) {
@@ -1356,10 +1381,7 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
     }
 
     auto& conn = adapter.connection();
-    auto date_check = prepare(conn.raw(), "SELECT julianday(?1)");
-    bind_sv(date_check.get(), 1, norm_created_at);
-    if (sqlite3_step(date_check.get()) != SQLITE_ROW ||
-        sqlite3_column_type(date_check.get(), 0) == SQLITE_NULL) {
+    if (!persistence::canonical_utc_timestamp_key(norm_created_at).has_value()) {
         throw std::invalid_argument("invalid created_at");
     }
     persistence::TransactionGuard tx(conn);
@@ -1524,8 +1546,15 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
             const std::string observed = unit.value("observed_at", Json(nullptr)).is_string()
                 ? unit.at("observed_at").get<std::string>()
                 : std::string();
-            if (!observed.empty() && (earliest.empty() || observed < earliest)) {
-                earliest = observed;
+            if (!observed.empty()) {
+                if (earliest.empty()) {
+                    earliest = observed;
+                } else {
+                    const auto cmp = persistence::try_compare_timestamps(observed, earliest);
+                    if (cmp.has_value() ? (*cmp < 0) : (observed < earliest)) {
+                        earliest = observed;
+                    }
+                }
             }
             const std::string unit_speaker = unit.value("speaker", holder);
             const std::string utterance = unit.at("utterance").get<std::string>();
@@ -1662,11 +1691,9 @@ std::string ObserverRetriever::run(const ObserverQuery& q) {
         (q.source_strategy!="bm25"&&q.mode!="sources"&&q.mode!="hybrid")) {
         throw std::invalid_argument("invalid observer query");
 }
-    auto query_date=prepare(adapter_.connection().raw(),"SELECT julianday(?1)");
-    bind_sv(query_date.get(),1,q.as_of_iso8601);
-    if (sqlite3_step(query_date.get())!=SQLITE_ROW || sqlite3_column_type(query_date.get(),0)==SQLITE_NULL) {
+    if (!persistence::canonical_utc_timestamp_key(q.as_of_iso8601).has_value()) {
         throw std::invalid_argument("invalid observer as_of_iso8601");
-}
+    }
     std::set<std::string> holders(q.allowed_holders.begin(),q.allowed_holders.end());
     Json out={{"block",""},{"abstained",true},{"labels",Json::array()},
         {"as_of_iso",q.as_of_iso8601},
@@ -1686,8 +1713,12 @@ std::string ObserverRetriever::run(const ObserverQuery& q) {
             "FROM source_documents d JOIN engrams e ON e.id=d.engram_ref AND e.tenant_id=d.tenant_id "
             "WHERE d.tenant_id=?1 AND d.holder_id=?2 AND e.erased_at IS NULL "
             "AND e.retention_mode='audit_retain' AND e.payload_inline IS NOT NULL "
-            "AND julianday(d.registered_at)<=julianday(?3) AND julianday(e.created_at)<=julianday(?3) "
-            "ORDER BY julianday(d.registered_at),julianday(e.created_at),d.engram_ref");
+            "AND starling_ts_key(?3) IS NOT NULL "
+            "AND starling_ts_key(d.registered_at) IS NOT NULL "
+            "AND starling_ts_key(e.created_at) IS NOT NULL "
+            "AND starling_ts_key(d.registered_at)<=starling_ts_key(?3) "
+            "AND starling_ts_key(e.created_at)<=starling_ts_key(?3) "
+            "ORDER BY starling_ts_key(d.registered_at),starling_ts_key(e.created_at),d.engram_ref");
         for (const auto& holder:holders) {
             sqlite3_reset(st.get()); sqlite3_clear_bindings(st.get());
             bind_sv(st.get(),1,q.tenant_id);bind_sv(st.get(),2,holder);bind_sv(st.get(),3,q.as_of_iso8601);
@@ -1715,13 +1746,17 @@ std::string ObserverRetriever::run(const ObserverQuery& q) {
                             if (!q.include_unknown_time) continue;
                             // SQL above bounds when evidence was held; never invent observation time.
                             s.source_julian=std::numeric_limits<double>::infinity();
+                        } else if (!observed.is_string()) {
+                            bump("filtered");continue;
                         } else {
-                            auto cutoff=prepare(conn.raw(),"SELECT julianday(?1),julianday(?1)<=julianday(?2)");
-                            bind_sv(cutoff.get(),1,observed.get<std::string>());bind_sv(cutoff.get(),2,q.as_of_iso8601);
-                            if (sqlite3_step(cutoff.get())!=SQLITE_ROW || sqlite3_column_int(cutoff.get(),1)!=1) {
+                            const auto& obs_str=observed.get_ref<const std::string&>();
+                            const auto obs_key=persistence::canonical_utc_timestamp_key(obs_str);
+                            const auto cmp=persistence::try_compare_timestamps(obs_str,q.as_of_iso8601);
+                            if (!obs_key.has_value() || !cmp.has_value() || *cmp > 0) {
                                 bump("filtered");continue;
                             }
-                            s.source_julian=sqlite3_column_double(cutoff.get(),0);
+                            s.source_ts_key=*obs_key;
+                            s.source_julian=1.0;
                         }
                         s.text=unit.at("utterance").get<std::string>();
                         s.ref={{"engram_ref",column(st.get(),1)},{"clause_id",unit.at("clause_id")},

@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 #include <sqlite3.h>
+#include <nlohmann/json.hpp>
+#include <string>
+#include "starling/extractor/claim_contract.hpp"
 #include "starling/persistence/migration_runner.hpp"
+#include "starling/retrieval/source_retriever.hpp"
 
 namespace {
 
@@ -64,5 +68,116 @@ TEST(MigrationRunner, DetectsChecksumDrift) {
     EXPECT_THROW(
         starling::persistence::MigrationRunner(db).migrate_to_latest(),
         starling::persistence::MigrationDriftError);
+    sqlite3_close(db);
+}
+
+TEST(MigrationRunner, QuarantinesOrAdvancesLegacyTenantNamedGrantsToEarliestWitness) {
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(open_memory(db));
+    starling::persistence::MigrationRunner(db).migrate_to_latest();
+
+    auto exec_ok = [&](const char* sql) {
+        char* err = nullptr;
+        ASSERT_EQ(sqlite3_exec(db, sql, nullptr, nullptr, &err), SQLITE_OK)
+            << (err ? err : "");
+    };
+    exec_ok(
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-delayed','default','user_provided','store','standard','public','s1','facade','1','1',0,'[]',1,'h1','keep','2026-06-01T00:00:00Z'),"
+        "('eng-priv','default','user_provided','store','standard','public','s2','facade','1','1',0,'[]',1,'h2','keep','2026-06-01T00:00:00Z')");
+    exec_ok(
+        "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) VALUES"
+        "('default','alice','eng-delayed','2026-06-01T00:00:00Z'),"
+        "('default','alice','eng-priv','2026-06-01T00:00:00Z')");
+    exec_ok(
+        "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel) VALUES"
+        "('def:eng-delayed','default','default','eng-delayed','2026-06-10T00:00:00Z','default')");
+    exec_ok(
+        "INSERT INTO cognizer_frontier_facts(id,tenant_id,cognizer_id,statement_id,source_engram_id,"
+        "fact_kind,asserted_at,metadata_json) VALUES"
+        "('g-delayed','default','default',NULL,'eng-delayed','accessible_source','2026-06-01T00:00:00Z','{}'),"
+        "('g-priv','default','default',NULL,'eng-priv','accessible_source','2026-06-01T00:00:00Z','{}')");
+
+    starling::persistence::MigrationRunner(db).migrate_to_latest();
+
+    auto text_one = [&](const char* sql) {
+        sqlite3_stmt* s = nullptr;
+        EXPECT_EQ(sqlite3_prepare_v2(db, sql, -1, &s, nullptr), SQLITE_OK);
+        std::string out;
+        if (sqlite3_step(s) == SQLITE_ROW) {
+            const auto* p = sqlite3_column_text(s, 0);
+            if (p != nullptr) out = reinterpret_cast<const char*>(p);
+        }
+        sqlite3_finalize(s);
+        return out;
+    };
+    EXPECT_EQ(text_one("SELECT asserted_at FROM cognizer_frontier_facts WHERE id='g-delayed'"),
+              "2026-06-10T00:00:00Z");
+    EXPECT_EQ(count_rows(db, "SELECT COUNT(*) FROM cognizer_frontier_facts WHERE id='g-priv'"), 0);
+    EXPECT_EQ(count_rows(db,
+        "SELECT COUNT(*) FROM cognizer_frontier_facts "
+        "WHERE cognizer_id='__system_tenant__:default' AND source_engram_id='eng-priv'"), 1);
+    sqlite3_close(db);
+}
+
+TEST(MigrationRunner, BackfillsMultiClauseLegacyV3TimezoneLessObservedAtAndMarksCompletion) {
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(open_memory(db));
+    starling::persistence::MigrationRunner(db).migrate_to_latest();
+
+    const std::string payload =
+        "@starling/source-turn-v3 {\"speaker\":\"alice\",\"text\":\"turn zero\","
+        "\"audience\":[\"alice\",\"bob\"],\"session_id\":\"s-legacy\",\"turn_index\":0,"
+        "\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-05-20T14:30:00\"}\n"
+        "@starling/source-turn-v3 {\"speaker\":\"bob\",\"text\":\"turn one\","
+        "\"audience\":[\"alice\",\"bob\"],\"session_id\":\"s-legacy\",\"turn_index\":1,"
+        "\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-05-20T14:31:00\"}";
+
+    {
+        sqlite3_stmt* raw = nullptr;
+        ASSERT_EQ(sqlite3_prepare_v2(
+            db,
+            "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+            "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+            "declared_transformations_json,byte_preserving,content_hash,retention_mode,payload_inline,created_at) "
+            "VALUES('eng-leg-v3','default','user_provided','store','standard','internal','leg-1','facade','1','1',0,'[]',1,'h-leg','audit_retain',?1,'2026-05-20T14:35:00Z')",
+            -1, &raw, nullptr), SQLITE_OK);
+        sqlite3_bind_blob(raw, 1, payload.data(), static_cast<int>(payload.size()), SQLITE_TRANSIENT);
+        ASSERT_EQ(sqlite3_step(raw), SQLITE_DONE);
+        sqlite3_finalize(raw);
+    }
+    char* err = nullptr;
+    ASSERT_EQ(sqlite3_exec(
+        db,
+        "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+        "audience_json,turn_index,observed_at,provenance,content_id) VALUES"
+        "('default','eng-leg-v3','c0','alice','s-legacy','[\"alice\",\"bob\"]',0,'2026-05-20T14:30:00','source_time',''),"
+        "('default','eng-leg-v3','c1','bob','s-legacy','[\"alice\",\"bob\"]',1,'2026-05-20T14:31:00','source_time','');"
+        "DELETE FROM migration_data_state WHERE name='backfill_source_content_ids_v1';",
+        nullptr, nullptr, &err), SQLITE_OK) << (err ? err : "");
+
+    starling::persistence::MigrationRunner(db).migrate_to_latest();
+
+    auto cid_of = [&](const char* clause) {
+        sqlite3_stmt* s = nullptr;
+        EXPECT_EQ(sqlite3_prepare_v2(
+            db, "SELECT COALESCE(content_id,'') FROM source_unit_meta WHERE engram_ref='eng-leg-v3' AND clause_id=?1",
+            -1, &s, nullptr), SQLITE_OK);
+        sqlite3_bind_text(s, 1, clause, -1, SQLITE_STATIC);
+        EXPECT_EQ(sqlite3_step(s), SQLITE_ROW);
+        std::string out(reinterpret_cast<const char*>(sqlite3_column_text(s, 0)));
+        sqlite3_finalize(s);
+        return out;
+    };
+    const std::string exp0 = starling::retrieval::legacy_raw_source_unit_content_id(
+        "s-legacy", 0, "alice", "turn zero", {"alice", "bob"}, "2026-05-20T14:30:00", "source_time");
+    const std::string exp1 = starling::retrieval::legacy_raw_source_unit_content_id(
+        "s-legacy", 1, "bob", "turn one", {"alice", "bob"}, "2026-05-20T14:31:00", "source_time");
+    EXPECT_EQ(cid_of("c0"), exp0);
+    EXPECT_EQ(cid_of("c1"), exp1);
+    EXPECT_EQ(count_rows(db,
+        "SELECT COUNT(*) FROM migration_data_state WHERE name='backfill_source_content_ids_v1'"), 1);
     sqlite3_close(db);
 }

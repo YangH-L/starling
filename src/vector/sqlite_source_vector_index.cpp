@@ -17,6 +17,7 @@
 namespace starling::vector {
 
 using starling::persistence::detail::bind_sv;
+using starling::persistence::detail::column_text_exact;
 using starling::persistence::detail::make_sqlite_error;
 using starling::persistence::StmtHandle;
 
@@ -33,12 +34,6 @@ std::string placeholders(std::size_t count, int first_index) {
         out += std::to_string(first_index + static_cast<int>(i));
     }
     return out;
-}
-
-std::string column_text(sqlite3_stmt* stmt, int column) {
-    const unsigned char* text = sqlite3_column_text(stmt, column);
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    return text != nullptr ? std::string(reinterpret_cast<const char*>(text)) : std::string();
 }
 
 }  // namespace
@@ -107,14 +102,14 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
 {
     // 空可见集 = 什么都没授权（fail closed）。直接在 SQL 之前返回，
     // 避免把"空 IN ()"变成"不过滤"。
-    if (top_k <= 0 || query.empty()) {
+    if (top_k <= 0 || query.empty() || scope.visible_engrams.empty()) {
         return {};
     }
 
-    // 过滤顺序刻意与排序无关：可见集、租户、状态、维度、时间全部在 SQL 里，
+    // 过滤顺序刻意与排序无关：可见集、租户、状态、维度、模型、时间全部在 SQL 里，
     // 出库的每一行都已是合格候选。
     const std::string visible_placeholders =
-        placeholders(scope.visible_engrams.size(), 5);
+        placeholders(scope.visible_engrams.size(), 6);
     const std::string sql =
         "SELECT m.engram_ref, m.clause_id, m.speaker, m.session_id, m.observed_at,"
         "       v.index_vector"
@@ -123,19 +118,20 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
         "   AND m.engram_ref = v.engram_ref AND m.clause_id = v.clause_id"
         " JOIN engrams e ON e.id = v.engram_ref AND e.tenant_id = v.tenant_id"
         " WHERE v.tenant_id = ?1 AND v.status = 'embedded' AND v.dim = ?2"
-        // 擦除与保留策略：与 source_retriever.cpp:1497-1498 对齐。擦除后
-        // 读侧立即不可见，不等异步清理。
+        "   AND (?5 = '' OR v.model = ?5)"
+        // 擦除与保留策略：与 source_retriever.cpp 对齐。擦除后读侧立即不可见。
         "   AND e.erased_at IS NULL AND e.retention_mode = 'audit_retain'"
         "   AND e.payload_inline IS NOT NULL"
-        // 时间三重界里的 unit 级两界（as_of 上界、无可信时间是否放行）在 SQL 内完成
-        // ——若留到 C++ 再判，NULL 行已经被 WHERE 丢掉，include_unknown_time 永远无效。
+        // 时间三重界里的 unit 级两界（as_of 上界、无可信时间是否放行）使用精确纳秒键。
         "   AND ((m.observed_at IS NOT NULL"
-        "         AND (?3 = '' OR (CASE WHEN julianday(m.observed_at) IS NOT NULL AND julianday(?3) IS NOT NULL"
-        "                               THEN julianday(m.observed_at) <= julianday(?3)"
-        "                               ELSE m.observed_at <= ?3 END)))"
-        "        OR (?4 = 1 AND m.observed_at IS NULL))"
+        "         AND (?3 = '' OR (starling_ts_key(?3) IS NOT NULL"
+        "                          AND starling_ts_key(m.observed_at) IS NOT NULL"
+        "                          AND starling_ts_key(m.observed_at) <= starling_ts_key(?3))))"
+        "        OR (?4 = 1 AND m.observed_at IS NULL AND (?3 = '' OR starling_ts_key(?3) IS NOT NULL)))"
         // 时间三重界：as_of 同时约束 engram 创建时刻与每句 observed_at。
-        "   AND (?3 = '' OR julianday(e.created_at) <= julianday(?3))"
+        "   AND (?3 = '' OR (starling_ts_key(?3) IS NOT NULL"
+        "                    AND starling_ts_key(e.created_at) IS NOT NULL"
+        "                    AND starling_ts_key(e.created_at) <= starling_ts_key(?3)))"
         "   AND v.engram_ref IN (" + visible_placeholders + ")"
         " ORDER BY v.engram_ref, v.clause_id";
 
@@ -149,7 +145,8 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
     sqlite3_bind_int(handle.get(), 2, static_cast<int>(query.size()));
     bind_sv(handle.get(), 3, scope.as_of);
     sqlite3_bind_int(handle.get(), 4, scope.include_unknown_time ? 1 : 0);
-    int index = 5;
+    bind_sv(handle.get(), 5, scope.model);
+    int index = 6;
     for (const auto& engram : scope.visible_engrams) {
         bind_sv(handle.get(), index, engram);
         ++index;
@@ -171,10 +168,10 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
         }
 
         SourceVectorHit hit;
-        hit.engram_ref = column_text(handle.get(), 0);
-        hit.clause_id = column_text(handle.get(), 1);
-        hit.speaker = column_text(handle.get(), 2);
-        hit.session_id = column_text(handle.get(), 3);
+        hit.engram_ref = column_text_exact(handle.get(), 0);
+        hit.clause_id = column_text_exact(handle.get(), 1);
+        hit.speaker = column_text_exact(handle.get(), 2);
+        hit.session_id = column_text_exact(handle.get(), 3);
         hit.score = cosine(query, vec);
         hits.push_back(std::move(hit));
     }

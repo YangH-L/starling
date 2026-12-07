@@ -394,6 +394,8 @@ struct EmbedPendingOutcome {
     int failed = 0;
     int source_embedded = 0;
     int source_failed = 0;
+    int exhausted = 0;
+    int source_exhausted = 0;
 };
 
 EmbedPendingOutcome embed_pending(persistence::SqliteAdapter& adapter,

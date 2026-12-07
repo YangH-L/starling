@@ -20,6 +20,7 @@ struct SemanticRetrieverParams {
     bool include_volatile = false;
     bool exclude_tom_inferred = false;
     bool exclude_statement_objects = false;
+    std::string as_of_iso8601;
 };
 struct SemanticScored { StatementRow row; double score; };
 struct SemanticResult {

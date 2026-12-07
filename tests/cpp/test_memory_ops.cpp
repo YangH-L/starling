@@ -702,14 +702,16 @@ TEST(EmbedPending, ContinuesPastPartialSourceFailureAndStopsAtMaxRetry) {
     EXPECT_EQ(row_count(a->connection(),
         "SELECT COUNT(*) FROM source_unit_vectors WHERE status='failed' AND retry_count=3"), 1);
 
-    // P2 #2: Subsequent embed_pending call with 0 new work must STILL report the permanently
-    // failed/exhausted row instead of returning 0 failures!
+    // P2 #2 + P2 #5: Subsequent embed_pending call with 0 new work keeps attempt failure counts at 0
+    // while surfacing live exhausted counts separately until the underlying row is forgotten/erased.
     const auto repeat = embed_pending(*a, worker, "2026-06-11T10:06:00Z");
     EXPECT_EQ(repeat.embedded, 0);
     EXPECT_EQ(repeat.source_embedded, 0);
-    EXPECT_GE(repeat.source_failed, 1);
+    EXPECT_EQ(repeat.source_failed, 0);
+    EXPECT_EQ(repeat.source_exhausted, 1);
 
-    // Same for exhausted statement vectors: retry_count >= max_retry stays visible in failed count.
+    // Same for exhausted statement vectors: retry_count >= max_retry surfaces in exhausted,
+    // and disappears from exhausted once the failed statement is forgotten.
     ASSERT_NO_FATAL_FAILURE(seed_pending_statements(*a, 1));
     ScriptedEmbedder stmt_down(ScriptedEmbedder::Mode::AlwaysDown);
     embedding::EmbeddingWorker stmt_worker(*a, stmt_down, stmt_idx);
@@ -719,7 +721,33 @@ TEST(EmbedPending, ContinuesPastPartialSourceFailureAndStopsAtMaxRetry) {
     ASSERT_EQ(row_count(a->connection(),
         "SELECT COUNT(*) FROM statement_vectors WHERE status='failed' AND retry_count>=3"), 1);
     const auto stmt_repeat = embed_pending(*a, stmt_worker, "2026-06-11T10:08:00Z");
-    EXPECT_GE(stmt_repeat.failed, 1);
+    EXPECT_EQ(stmt_repeat.failed, 0);
+    EXPECT_EQ(stmt_repeat.exhausted, 1);
+    EXPECT_EQ(stmt_repeat.source_exhausted, 0);   // stmt_worker has source lane disabled
+
+    // With a source-aware worker, both live exhausted counts appear while failures stay 0.
+    embedding::EmbeddingWorker both_worker(*a, stmt_down, stmt_idx, {}, &source_idx);
+    const auto both_repeat = embed_pending(*a, both_worker, "2026-06-11T10:08:30Z");
+    EXPECT_EQ(both_repeat.failed, 0);
+    EXPECT_EQ(both_repeat.source_failed, 0);
+    EXPECT_EQ(both_repeat.exhausted, 1);
+    EXPECT_EQ(both_repeat.source_exhausted, 1);
+
+    // Forgetting the failed statement and erasing the failed source engram drops exhausted counts to 0.
+    std::string failed_stmt_id;
+    {
+        persistence::Stmt st(a->connection().raw(), "SELECT id FROM statements LIMIT 1");
+        ASSERT_TRUE(st.step_row());
+        failed_stmt_id = reinterpret_cast<const char*>(sqlite3_column_text(st.raw(), 0));
+    }
+    ASSERT_EQ(forget(*a, "default", {failed_stmt_id}, "2026-06-11T10:09:00Z"), 1);
+    a->connection().exec("UPDATE engrams SET erased_at='2026-06-11T10:09:00Z'");
+    const auto after_cleanup = embed_pending(*a, stmt_worker, "2026-06-11T10:10:00Z");
+    EXPECT_EQ(after_cleanup.failed, 0);
+    EXPECT_EQ(after_cleanup.exhausted, 0);
+    const auto src_after_cleanup = embed_pending(*a, worker, "2026-06-11T10:10:01Z");
+    EXPECT_EQ(src_after_cleanup.source_failed, 0);
+    EXPECT_EQ(src_after_cleanup.source_exhausted, 0);
 }
 
 // ── 设置页「危险区」:clear_tenant ───────────────────────────────────────────

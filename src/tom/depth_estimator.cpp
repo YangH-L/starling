@@ -153,8 +153,8 @@ int estimate(
             "SELECT nesting_depth, COUNT(*) FROM statements"
             " WHERE tenant_id  = ?"
             "   AND holder_id  = ?"
-            "   AND observed_at   >= ?"
-            "   AND observed_at   <= ?"
+            "   AND starling_ts_key(observed_at) >= starling_ts_key(?)"
+            "   AND starling_ts_key(observed_at) <= starling_ts_key(?)"
             "   AND consolidation_state IN ('consolidated', 'archived')"
             " GROUP BY nesting_depth",
             -1, &raw, nullptr) != SQLITE_OK) {

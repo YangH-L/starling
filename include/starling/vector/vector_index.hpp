@@ -6,6 +6,8 @@
 #include <vector>
 #include "starling/persistence/connection.hpp"
 
+struct sqlite3_stmt;
+
 namespace starling::vector {
 
 struct ScoredId { std::string stmt_id; double score; };  // score = cosine
@@ -21,7 +23,13 @@ struct SearchScope {
     bool include_volatile = false;
     bool exclude_tom_inferred = false;
     bool exclude_statement_objects = false;
+    std::optional<std::string> as_of_iso8601 = std::nullopt;
 };
+
+// Builds shared SQL WHERE predicates (aliased to `alias`, e.g., "s") and binds
+// named `:scope_*` parameters for SearchScope parity across SQLite and zvec.
+std::string search_scope_sql_where(std::string_view alias = "s");
+void bind_search_scope_where(sqlite3_stmt* stmt, const SearchScope& scope);
 
 class VectorIndex {
 public:

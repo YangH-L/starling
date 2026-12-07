@@ -856,7 +856,7 @@ class WorldPool:
             lease = self.lease(name, build=False, touch=False)
         except WorldSwitchError as exc:
             if exc.code in ("world_busy", "world_not_found"):
-                return {**rec, "source_units": 0}
+                return rec
             raise
         try:
             with lease as engine:
@@ -881,7 +881,7 @@ class WorldPool:
             }
         except Exception:  # noqa: BLE001 — 统计缓存是尽力而为
             logger.warning("cannot backfill source_units cache for %s", name, exc_info=True)
-            return {**rec, "source_units": 0}
+            return rec
 
     def list_worlds(self, labels: dict | None = None, offset: int = 0, limit: int = 50) -> dict:
         """注册表的一页 {"worlds": [记录], "total"}（C++ RegistryDb::list：标签全部匹配；写过的世界按最近写入

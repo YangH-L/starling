@@ -149,7 +149,7 @@ def test_signatures_match_the_spec():
     ]
     assert _sig(RemoteMemory.working_set) == [
         ("interlocutor", POS, None), ("goal", KW, None), ("token_budget", KW, 2000),
-        ("recall_k", KW, 5), ("include_volatile", KW, True),
+        ("recall_k", KW, 5), ("as_of", KW, None), ("include_volatile", KW, True),
     ]
     assert _sig(RemoteMemory.nested_beliefs) == [
         ("about", POS, None), ("as_of", KW, None), ("max_unwrap", KW, 4),
@@ -527,3 +527,15 @@ def test_content_ids_takes_statement_ids_like_memory(svc):
     service.call_results["content_ids"] = {"s1": "c" * 64}
     assert mem.content_ids(statement_ids=["s1"]) == {"s1": "c" * 64}
     assert service.bodies("/call")[-1]["args"] == {"ids": ["s1"]}
+
+
+def test_working_set_forwards_nanosecond_as_of_cutoff(svc):
+    """P2 #3 + coordination: RemoteMemory.working_set forwards high-precision as_of over /call."""
+    service, client = svc
+    mem = client.open("w1", holder="bob")
+    service.call_results["working_set"] = {"render": "## About you", "blocks": [], "truncated": []}
+    res = mem.working_set("alice", goal="status", as_of="2026-06-01T02:00:00.123456789Z")
+    assert res.render == "## About you"
+    sent = service.bodies("/call")[-1]["args"]
+    assert sent["interlocutor"] == "alice"
+    assert sent["as_of"] == "2026-06-01T02:00:00.123456789Z"

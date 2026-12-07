@@ -1,6 +1,7 @@
 #include "starling/retrieval/structured_claim_retriever.hpp"
 
 #include "starling/extractor/claim_contract.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/retrieval/claim_evidence.hpp"
 
 #include <algorithm>
@@ -92,10 +93,12 @@ StructuredClaimView select_structured_claims(
             ++view.excluded_invalid_evidence;
             continue;
         }
-        if (!request.as_of_iso8601.empty() && !row.observed_at.empty() &&
-            row.observed_at > request.as_of_iso8601) {
-            ++view.excluded_missing_order;
-            continue;
+        if (!request.as_of_iso8601.empty() && !row.observed_at.empty()) {
+            const auto cmp = persistence::try_compare_timestamps(row.observed_at, request.as_of_iso8601);
+            if (!cmp.has_value() || *cmp > 0) {
+                ++view.excluded_missing_order;
+                continue;
+            }
         }
         eligible.push_back(row);
         temporal_candidates.push_back(TemporalEvidenceCandidate{row, row.confidence});
@@ -129,8 +132,15 @@ StructuredClaimView select_structured_claims(
         }
     } else {
         std::sort(eligible.begin(), eligible.end(), [](const auto& left, const auto& right) {
-            return std::tie(left.confidence, left.observed_at, left.id) >
-                   std::tie(right.confidence, right.observed_at, right.id);
+            if (left.confidence != right.confidence) {
+                return left.confidence > right.confidence;
+            }
+            const auto lkey = persistence::canonical_utc_timestamp_key(left.observed_at).value_or(left.observed_at);
+            const auto rkey = persistence::canonical_utc_timestamp_key(right.observed_at).value_or(right.observed_at);
+            if (lkey != rkey) {
+                return lkey > rkey;
+            }
+            return left.id > right.id;
         });
         if (eligible.size() > static_cast<std::size_t>(request.limit)) {
             eligible.resize(static_cast<std::size_t>(request.limit));

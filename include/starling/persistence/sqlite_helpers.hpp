@@ -31,6 +31,28 @@ inline void bind_sv(sqlite3_stmt* s, int idx, std::string_view v) {
     sqlite3_bind_text(s, idx, v.data(), static_cast<int>(v.size()), SQLITE_TRANSIENT);
 }
 
+// Reads a SQLite TEXT column with explicit sqlite3_column_bytes length so embedded
+// NUL bytes are never silently truncated into C strings.
+inline std::string column_text_exact(sqlite3_stmt* s, int col) {
+    if (sqlite3_column_type(s, col) == SQLITE_NULL) {
+        return {};
+    }
+    const int nbytes = sqlite3_column_bytes(s, col);
+    if (nbytes <= 0) {
+        return {};
+    }
+    const auto* raw = sqlite3_column_text(s, col);
+    if (raw == nullptr) {
+        return {};
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    return std::string(reinterpret_cast<const char*>(raw), static_cast<std::size_t>(nbytes));
+}
+
+inline bool has_embedded_nul(std::string_view sv) noexcept {
+    return sv.find('\0') != std::string_view::npos;
+}
+
 // ISO-8601 UTC string with second precision. Whole-second precision is
 // intentional — outbox_sequence is the authoritative ordering key; created_at
 // and inbox timestamps are for human inspection and TTL math, not ordering.

@@ -460,4 +460,78 @@ TEST(MemoryDigest, SharedSourceSensitiveAndClockInvariant) {
     EXPECT_EQ(digest(a->connection(), kTenant), base_a);
 }
 
+TEST(MemoryDigest, NestedContentIdsAreInvariantAcrossBatchSizesAndOrders) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    insert_engram(conn, "eng-n1", "ch-n1");
+
+    // Seed inner -> mid -> outer nested chain in statements.
+    insert_statement(conn, StatementSpec{.id = "inner-1", .object_value = "launch ready", .engram_id = "eng-n1"});
+    persistence::Stmt ins_mid(
+        conn.raw(),
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,subject_kind,"
+        "subject_id,predicate,object_kind,object_value,canonical_object_hash,modality,"
+        "polarity,confidence,observed_at,salience,affect_json,activation,last_accessed,"
+        "provenance,evidence_json,consolidation_state,review_status,nesting_depth,"
+        "created_at,updated_at) VALUES(?1,?2,'bob','first_person','cognizer','alice',"
+        "'believes','statement',?3,'h-mid','believes','pos',0.8,'2026-01-01T00:00:00Z',"
+        "0.5,'{}',0.0,'2026-10-28T00:00:00Z','tom_inferred','[]','consolidated','approved',"
+        "1,'2026-10-28T00:00:00Z','2026-10-28T00:00:00Z')");
+    ins_mid.bind("mid-1", kTenant, "inner-1");
+    ins_mid.step_done();
+
+    persistence::Stmt ins_outer(
+        conn.raw(),
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,subject_kind,"
+        "subject_id,predicate,object_kind,object_value,canonical_object_hash,modality,"
+        "polarity,confidence,observed_at,salience,affect_json,activation,last_accessed,"
+        "provenance,evidence_json,consolidation_state,review_status,nesting_depth,"
+        "created_at,updated_at) VALUES(?1,?2,'carol','first_person','cognizer','bob',"
+        "'believes','statement',?3,'h-out','believes','pos',0.8,'2026-01-01T00:00:00Z',"
+        "0.5,'{}',0.0,'2026-10-28T00:00:00Z','tom_inferred','[]','consolidated','approved',"
+        "2,'2026-10-28T00:00:00Z','2026-10-28T00:00:00Z')");
+    ins_outer.bind("outer-1", kTenant, "mid-1");
+    ins_outer.step_done();
+
+    const std::string cid_outer_only = content_ids(conn, kTenant, {"outer-1"}).at("outer-1");
+    const std::string cid_outer_first = content_ids(conn, kTenant, {"outer-1", "mid-1", "inner-1"}).at("outer-1");
+    const std::string cid_inner_first = content_ids(conn, kTenant, {"inner-1", "mid-1", "outer-1"}).at("outer-1");
+    EXPECT_NE(cid_outer_only, "missing");
+    EXPECT_EQ(cid_outer_first, cid_outer_only);
+    EXPECT_EQ(cid_inner_first, cid_outer_only);
+
+    // Clone into b with completely different statement UUIDs and check full digest equals.
+    auto b = make_adapter();
+    auto& bconn = b->connection();
+    insert_engram(bconn, "eng-n2", "ch-n1");
+    insert_statement(bconn, StatementSpec{.id = "u-inner", .object_value = "launch ready", .engram_id = "eng-n2"});
+    persistence::Stmt b_mid(
+        bconn.raw(),
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,subject_kind,"
+        "subject_id,predicate,object_kind,object_value,canonical_object_hash,modality,"
+        "polarity,confidence,observed_at,salience,affect_json,activation,last_accessed,"
+        "provenance,evidence_json,consolidation_state,review_status,nesting_depth,"
+        "created_at,updated_at) VALUES(?1,?2,'bob','first_person','cognizer','alice',"
+        "'believes','statement',?3,'h-mid','believes','pos',0.8,'2026-01-01T00:00:00Z',"
+        "0.5,'{}',0.0,'2026-10-28T00:00:00Z','tom_inferred','[]','consolidated','approved',"
+        "1,'2026-10-28T00:00:00Z','2026-10-28T00:00:00Z')");
+    b_mid.bind("u-mid", kTenant, "u-inner");
+    b_mid.step_done();
+    persistence::Stmt b_outer(
+        bconn.raw(),
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,subject_kind,"
+        "subject_id,predicate,object_kind,object_value,canonical_object_hash,modality,"
+        "polarity,confidence,observed_at,salience,affect_json,activation,last_accessed,"
+        "provenance,evidence_json,consolidation_state,review_status,nesting_depth,"
+        "created_at,updated_at) VALUES(?1,?2,'carol','first_person','cognizer','bob',"
+        "'believes','statement',?3,'h-out','believes','pos',0.8,'2026-01-01T00:00:00Z',"
+        "0.5,'{}',0.0,'2026-10-28T00:00:00Z','tom_inferred','[]','consolidated','approved',"
+        "2,'2026-10-28T00:00:00Z','2026-10-28T00:00:00Z')");
+    b_outer.bind("u-outer", kTenant, "u-mid");
+    b_outer.step_done();
+
+    EXPECT_EQ(content_ids(bconn, kTenant, {"u-outer"}).at("u-outer"), cid_outer_only);
+    EXPECT_EQ(digest(a->connection(), kTenant), digest(b->connection(), kTenant));
+}
+
 }  // namespace starling::memoryops

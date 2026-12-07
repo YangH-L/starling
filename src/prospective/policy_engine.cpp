@@ -289,7 +289,10 @@ std::vector<ExpiredCommitment> collect_expired_active_commitments(
     std::vector<ExpiredCommitment> rows;
     const char* sql =
         "SELECT stmt_id, tenant_id FROM commitments "
-        "WHERE state='ACTIVE' AND deadline IS NOT NULL AND deadline <= ?";
+        "WHERE state='ACTIVE' AND deadline IS NOT NULL AND deadline <> '' "
+        "AND starling_ts_key(?1) IS NOT NULL "
+        "AND starling_ts_key(deadline) IS NOT NULL "
+        "AND starling_ts_key(deadline) <= starling_ts_key(?1)";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
         return rows;

@@ -26,6 +26,7 @@
 #include "starling/governance/tick_load_shedding.hpp"
 #include "starling/governance/write_gate.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/projection/projection_maintainer.hpp"
 #include "starling/replay/replay_scheduler.hpp"
 #include "starling/retrieval/retrieval_planner.hpp"
@@ -852,20 +853,38 @@ EmbedPendingOutcome embed_pending(persistence::SqliteAdapter& adapter,
             break;
         }
     }
-    auto count_exhausted = [&](const char* table_name) -> int {
-        if (!persistence::detail::table_exists(conn.raw(), table_name)) {
+    auto count_stmt_exhausted = [&]() -> int {
+        if (!persistence::detail::table_exists(conn.raw(), "statement_vectors") ||
+            !persistence::detail::table_exists(conn.raw(), "statements")) {
             return 0;
         }
-        const std::string sql =
-            std::string("SELECT COUNT(*) FROM ") + table_name +
-            " WHERE status = 'failed' AND retry_count >= ?1";
-        persistence::Stmt q(conn.raw(), sql.c_str());
+        persistence::Stmt q(
+            conn.raw(),
+            "SELECT COUNT(*) FROM statement_vectors v "
+            "JOIN statements s ON s.id = v.stmt_id AND s.tenant_id = v.tenant_id "
+            "WHERE v.status = 'failed' AND v.retry_count >= ?1 "
+            "  AND s.consolidation_state NOT IN ('archived','forgotten')");
         q.bind(worker.max_retry());
         return q.step_row() ? sqlite3_column_int(q.raw(), 0) : 0;
     };
-    out.failed = std::max(out.failed, count_exhausted("statement_vectors"));
+    auto count_source_exhausted = [&]() -> int {
+        if (!persistence::detail::table_exists(conn.raw(), "source_unit_vectors") ||
+            !persistence::detail::table_exists(conn.raw(), "engrams")) {
+            return 0;
+        }
+        persistence::Stmt q(
+            conn.raw(),
+            "SELECT COUNT(*) FROM source_unit_vectors v "
+            "JOIN engrams e ON e.id = v.engram_ref AND e.tenant_id = v.tenant_id "
+            "WHERE v.status = 'failed' AND v.retry_count >= ?1 "
+            "  AND e.erased_at IS NULL AND e.retention_mode = 'audit_retain' "
+            "  AND e.payload_inline IS NOT NULL");
+        q.bind(worker.max_retry());
+        return q.step_row() ? sqlite3_column_int(q.raw(), 0) : 0;
+    };
+    out.exhausted = count_stmt_exhausted();
     if (worker.has_source_index()) {
-        out.source_failed = std::max(out.source_failed, count_exhausted("source_unit_vectors"));
+        out.source_exhausted = count_source_exhausted();
     }
     return out;
 }
@@ -1068,6 +1087,7 @@ bool integrity_ok(const std::filesystem::path& path) {
                 (raw != nullptr ? sqlite3_errmsg(raw) : "alloc failure"),
             code);
     }
+    persistence::register_sqlite_functions(handle.get());
     persistence::Stmt check(handle.get(), "PRAGMA integrity_check");
     if (!check.step_row()) { return false; }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)

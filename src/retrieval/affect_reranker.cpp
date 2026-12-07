@@ -1,4 +1,5 @@
 #include "starling/retrieval/affect_reranker.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/retrieval/claim_evidence.hpp"
 
 #include <algorithm>
@@ -10,31 +11,47 @@ namespace starling::retrieval {
 
 namespace {
 double parse_iso_epoch(std::string_view iso) {
-    if (iso.empty()) { return 0.0;
-}
-    std::tm tm{}; int y, mo, d, h, mi, s;
-    if (std::sscanf(std::string(iso).c_str(), "%d-%d-%dT%d:%d:%d",
-                    &y, &mo, &d, &h, &mi, &s) != 6) { return 0.0;
-}
+    if (iso.empty()) { return 0.0; }
+    const auto key = persistence::canonical_utc_timestamp_key(iso);
+    std::string normalized;
+    std::string_view src = iso;
+    if (key.has_value()) {
+        normalized = *key;
+        src = normalized;
+    }
+    std::tm tm{}; int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+    if (std::sscanf(std::string(src).c_str(), "%d-%d-%dT%d:%d:%d",
+                    &y, &mo, &d, &h, &mi, &s) != 6) { return 0.0; }
     tm.tm_year = y - 1900; tm.tm_mon = mo - 1; tm.tm_mday = d;
     tm.tm_hour = h; tm.tm_min = mi; tm.tm_sec = s;
-    return static_cast<double>(timegm(&tm));
+    double secs = static_cast<double>(timegm(&tm));
+    if (key.has_value() && key->size() == 30 && (*key)[19] == '.') {
+        double frac = 0.0;
+        double scale = 0.1;
+        for (std::size_t i = 20; i < 29; ++i) {
+            frac += static_cast<double>((*key)[i] - '0') * scale;
+            scale *= 0.1;
+        }
+        secs += frac;
+    }
+    return secs;
 }
 double clamp01(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
 }  // namespace
 
 double recency_factor(std::string_view observed_at_iso, std::string_view as_of_iso) {
     const double dt = parse_iso_epoch(as_of_iso) - parse_iso_epoch(observed_at_iso);
-    if (dt <= 0.0) { return 1.0;
-}
+    if (dt <= 0.0) { return 1.0; }
     return std::exp(-dt / (30.0 * 86400.0));
 }
 
 double activation_level(double activation) { return clamp01(activation); }
 
 double temporal_distance_penalty(const StatementRow& row, std::string_view as_of_iso) {
-    if (row.valid_to.empty()) { return 0.0;
-}
+    if (row.valid_to.empty()) { return 0.0; }
+    if (const auto cmp = persistence::try_compare_timestamps(row.valid_to, as_of_iso)) {
+        return *cmp <= 0 ? 0.3 : 0.0;
+    }
     return parse_iso_epoch(row.valid_to) <= parse_iso_epoch(as_of_iso) ? 0.3 : 0.0;
 }
 

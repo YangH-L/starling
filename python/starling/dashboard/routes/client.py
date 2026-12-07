@@ -90,6 +90,13 @@ class ConnectBody(_Body):
 class SessionBody(_Body):
     session_id: str
 
+    @field_validator("session_id")
+    @classmethod
+    def _check_session_nul(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("session_id must not contain NUL bytes")
+        return value
+
 
 class OpenBody(_Body):
     session_id: str
@@ -97,6 +104,13 @@ class OpenBody(_Body):
     holder: str = Field(min_length=1)          # 修复轮 1 F3：空 holder 是 0039 无主旧行的标记，不能当 holder 用
     read_only: bool = False
     settings: dict | None = None
+
+    @field_validator("session_id", "world", "holder")
+    @classmethod
+    def _check_nul_bytes(cls, value: str, info) -> str:
+        if "\x00" in value:
+            raise ValueError(f"{info.field_name} must not contain NUL bytes")
+        return value
 
     @field_validator("holder")
     @classmethod
@@ -134,8 +148,8 @@ class _RecallArgs(_Body):
 
 
 def _validate_nonempty_str(value: str, name: str) -> str:
-    if not value.strip():
-        raise ValueError(f"{name} must not be empty")
+    if "\x00" in value or not value.strip():
+        raise ValueError(f"{name} must not be empty or contain NUL bytes")
     return value
 
 
@@ -143,10 +157,10 @@ def _validate_iso_ts(value: str | None, name: str) -> str | None:
     if value is None:
         return None
     s = value.strip()
-    if not s:
+    if not s or "\x00" in s:
         raise ValueError(f"{name} must not be empty")
     try:
-        datetime.fromisoformat(s.replace("Z", "+00:00") if s.endswith("Z") else s)
+        _core.normalize_utc_timestamp(s, False)
     except ValueError as exc:
         raise ValueError(f"{name} must be an ISO-8601 timestamp") from exc
     return s
@@ -165,7 +179,7 @@ class _RememberEventArgs(_Body):
         if value is None:
             return None
         cleaned = [item.strip() for item in value]
-        if not cleaned or any(not item for item in cleaned):
+        if not cleaned or any(not item or "\x00" in item for item in cleaned):
             raise ValueError("audience must be a non-empty list of non-empty strings")
         return cleaned
 
@@ -191,7 +205,7 @@ class _RetainSourceTurnsArgs(_Body):
     @field_validator("allowed_holders")
     @classmethod
     def _check_allowed_holders(cls, value: list[str]) -> list[str]:
-        if not value or any(not item.strip() for item in value):
+        if not value or any("\x00" in item or not item.strip() for item in value):
             raise ValueError("allowed_holders must be a non-empty list of non-empty strings")
         return value
 
@@ -202,7 +216,7 @@ class _RetainSourceTurnsArgs(_Body):
             aud = turn.get("audience")
             if not isinstance(aud, list) or not aud:
                 raise ValueError("each turn must carry a non-empty audience list")
-            if any(not isinstance(member, str) or not member.strip() for member in aud):
+            if any(not isinstance(member, str) or "\x00" in member or not member.strip() for member in aud):
                 raise ValueError("turn audience entries must be non-empty strings")
         return value
 
@@ -566,7 +580,7 @@ def _world_item(pool, rec: dict, open_worlds: set[str], closing: set[str]) -> di
         live = pool.live_stats(name)
         counts = live if live is not None else {
             "holders": rec["holders"], "statements": rec["statements"],
-            "source_units": max(0, int(rec["source_units"])), "last_write_at": rec["last_write_at"]}
+            "source_units": int(rec["source_units"]), "last_write_at": rec["last_write_at"]}
     else:
         resolved = pool.backfill_closed_source_units(rec)
         counts = {"holders": resolved["holders"], "statements": resolved["statements"],

@@ -413,26 +413,73 @@ bool CommitmentEngine::renegotiate(persistence::Connection& conn,
 // ── pending ──────────────────────────────────────────────────────────────────
 
 std::vector<CommitmentView> CommitmentEngine::pending(persistence::Connection& conn,
-        std::string_view tenant_id, std::string_view holder_id, std::string_view interlocutor_id) {
-    const char* sql =
-        "SELECT c.stmt_id, c.state, COALESCE(c.deadline,''), s.subject_id, s.predicate, s.object_value,"
-        "       EXISTS(SELECT 1 FROM commitment_triggers t"
-        "              WHERE t.commitment_stmt_id=c.stmt_id AND t.tenant_id=c.tenant_id"
-        "                AND t.status='fired') AS fired"
-        "  FROM commitments c JOIN statements s ON s.id=c.stmt_id AND s.tenant_id=c.tenant_id"
-        " WHERE c.tenant_id=?1 AND c.state='ACTIVE' AND s.holder_id=?2"
-        "   AND (?3='' OR s.subject_id=?3 OR s.object_value=?3)"
-        " ORDER BY c.deadline";
+        std::string_view tenant_id, std::string_view holder_id,
+        std::string_view interlocutor_id, std::string_view as_of_iso8601) {
+    const std::string sql = as_of_iso8601.empty()
+        ? std::string(
+            "SELECT c.stmt_id, c.state, COALESCE(c.deadline,''), s.subject_id, s.predicate, s.object_value,"
+            "       EXISTS(SELECT 1 FROM commitment_triggers t"
+            "              WHERE t.commitment_stmt_id=c.stmt_id AND t.tenant_id=c.tenant_id"
+            "                AND t.status='fired') AS fired"
+            "  FROM commitments c JOIN statements s ON s.id=c.stmt_id AND s.tenant_id=c.tenant_id"
+            " WHERE c.tenant_id=?1 AND c.state='ACTIVE' AND s.holder_id=?2"
+            "   AND (?3='' OR s.subject_id=?3 OR s.object_value=?3)"
+            "   AND (s.perceived_by_json IS NULL OR s.perceived_by_json=''"
+            "        OR (json_valid(s.perceived_by_json) AND json_type(s.perceived_by_json)='array'"
+            "            AND (json_array_length(s.perceived_by_json)=0"
+            "                 OR EXISTS (SELECT 1 FROM json_each(s.perceived_by_json) AS _pb"
+            "                            WHERE _pb.value=?2))))"
+            " ORDER BY starling_ts_key(COALESCE(c.deadline,'')), c.deadline")
+        : std::string(
+            "SELECT c.stmt_id,"
+            "       CASE WHEN c.state='ACTIVE' THEN 'ACTIVE' ELSE 'ACTIVE' END,"
+            "       COALESCE(c.deadline,''), s.subject_id, s.predicate, s.object_value,"
+            "       EXISTS(SELECT 1 FROM commitment_triggers t"
+            "              WHERE t.commitment_stmt_id=c.stmt_id AND t.tenant_id=c.tenant_id"
+            "                AND t.status='fired'"
+            "                AND starling_ts_key(t.created_at) IS NOT NULL"
+            "                AND starling_ts_key(t.created_at) <= starling_ts_key(?4)"
+            "                AND (t.kind <> 'time' OR COALESCE(json_extract(t.spec_json,'$.at'),'')=''"
+            "                     OR (starling_ts_key(json_extract(t.spec_json,'$.at')) IS NOT NULL"
+            "                         AND starling_ts_key(json_extract(t.spec_json,'$.at')) <= starling_ts_key(?4)))) AS fired"
+            "  FROM commitments c JOIN statements s ON s.id=c.stmt_id AND s.tenant_id=c.tenant_id"
+            " WHERE c.tenant_id=?1 AND s.holder_id=?2"
+            "   AND (?3='' OR s.subject_id=?3 OR s.object_value=?3)"
+            "   AND starling_ts_key(?4) IS NOT NULL"
+            "   AND starling_ts_key(c.created_at) IS NOT NULL"
+            "   AND starling_ts_key(c.created_at) <= starling_ts_key(?4)"
+            "   AND (c.state='ACTIVE'"
+            "        OR (starling_ts_key(c.updated_at) IS NOT NULL"
+            "            AND starling_ts_key(c.updated_at) > starling_ts_key(?4)))"
+            "   AND s.consolidation_state <> 'forgotten'"
+            "   AND s.review_status NOT IN ('rejected','pending_review')"
+            "   AND (s.observed_at IS NULL OR s.observed_at=''"
+            "        OR (starling_ts_key(s.observed_at) IS NOT NULL"
+            "            AND starling_ts_key(s.observed_at) <= starling_ts_key(?4)))"
+            "   AND (s.valid_from IS NULL OR s.valid_from=''"
+            "        OR (starling_ts_key(s.valid_from) IS NOT NULL"
+            "            AND starling_ts_key(s.valid_from) <= starling_ts_key(?4)))"
+            "   AND (s.valid_to IS NULL OR s.valid_to=''"
+            "        OR (starling_ts_key(s.valid_to) IS NOT NULL"
+            "            AND starling_ts_key(s.valid_to) > starling_ts_key(?4)))"
+            "   AND (s.perceived_by_json IS NULL OR s.perceived_by_json=''"
+            "        OR (json_valid(s.perceived_by_json) AND json_type(s.perceived_by_json)='array'"
+            "            AND (json_array_length(s.perceived_by_json)=0"
+            "                 OR EXISTS (SELECT 1 FROM json_each(s.perceived_by_json) AS _pb"
+            "                            WHERE _pb.value=?2))))"
+            " ORDER BY starling_ts_key(COALESCE(c.deadline,'')), c.deadline");
     sqlite3* db = conn.raw();
     sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
         throw make_sqlite_error(db, "CommitmentEngine::pending prepare");
     StmtHandle h{raw};
     bind_sv(raw, 1, tenant_id);
     bind_sv(raw, 2, holder_id);
     bind_sv(raw, 3, interlocutor_id);
-    auto t = [raw](int i){ const unsigned char* c=sqlite3_column_text(raw,i);
-                           return c ? std::string(reinterpret_cast<const char*>(c)) : std::string(); };
+    if (!as_of_iso8601.empty()) {
+        bind_sv(raw, 4, as_of_iso8601);
+    }
+    auto t = [raw](int i){ return persistence::detail::column_text_exact(raw, i); };
     std::vector<CommitmentView> out;
     while (sqlite3_step(raw) == SQLITE_ROW) {
         CommitmentView v;

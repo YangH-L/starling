@@ -54,16 +54,35 @@ ContextPackLabel classify(const StatementRow& row, const PackContext& ctx) {
     return classify_with_provenance(row, ctx, "user_input");
 }
 
+std::string format_polarity_scope(std::string_view proposition,
+                                    std::string_view polarity) {
+    if (polarity == "neg" || polarity == "NEG") {
+        return std::string("NOT (") + std::string(proposition) + ")";
+    }
+    if (polarity == "unknown" || polarity == "UNKNOWN") {
+        return std::string("UNKNOWN (") + std::string(proposition) + ")";
+    }
+    return std::string(proposition);
+}
+
+std::string format_statement_proposition(std::string_view subject_id,
+                                         std::string_view predicate,
+                                         std::string_view object_value,
+                                         std::string_view polarity) {
+    std::string prop;
+    prop.reserve(subject_id.size() + predicate.size() + object_value.size() + 2);
+    prop.append(subject_id);
+    prop.push_back(' ');
+    prop.append(predicate);
+    prop.push_back(' ');
+    prop.append(object_value);
+    return format_polarity_scope(prop, polarity);
+}
+
 std::string render_line(const StatementRow& row, ContextPackLabel label) {
     std::ostringstream os;
-    os << "[" << to_string(label) << "] ";
-    const bool scoped_polarity = row.polarity == "neg" || row.polarity == "unknown";
-    if (row.polarity == "neg") { os << "NOT (";
-    } else if (row.polarity == "unknown") { os << "UNKNOWN (";
-}
-    os << row.subject_id << " " << row.predicate << " " << row.object_value;
-    if (scoped_polarity) { os << ")";
-}
+    os << "[" << to_string(label) << "] "
+       << format_statement_proposition(row.subject_id, row.predicate, row.object_value, row.polarity);
     os.setf(std::ios::fixed); os.precision(2);
     os << " (conf " << row.confidence;
     if (!row.holder_id.empty()) { os << ", holder " << row.holder_id;

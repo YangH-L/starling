@@ -9,7 +9,9 @@
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 
 #include <sqlite3.h>
 
@@ -548,13 +550,12 @@ persistence::SqliteHandle open_read_only(const std::string& path,
                                   (raw != nullptr ? sqlite3_errmsg(raw) : "alloc"));
     }
     sqlite3_busy_timeout(raw, 5000);
+    persistence::register_sqlite_functions(raw);
     return handle;
 }
 
 std::string column_text(sqlite3_stmt* stmt, int idx) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, idx));
-    return txt != nullptr ? std::string(txt) : std::string{};
+    return persistence::detail::column_text_exact(stmt, idx);
 }
 
 std::int64_t single_int(sqlite3* dbh, const char* sql) {
@@ -602,8 +603,9 @@ void statement_activity_on(sqlite3* dbh, const std::string& tenant, WorldStats& 
 std::string world_time_on(sqlite3* dbh, const std::string& tenant) {
     if (table_exists(dbh, "source_unit_meta")) {
         persistence::Stmt query(dbh,
-            "SELECT MAX(observed_at) FROM source_unit_meta "
-            "WHERE tenant_id=?1 AND observed_at IS NOT NULL AND observed_at <> ''");
+            "SELECT observed_at FROM source_unit_meta "
+            "WHERE tenant_id=?1 AND observed_at IS NOT NULL AND observed_at <> '' "
+            "ORDER BY COALESCE(starling_ts_key(observed_at), observed_at) DESC LIMIT 1");
         query.bind(tenant);
         if (query.step_row()) {
             std::string stamp = column_text(query.raw(), 0);
@@ -611,7 +613,9 @@ std::string world_time_on(sqlite3* dbh, const std::string& tenant) {
         }
     }
     if (table_exists(dbh, "engrams")) {
-        persistence::Stmt query(dbh, "SELECT MAX(created_at) FROM engrams WHERE tenant_id=?1");
+        persistence::Stmt query(dbh,
+            "SELECT created_at FROM engrams WHERE tenant_id=?1 AND created_at IS NOT NULL AND created_at <> '' "
+            "ORDER BY COALESCE(starling_ts_key(created_at), created_at) DESC LIMIT 1");
         query.bind(tenant);
         if (query.step_row()) { return column_text(query.raw(), 0); }
     }
@@ -1435,6 +1439,7 @@ void require_no_other_connection(const fs::path& db_file) {
                               "cannot open " + db_file.string() + " to check for other "
                               "connections: " + (raw != nullptr ? sqlite3_errmsg(raw) : "alloc"));
     }
+    persistence::register_sqlite_functions(raw);
     sqlite3_busy_timeout(raw, 0);
     for (const char* sql : {"PRAGMA locking_mode=EXCLUSIVE", "BEGIN EXCLUSIVE", "ROLLBACK"}) {
         // 这条连接没开扩展结果码，sqlite3_exec 回的就是主结果码（SQLITE_BUSY / SQLITE_LOCKED）。

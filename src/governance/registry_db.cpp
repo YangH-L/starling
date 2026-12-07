@@ -175,9 +175,7 @@ constexpr const char* kWorldColumns =
     "statements, source_units, last_write_at, stats_at";
 
 std::string text_col(sqlite3_stmt* stmt, int col) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, col));
-    return txt == nullptr ? std::string() : std::string(txt);
+    return pst::detail::column_text_exact(stmt, col);
 }
 
 WorldRecord read_world(sqlite3_stmt* stmt) {
@@ -476,6 +474,7 @@ RegistryDb RegistryDb::open(const fs::path& data_dir, const fs::path& default_db
             pst::Stmt keep(impl->db(), "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)");
             keep.bind("snapshot_retention", std::to_string(kDefaultRetention));
             keep.step_done();
+            insert_meta(impl->db(), "source_units_sentinel_v1", "1");
             pst::Stmt world(impl->db(),
                             "INSERT OR IGNORE INTO worlds (name, dir_id, tenant, db_path, "
                             "snapshot_dir, label, created_at, settings_json) "
@@ -483,15 +482,28 @@ RegistryDb RegistryDb::open(const fs::path& data_dir, const fs::path& default_db
             world.bind(default_tenant, fs::absolute(default_db_path).string(),
                        (home / "snapshots").string(), "主世界", now);
             world.step_done();
-        } else if (*version == kRegistryV1) {
-            // v1 → v2（第 6 期）：与下面建 cleanup_log 同在这个 BEGIN IMMEDIATE 里，要么都成、要么都不成；两个进程
-            // 同时第一次打开时，后到的一个看见的已是 2。
-            pst::Stmt bump(impl->db(), "UPDATE meta SET value = ? WHERE key = 'schema_version'");
-            bump.bind(std::to_string(kSchemaVersion));
-            bump.step_done();
-        } else if (*version != std::to_string(kSchemaVersion)) {
-            registry_corrupt("unsupported registry schema_version '" + *version + "' in " +
-                             file.string());
+        } else {
+            if (*version == kRegistryV1) {
+                // v1 → v2（第 6 期）：与下面建 cleanup_log 同在这个 BEGIN IMMEDIATE 里，要么都成、要么都不成；两个进程
+                // 同时第一次打开时，后到的一个看见的已是 2。
+                pst::Stmt bump(impl->db(), "UPDATE meta SET value = ? WHERE key = 'schema_version'");
+                bump.bind(std::to_string(kSchemaVersion));
+                bump.step_done();
+            } else if (*version != std::to_string(kSchemaVersion)) {
+                registry_corrupt("unsupported registry schema_version '" + *version + "' in " +
+                                 file.string());
+            }
+            bool sentinel_done = false;
+            {
+                pst::Stmt check(impl->db(), "SELECT 1 FROM meta WHERE key = 'source_units_sentinel_v1'");
+                sentinel_done = check.step_row();
+            }
+            if (!sentinel_done) {
+                // One-time data migration for registries upgraded by pre-sentinel builds where
+                // source_units defaulted to 0 even for uninspected populated closed worlds.
+                impl->conn->exec("UPDATE worlds SET source_units = -1 WHERE source_units = 0");
+                insert_meta(impl->db(), "source_units_sentinel_v1", "1");
+            }
         }
         impl->conn->exec(kCleanupLogSql);   // 版本已确认是 2（或刚升到 2）；IF NOT EXISTS，幂等
         guard.commit();
@@ -636,7 +648,7 @@ WorldRecord RegistryDb::create_populated(
         } catch (const std::exception&) {
             spec.holders = 0;
             spec.statements = 0;
-            spec.source_units = 0;
+            spec.source_units = -1;
             spec.last_write_at.clear();
             spec.has_stats = false;
         }
@@ -1124,11 +1136,13 @@ void write_fresh_registry(const fs::path& file, const std::string& default_world
             insert_meta(dbh, "schema_version", std::to_string(kSchemaVersion));
             insert_meta(dbh, "default_world", default_world);
             insert_meta(dbh, "snapshot_retention", std::to_string(snapshot_retention));
+            insert_meta(dbh, "source_units_sentinel_v1", "1");
             for (const auto& world : worlds) {
                 const WorldRecord& rec = world.record;
                 pst::Stmt stmt(dbh,
                                "INSERT INTO worlds (name, dir_id, tenant, db_path, snapshot_dir, "
-                               "label, created_at, settings_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+                               "label, created_at, settings_json, source_units) "
+                               "VALUES (?, ?, ?, ?, ?, ?, ?, ?, -1)");
                 stmt.bind(rec.name, rec.dir_id, rec.tenant, rec.db_path, rec.snapshot_dir,
                           rec.label, rec.created_at, rec.settings_json);
                 stmt.step_done();

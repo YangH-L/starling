@@ -18,10 +18,12 @@
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace starling::retrieval {
@@ -41,20 +43,21 @@ void insert_statement(persistence::Connection& conn, const char* id,
                       const char* predicate, const char* object,
                       const char* state = "consolidated",
                       double salience = 0.5,
-                      const char* observed = "2026-06-10T00:00:00Z") {
-    char sql[1200];
+                      const char* observed = "2026-06-10T00:00:00Z",
+                      const char* perceived_by_json = "[]") {
+    char sql[1400];
     std::snprintf(sql, sizeof(sql),
         "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,"
         "subject_kind,subject_id,predicate,object_kind,object_value,"
         "canonical_object_hash,canonical_object_hash_version,modality,polarity,"
         "confidence,observed_at,salience,affect_json,activation,last_accessed,"
-        "provenance,evidence_json,consolidation_state,review_status,"
+        "provenance,evidence_json,perceived_by_json,consolidation_state,review_status,"
         "nesting_depth,created_at,updated_at) VALUES("
         "'%s','default','%s','FIRST_PERSON','cognizer','%s','%s','str','%s',"
         "'h-%s','v1','KNOWS','POS',0.9,'%s',%f,'{}',0.0,'%s','user_input',"
-        "'[{\"engram_id\":\"eng-%s\"}]','%s','approved',0,'%s','%s')",
+        "'[{\"engram_id\":\"eng-%s\"}]','%s','%s','approved',0,'%s','%s')",
         id, holder, subject, predicate, object, id, observed, salience,
-        observed, id, state, observed, observed);
+        observed, id, perceived_by_json, state, observed, observed);
     char* err = nullptr;
     ASSERT_EQ(sqlite3_exec(conn.raw(), sql, nullptr, nullptr, &err), SQLITE_OK)
         << (err ? err : "");
@@ -195,8 +198,12 @@ TEST(RetrievalPlanner, NormLookupFiltersRegistryPredicates) {
 TEST(RetrievalPlanner, CommonGroundIntentReturnsGroundedOnly) {
     Rig rig;
     auto& conn = rig.a->connection();
-    insert_statement(conn, "g1", "cog-self", "team", "knows", "v2 goal");
-    insert_statement(conn, "u1", "cog-self", "team", "knows", "draft idea");
+    insert_statement(conn, "g1", "cog-self", "team", "knows", "v2 goal",
+                     "consolidated", 0.5, "2026-06-10T00:00:00Z",
+                     "[\"Alice\",\"cog-self\"]");
+    insert_statement(conn, "u1", "cog-self", "team", "knows", "draft idea",
+                     "consolidated", 0.5, "2026-06-10T00:00:00Z",
+                     "[\"Alice\",\"cog-self\"]");
     char* err = nullptr;
     ASSERT_EQ(sqlite3_exec(conn.raw(),
         "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,"
@@ -248,14 +255,14 @@ TEST(RetrievalPlanner, SemanticAndStructuredPathsShareHalfOpenStatementValidity)
     auto q=rig.q(QueryIntent::FACT_LOOKUP);
     q.text="who owns the auth service";q.k=20;
     const auto vector=rig.emb.embed(q.text).vector;
-    for(const auto* id:{"future","expired","end_equal","start_equal","current","unbounded","empty"}) {
+    for(const auto* id:{"future","expired","end_equal","start_equal","current","unbounded","empty","future_obs"}) {
         insert_statement(conn,id,"cog-self","Bob","responsible_for","auth");
         rig.idx.insert(conn,id,"default",vector);
     }
-    // All seven real indexed statements must be reachable before applying bounds.
+    // All eight real indexed statements must be reachable before applying bounds.
     const auto unbounded=rig.planner.run(q);
-    ASSERT_EQ(unbounded.entries.size(),7u);
-    ASSERT_EQ(unbounded.receipt.candidate_counts.fetched,7);
+    ASSERT_EQ(unbounded.entries.size(),8u);
+    ASSERT_EQ(unbounded.receipt.candidate_counts.fetched,8);
     conn.exec(R"SQL(
         UPDATE statements SET valid_from='2027-01-01T00:00:00Z' WHERE id='future';
         UPDATE statements SET valid_to='2026-06-11T00:00:00Z' WHERE id='expired';
@@ -263,7 +270,7 @@ TEST(RetrievalPlanner, SemanticAndStructuredPathsShareHalfOpenStatementValidity)
         UPDATE statements SET valid_from='2026-06-12T10:00:00Z' WHERE id='start_equal';
         UPDATE statements SET valid_from='2026-01-01T00:00:00Z',valid_to='2027-01-01T00:00:00Z' WHERE id='current';
         UPDATE statements SET valid_from='',valid_to='' WHERE id='empty';
-        UPDATE statements SET observed_at='2027-01-01T00:00:00Z' WHERE id='unbounded';
+        UPDATE statements SET valid_from=NULL,valid_to=NULL,observed_at='2027-01-01T00:00:00Z' WHERE id='future_obs';
     )SQL");
     for(bool semantic:{true,false}) {
         SCOPED_TRACE(semantic?"semantic_index":"statement_main");
@@ -276,6 +283,13 @@ TEST(RetrievalPlanner, SemanticAndStructuredPathsShareHalfOpenStatementValidity)
         EXPECT_EQ(result.receipt.candidate_counts.returned,4);
         ASSERT_FALSE(result.receipt.scopes_searched.empty());
         EXPECT_EQ(result.receipt.scopes_searched.front(),semantic?"semantic_index":"statement_main");
+    }
+    // P2 #2: History traversal must also exclude future-observed statements with unbounded validity.
+    q.intent=QueryIntent::HISTORY;
+    q.text.clear();q.subject_id="Bob";q.predicate="responsible_for";
+    const auto hist=rig.planner.run(q);
+    for(const auto& entry:hist.entries) {
+        EXPECT_NE(entry.row.id,"future_obs");
     }
 }
 
@@ -421,6 +435,7 @@ public:
     }
     [[nodiscard]] int dim() const override { return dim_; }
     [[nodiscard]] std::string model() const override { return model_; }
+    void set_model(std::string m) { model_ = std::move(m); }
     void fail_next(std::string_view text) { fail_text_ = std::string(text); }
 
 private:
@@ -777,6 +792,293 @@ TEST(RetrievalPlanner, NewerPrivateRowsNeverDisplaceOlderVisibleRowsAtK1) {
     EXPECT_EQ(r_sem.receipt.frontier_masked_count, 0);
     ASSERT_EQ(r_sem.entries.size(), 1u);
     EXPECT_EQ(r_sem.entries[0].row.id, "sem-vis");
+}
+
+TEST(RetrievalPlanner, PoisonedCommonGroundAndPrivateCommitmentsAndConflictsAreIsolated) {
+    Rig rig;
+    auto& conn = rig.a->connection();
+    cognizer::KnowledgeFrontier frontier(*rig.a);
+
+    // 1. P1 #2: Historical common_ground projection points to Alice-only secret statement AND shared one.
+    insert_statement(conn, "cg-shared", "alice", "team", "knows", "shared plan",
+                     "consolidated", 0.5, "2026-06-01T00:00:00Z", R"(["alice","bob"])");
+    insert_statement(conn, "cg-secret", "alice", "vault", "code", "alice_private_code",
+                     "consolidated", 0.5, "2026-06-01T00:00:00Z", R"(["alice"])");
+    conn.exec(
+        "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,"
+        "grounded_at,created_at,updated_at) VALUES"
+        "('cg-row-shared','default','cg-shared','grounded','[\"alice\",\"bob\"]',"
+        "'2026-06-02T00:00:00Z','2026-06-02T00:00:00Z','2026-06-02T00:00:00Z'),"
+        "('cg-row-secret','default','cg-secret','grounded','[\"alice\",\"bob\"]',"
+        "'2026-06-02T00:00:00Z','2026-06-02T00:00:00Z','2026-06-02T00:00:00Z')");
+
+    auto q_cg = rig.q(QueryIntent::COMMON_GROUND);
+    q_cg.querier = "bob";
+    q_cg.target = "alice";
+    const auto r_cg = rig.planner.run(q_cg);
+    ASSERT_FALSE(r_cg.abstained);
+    ASSERT_EQ(r_cg.entries.size(), 1u);
+    EXPECT_EQ(r_cg.entries[0].row.id, "cg-shared");
+    EXPECT_EQ(r_cg.context_pack.find("alice_private_code"), std::string::npos);
+
+    // 2. P1 #5: Private commitment in another holder / unwitnessed statement must not alter `todo=`,
+    //    and a conflicts_with edge pointing to an invisible private statement must NOT trigger
+    //    CONFLICT label or unresolved_conflict abstention.
+    insert_statement(conn, "bob-fact", "bob", "server", "status", "healthy",
+                     "consolidated", 0.8, "2026-06-01T00:00:00Z", R"(["bob"])");
+    insert_statement(conn, "alice-priv-conflict", "alice", "server", "status", "failing",
+                     "consolidated", 0.8, "2026-06-01T00:00:00Z", R"(["alice"])");
+    insert_statement(conn, "alice-priv-cmt", "alice", "alice", "promises", "private promise",
+                     "consolidated", 0.8, "2026-06-01T00:00:00Z", R"(["alice"])");
+    conn.exec(
+        "INSERT INTO commitments(tenant_id,stmt_id,state,broken_count,deadline,created_at,updated_at) VALUES"
+        "('default','alice-priv-cmt','ACTIVE',0,'2026-06-15T00:00:00Z','2026-06-01T00:00:00Z','2026-06-01T00:00:00Z')");
+    conn.exec(
+        "INSERT INTO statement_edges(id,tenant_id,src_id,dst_id,edge_kind,weight,created_at) VALUES"
+        "('edge-priv-cfl','default','bob-fact','alice-priv-conflict','conflicts_with',1.0,'2026-06-01T00:00:00Z')");
+
+    auto q_fact = rig.q(QueryIntent::FACT_LOOKUP);
+    q_fact.querier = "bob";
+    q_fact.subject_id = "server";
+    q_fact.predicate = "status";
+    const auto r_fact = rig.planner.run(q_fact);
+    ASSERT_FALSE(r_fact.abstained);
+    ASSERT_EQ(r_fact.entries.size(), 1u);
+    EXPECT_EQ(r_fact.entries[0].label, ContextPackLabel::FACT);
+    EXPECT_EQ(r_fact.receipt.abstention_reason, "");
+    bool saw_zero_todo = false;
+    for (const auto& step : r_fact.receipt.plan_steps) {
+        if (step.step == "ground") {
+            EXPECT_NE(step.detail.find("todo=0"), std::string::npos) << step.detail;
+            saw_zero_todo = true;
+        }
+    }
+    EXPECT_TRUE(saw_zero_todo);
+
+    // 3. P1 #5 masked semantic refill cap: 6 invisible neighbors + 1 visible row with k=1
+    //    must keep fetched == 1 (never exposing extra final refill candidates).
+    for (int i = 0; i < 6; ++i) {
+        const std::string id = "mask-priv-" + std::to_string(i);
+        const std::string eng = "eng-mask-" + std::to_string(i);
+        insert_statement_with_evidence(conn, id.c_str(), "cog-self", "Bob", "likes", "masked_probe",
+                                       ("[{" + std::string("\"engram_ref\":\"") + eng + "\"}]").c_str(),
+                                       "consolidated", "approved", "2026-06-05T00:00:00Z");
+        rig.idx.insert(conn, id, "default", rig.emb.embed("masked_probe").vector);
+        frontier.record_presence_from_statement("default", {"cog-self"}, eng, "2026-06-05T00:00:00Z", conn);
+    }
+    insert_statement_with_evidence(conn, "mask-vis", "cog-self", "Bob", "likes", "masked_probe",
+                                   R"([{"engram_ref":"eng-mask-vis"}])",
+                                   "consolidated", "approved", "2026-06-01T00:00:00Z");
+    rig.idx.insert(conn, "mask-vis", "default", rig.emb.embed("masked_probe").vector);
+    frontier.record_presence_from_statement("default", {"alice", "cog-self"}, "eng-mask-vis",
+                                            "2026-06-01T00:00:00Z", conn);
+
+    auto q_masked_sem = rig.q(QueryIntent::FACT_LOOKUP);
+    q_masked_sem.querier = "cog-self";
+    q_masked_sem.perspective = "alice";
+    q_masked_sem.text = "masked_probe";
+    q_masked_sem.k = 1;
+    const auto r_masked_sem = rig.planner.run(q_masked_sem);
+    ASSERT_FALSE(r_masked_sem.abstained);
+    EXPECT_EQ(r_masked_sem.receipt.candidate_counts.fetched, 1);
+
+    // 4. P1 #10: Pre-existing misattributed row (holder=bob, perceived_by=["alice"]) hidden from bob.
+    insert_statement(conn, "bob-misattr", "bob", "bob", "prefers", "secret_tea",
+                     "consolidated", 0.9, "2026-06-01T00:00:00Z", R"(["alice"])");
+    auto q_own = rig.q(QueryIntent::PREFERENCE);
+    q_own.querier = "bob";
+    const auto r_own = rig.planner.run(q_own);
+    EXPECT_TRUE(r_own.abstained);
+    EXPECT_TRUE(r_own.entries.empty());
+}
+
+TEST(RetrievalPlanner, HistoryExcludesFutureObservedUnboundedStatements) {
+    Rig rig;
+    auto& conn = rig.a->connection();
+    insert_statement(conn, "hist-past", "cog-self", "Bob", "responsible_for", "v1",
+                     "archived", 0.5, "2026-06-01T00:00:00Z");
+    insert_statement(conn, "hist-future", "cog-self", "Bob", "responsible_for", "v2",
+                     "consolidated", 0.6, "2026-06-20T00:00:00Z");
+    conn.exec("INSERT INTO statement_edges(id,tenant_id,src_id,dst_id,edge_kind,weight,created_at) VALUES"
+              "('e-hist-fut','default','hist-future','hist-past','supersedes',1.0,'2026-06-20T00:00:00Z')");
+
+    auto q = rig.q(QueryIntent::HISTORY);
+    q.subject_id = "Bob";
+    q.predicate = "responsible_for";
+    q.as_of_iso8601 = "2026-06-12T00:00:00Z";
+    const auto res = rig.planner.run(q);
+    ASSERT_FALSE(res.abstained);
+    ASSERT_EQ(res.entries.size(), 1u);
+    EXPECT_EQ(res.entries[0].row.id, "hist-past");
+}
+
+TEST(RetrievalPlanner, SourceVectorModelMismatchExcludesStaleModelAndDegradesStrictly) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    ControlledEmbedder emb;
+    emb.set_model("model-A");
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex source_idx;
+    SemanticRetriever semantic(*adapter, emb, stmt_idx);
+    RetrievalPlanner planner(*adapter, semantic);
+
+    const std::string turns = nlohmann::json::array({
+        {{"speaker", "alice"}, {"text", "model A calibrated utterance"},
+         {"session_id", "scene-mod"}, {"turn_index", 0},
+         {"audience", {"alice"}}, {"provenance", "source_time"},
+         {"turn_id", nullptr}, {"observed_at", "2026-06-10T00:00:00Z"}},
+    }).dump();
+    ASSERT_FALSE(retrieval::retain_source_turns(
+                     *adapter, "default", {"alice"}, turns, "2026-06-10T00:00:00Z")
+                     .empty());
+    insert_statement(conn, "s-mod", "alice", "Bob", "likes", "tea");
+
+    embedding::EmbeddingWorker worker(*adapter, emb, stmt_idx, embedding::WorkerConfig{}, &source_idx);
+    ASSERT_EQ(worker.tick_one_batch(conn, "2026-06-10T01:00:00Z").source_embedded, 1);
+
+    // Recalibrate embedder & source lane to model-B (same 8-d dim) without re-embedding model-A vectors.
+    emb.set_model("model-B");
+    SourceLaneDeps deps;
+    deps.index = &source_idx;
+    deps.embedder = &emb;
+    deps.dim = emb.dim();
+    deps.model = "model-B";
+    deps.tau_source = 0.5;
+
+    PlannerQuery q;
+    q.tenant_id = "default";
+    q.querier = "alice";
+    q.intent = QueryIntent::FACT_LOOKUP;
+    q.text = "model A calibrated utterance";
+    q.subject_id = "Bob";
+    q.predicate = "likes";
+    q.as_of_iso8601 = kNow;
+    q.trace_id = "tr-mod";
+    q.query_id = "qy-mod";
+    q.source_lane = deps;
+    q.filter_source_by_tau = true;
+
+    q.strict_semantic = false;
+    const auto relaxed = planner.run(q);
+    EXPECT_TRUE(relaxed.source_entries.empty());
+    EXPECT_EQ(relaxed.receipt.source_degraded_reason, "source_vector_model_mismatch");
+
+    q.strict_semantic = true;
+    EXPECT_THROW(planner.run(q), RecallDegradedError);
+}
+
+TEST(RetrievalPlanner, Schema40ArchivedV3WithoutTimezoneDecodesInReadOnlyAndMigratedModes) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("starling_s40_planner_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+    const std::string db_path = (tmp_dir / "s40_planner.db").string();
+
+    const std::string archived_v3_payload =
+        "@starling/source-turn-v3 {\"speaker\":\"alice\",\"text\":\"legacy harbor crane briefing\","
+        "\"audience\":[\"alice\"],\"session_id\":\"s-s40\",\"turn_index\":0,"
+        "\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-06-01T10:00:00\"}";
+    const std::string expected_cid = legacy_raw_source_unit_content_id(
+        "s-s40", 0, "alice", "legacy harbor crane briefing",
+        {"alice"}, "2026-06-01T10:00:00", "source_time");
+
+    {
+        auto adapter = persistence::SqliteAdapter::open(db_path);
+        auto& conn = adapter->connection();
+        ControlledEmbedder emb;
+        vector::SqliteBlobVectorIndex stmt_idx;
+        vector::SqliteSourceVectorIndex source_idx;
+
+        const std::string hash = "h-archived-v3";
+        {
+            sqlite3_stmt* raw = nullptr;
+            ASSERT_EQ(sqlite3_prepare_v2(
+                conn.raw(),
+                "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+                "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+                "declared_transformations_json,byte_preserving,content_hash,retention_mode,payload_inline,created_at) "
+                "VALUES('eng-s40-v3','default','user_provided','store','standard','internal',"
+                "'s40-item','source_turns','1','1',0,'[]',1,?1,'audit_retain',?2,'2026-06-01T10:00:00Z')",
+                -1, &raw, nullptr), SQLITE_OK);
+            persistence::StmtHandle h(raw);
+            sqlite3_bind_text(h.get(), 1, hash.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_blob(h.get(), 2, archived_v3_payload.data(),
+                              static_cast<int>(archived_v3_payload.size()), SQLITE_TRANSIENT);
+            ASSERT_EQ(sqlite3_step(h.get()), SQLITE_DONE);
+        }
+        conn.exec(
+            "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+            "audience_json,turn_index,observed_at,provenance,content_id) VALUES("
+            "'default','eng-s40-v3','c0','alice','s-s40','[\"alice\"]',0,'2026-06-01T10:00:00',"
+            "'source_time','');"
+            "INSERT INTO source_unit_vectors(tenant_id,engram_ref,clause_id,status) VALUES("
+            "'default','eng-s40-v3','c0','pending');");
+        cognizer::KnowledgeFrontier frontier(*adapter);
+        frontier.record_presence_from_statement(
+            "default", {"alice"}, "eng-s40-v3", "2026-06-01T10:00:00Z", conn);
+        insert_statement(conn, "s-s40-anchor", "alice", "Bob", "likes", "harbor");
+        embedding::EmbeddingWorker worker(*adapter, emb, stmt_idx, embedding::WorkerConfig{}, &source_idx);
+        ASSERT_EQ(worker.tick_one_batch(conn, "2026-06-01T10:05:00Z").source_embedded, 1);
+
+        // Strip schema back to pre-0041 shape while keeping archived bytes & metadata.
+        conn.exec("DROP TABLE shared_source_events;");
+        conn.exec("DROP INDEX IF EXISTS idx_source_unit_meta_content_id;");
+        conn.exec("ALTER TABLE source_unit_meta DROP COLUMN content_id;");
+        conn.exec("ALTER TABLE events DROP COLUMN audience_json;");
+        conn.exec("DELETE FROM schema_migrations WHERE version=41;");
+        adapter->close();
+    }
+
+    auto run_planner = [&](persistence::SqliteAdapter& adapter) {
+        ControlledEmbedder emb;
+        vector::SqliteBlobVectorIndex stmt_idx;
+        vector::SqliteSourceVectorIndex source_idx;
+        SemanticRetriever semantic(adapter, emb, stmt_idx);
+        RetrievalPlanner planner(adapter, semantic);
+        SourceLaneDeps deps;
+        deps.index = &source_idx;
+        deps.embedder = &emb;
+        deps.dim = emb.dim();
+        deps.model = emb.model();
+        deps.tau_source = 0.5;
+        PlannerQuery q;
+        q.tenant_id = "default";
+        q.querier = "alice";
+        q.intent = QueryIntent::FACT_LOOKUP;
+        q.text = "harbor briefing";
+        q.subject_id = "Bob";
+        q.predicate = "likes";
+        q.as_of_iso8601 = kNow;
+        q.trace_id = "tr-s40";
+        q.query_id = "qy-s40";
+        q.source_lane = deps;
+        q.filter_source_by_tau = false;
+        return planner.run(q);
+    };
+
+    // 1. Read-only mode (no migration): decodes stored v3 without TZ cleanly.
+    {
+        auto ro = persistence::SqliteAdapter::open_read_only(
+            db_path, persistence::ReadOnlyFreeze::Frozen);
+        const auto res = run_planner(*ro);
+        ASSERT_EQ(res.source_entries.size(), 1u);
+        EXPECT_EQ(res.source_entries[0].text, "legacy harbor crane briefing");
+        EXPECT_EQ(res.source_entries[0].content_id, expected_cid);
+        ro->close();
+    }
+
+    // 2. Migrated read-write mode: backfill succeeds and planner returns identical source unit + ID.
+    {
+        auto rw = persistence::SqliteAdapter::open(db_path);
+        const auto res = run_planner(*rw);
+        ASSERT_EQ(res.source_entries.size(), 1u);
+        EXPECT_EQ(res.source_entries[0].text, "legacy harbor crane briefing");
+        EXPECT_EQ(res.source_entries[0].content_id, expected_cid);
+        rw->close();
+    }
+    fs::remove_all(tmp_dir, ec);
 }
 
 }  // namespace starling::retrieval

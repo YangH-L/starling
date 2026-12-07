@@ -18,13 +18,13 @@
 namespace starling::tom {
 
 using starling::persistence::detail::bind_sv;
+using starling::persistence::detail::column_text_exact;
 using starling::persistence::detail::make_sqlite_error;
 using starling::persistence::StmtHandle;
 
 namespace {
 std::string col(sqlite3_stmt* h, int i) {
-    const char* t = reinterpret_cast<const char*>(sqlite3_column_text(h, i));
-    return t ? t : "";
+    return column_text_exact(h, i);
 }
 
 // Highest outbox sequence currently in bus_events (0 when empty).
@@ -288,18 +288,27 @@ int CommonGroundSubscriber::tick_one_batch(persistence::SqliteAdapter& adapter,
             }
         }
         {
-            // 达 N=3 → grounded（co-presence），逐条 acknowledge 走审计 + grounded_at。
+            // 达 N=3 → grounded（co-presence），逐条 acknowledge 前核对 statement witness 与状态。
             std::vector<std::string> due;
             sqlite3_stmt* raw = nullptr;
             if (sqlite3_prepare_v2(db,
-                "SELECT id FROM common_ground WHERE tenant_id=? AND status='asserted_unack' "
-                "AND parties_json=? AND rounds_since_assert >= 3",
+                "SELECT cg.id, COALESCE(st.perceived_by_json,'[]'), "
+                "       st.consolidation_state, st.review_status "
+                "FROM common_ground cg "
+                "JOIN statements st ON st.id=cg.statement_id AND st.tenant_id=cg.tenant_id "
+                "WHERE cg.tenant_id=? AND cg.status='asserted_unack' "
+                "  AND cg.parties_json=? AND cg.rounds_since_assert >= 3",
                 -1, &raw, nullptr) != SQLITE_OK)
                 throw make_sqlite_error(db, "cg_subscriber: copresence select prepare");
             StmtHandle h(raw);
             bind_sv(h.get(), 1, ev.tenant);
             bind_sv(h.get(), 2, parties_js);
-            while (sqlite3_step(h.get()) == SQLITE_ROW) due.push_back(col(h.get(), 0));
+            while (sqlite3_step(h.get()) == SQLITE_ROW) {
+                if (statement_witnessed_by_all_parties(
+                        col(h.get(), 1), col(h.get(), 2), col(h.get(), 3), parties)) {
+                    due.push_back(col(h.get(), 0));
+                }
+            }
             for (const auto& id : due) writer.acknowledge(conn, id, "copresence", now_iso);
         }
         rebuilt.emplace_back(ev.tenant, schema::common_ground_ref(parties));

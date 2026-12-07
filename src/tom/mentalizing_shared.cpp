@@ -1,6 +1,7 @@
 #include "starling/tom/mentalizing.hpp"
 
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 
 #include <sqlite3.h>
 #include <functional>
@@ -106,8 +107,10 @@ std::vector<SharedFact> shared_with(
         "   AND holder_id IN (" + member_slots + ")"
         "   AND consolidation_state IN ('consolidated','archived')"
         "   AND review_status NOT IN ('rejected','pending_review')"
-        "   AND (valid_from IS NULL OR valid_from <= ?" + std::to_string(M + 2) + ")"
-        "   AND (valid_to   IS NULL OR valid_to   >  ?" + std::to_string(M + 2) + ")";
+        "   AND (valid_from IS NULL OR valid_from = '' OR ?" + std::to_string(M + 2) +
+        " = '' OR starling_ts_key(valid_from) <= starling_ts_key(?" + std::to_string(M + 2) + "))"
+        "   AND (valid_to   IS NULL OR valid_to   = '' OR ?" + std::to_string(M + 2) +
+        " = '' OR starling_ts_key(valid_to)   >  starling_ts_key(?" + std::to_string(M + 2) + "))";
 
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, final_sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
@@ -116,15 +119,12 @@ std::vector<SharedFact> shared_with(
     }
     persistence::StmtHandle stmt{raw};
 
-    sqlite3_bind_text(raw, 1, tenant.data(), static_cast<int>(tenant.size()),
-                      SQLITE_TRANSIENT);
+    persistence::detail::bind_sv(raw, 1, tenant);
     for (int i = 0; i < M; ++i) {
-        sqlite3_bind_text(raw, i + 2,
-                          member_cognizer_ids[static_cast<std::size_t>(i)].c_str(),
-                          -1, SQLITE_TRANSIENT);
+        persistence::detail::bind_sv(
+            raw, i + 2, member_cognizer_ids[static_cast<std::size_t>(i)]);
     }
-    sqlite3_bind_text(raw, M + 2, as_of.data(), static_cast<int>(as_of.size()),
-                      SQLITE_TRANSIENT);
+    persistence::detail::bind_sv(raw, M + 2, as_of);
 
     // Group in C++ by (subject_kind, subject_id, predicate, canonical_object_hash, polarity).
     std::unordered_map<SharedKey, GroupData, SharedKeyHash> groups;
@@ -137,8 +137,7 @@ std::vector<SharedFact> shared_with(
                 std::string("shared_with step: ") + sqlite3_errmsg(db));
         }
         auto col_text = [raw](int i) -> std::string {
-            const unsigned char* t = sqlite3_column_text(raw, i);
-            return t ? std::string(reinterpret_cast<const char*>(t)) : std::string{};
+            return persistence::detail::column_text_exact(raw, i);
         };
         std::string stmt_id        = col_text(0);
         std::string holder_id      = col_text(1);

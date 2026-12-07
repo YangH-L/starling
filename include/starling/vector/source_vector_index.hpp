@@ -54,6 +54,7 @@ struct SourceSearchScope {
     std::set<std::string>    visible_engrams;
     std::string              as_of;                // ISO-8601；空 = 不做时间上界
     bool                     include_unknown_time = false;  // observed_at IS NULL 是否参与
+    std::string              model;                // 空 = 不过滤；非空时只匹配同模型向量
 };
 
 class SourceVectorIndex {

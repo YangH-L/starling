@@ -16,6 +16,7 @@
 #include "starling/final_query_assertion.hpp"
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 
 namespace starling::retrieval {
 
@@ -78,8 +79,17 @@ constexpr const char* kSelectSqlBase =
     "   AND predicate = ?4 "
     "   AND consolidation_state IN ('consolidated','archived') "
     "   AND review_status NOT IN ('rejected','pending_review') "
-    "   AND (valid_from IS NULL OR valid_from <= ?5) "
-    "   AND (valid_to   IS NULL OR valid_to   >  ?5) ";
+    "   AND starling_ts_key(?5) IS NOT NULL "
+    "   AND (observed_at IS NULL OR observed_at = '' "
+    "        OR (starling_ts_key(observed_at) IS NOT NULL AND starling_ts_key(observed_at) <= starling_ts_key(?5))) "
+    "   AND (valid_from IS NULL OR valid_from = '' "
+    "        OR (starling_ts_key(valid_from) IS NOT NULL AND starling_ts_key(valid_from) <= starling_ts_key(?5))) "
+    "   AND (valid_to   IS NULL OR valid_to = '' "
+    "        OR (starling_ts_key(valid_to) IS NOT NULL AND starling_ts_key(valid_to) > starling_ts_key(?5))) "
+    "   AND (perceived_by_json IS NULL OR perceived_by_json = '' "
+    "        OR (json_valid(perceived_by_json) AND json_type(perceived_by_json) = 'array' "
+    "            AND (json_array_length(perceived_by_json) = 0 "
+    "                 OR EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb WHERE _pb.value = ?2)))) ";
 
 constexpr const char* kPerspectivePredicate =
     "   AND holder_perspective = ?6 ";
@@ -96,18 +106,21 @@ constexpr const char* kFrontierExistsPredicate =
     "           FROM ( "
     "             SELECT engram_id FROM cognizer_presence_log "
     "              WHERE tenant_id=?1 AND cognizer_id=?2 "
-    "                AND observed_at <= ?5 "
+    "                AND starling_ts_key(observed_at) IS NOT NULL "
+    "                AND starling_ts_key(observed_at) <= starling_ts_key(?5) "
     "             UNION "
     "             SELECT source_engram_id FROM cognizer_frontier_facts "
     "              WHERE tenant_id=?1 AND cognizer_id=?2 "
     "                AND fact_kind IN ('explicit_told','accessible_source','membership') "
-    "                AND asserted_at <= ?5 "
+    "                AND starling_ts_key(asserted_at) IS NOT NULL "
+    "                AND starling_ts_key(asserted_at) <= starling_ts_key(?5) "
     "                AND source_engram_id IS NOT NULL "
     "             EXCEPT "
     "             SELECT source_engram_id FROM cognizer_frontier_facts "
     "              WHERE tenant_id=?1 AND cognizer_id=?2 "
     "                AND fact_kind = 'explicit_not_told' "
-    "                AND asserted_at <= ?5 "
+    "                AND starling_ts_key(asserted_at) IS NOT NULL "
+    "                AND starling_ts_key(asserted_at) <= starling_ts_key(?5) "
     "                AND source_engram_id IS NOT NULL "
     "           ) AS visible "
     "          WHERE statements.evidence_json LIKE '%' || visible.engram_id || '%' "
@@ -311,8 +324,7 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
     }
 
     auto col_text = [raw](int i) {
-        const unsigned char* t = sqlite3_column_text(raw, i);
-        return t ? std::string(reinterpret_cast<const char*>(t)) : std::string();
+        return starling::persistence::detail::column_text_exact(raw, i);
     };
 
     // NOTE: dropped_by_state / dropped_by_review / dropped_by_time_anchor

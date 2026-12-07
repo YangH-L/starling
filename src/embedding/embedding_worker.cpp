@@ -15,6 +15,7 @@
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/vector/pattern_separator.hpp"
 #include "starling/vector/vector_math.hpp"
 #include "starling/vector/source_vector_index.hpp"
@@ -95,8 +96,7 @@ struct PendingRow {
 };
 
 std::string col_text(sqlite3_stmt* s, int i) {
-    const char* t = reinterpret_cast<const char*>(sqlite3_column_text(s, i));
-    return t ? t : "";
+    return persistence::detail::column_text_exact(s, i);
 }
 
 // Mark a transient embed failure: UPSERT status='failed', bump retry_count.
@@ -208,6 +208,7 @@ EmbeddingHealth frozen_embedding_health(const std::filesystem::path& path, int d
     const int code = sqlite3_open_v2(uri.c_str(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr);
     persistence::SqliteHandle db(raw);
     if (code != SQLITE_OK) throw make_sqlite_error(db.get(), "embedding health: frozen open");
+    persistence::register_sqlite_functions(db.get());
     return read_health(db.get(), dim, model, max_retry);
 }
 
@@ -475,9 +476,13 @@ EmbeddingStats EmbeddingWorker::tick_source_units(persistence::Connection& conn,
     std::vector<SourcePending> pending;
     {
         const char* sql =
-            "SELECT tenant_id, engram_ref, clause_id FROM source_unit_vectors"
-            " WHERE status = 'pending' OR (status = 'failed' AND retry_count < ?1)"
-            " ORDER BY tenant_id, engram_ref, clause_id LIMIT ?2";
+            "SELECT v.tenant_id, v.engram_ref, v.clause_id "
+            "FROM source_unit_vectors v "
+            "JOIN engrams e ON e.id = v.engram_ref AND e.tenant_id = v.tenant_id "
+            "WHERE (v.status = 'pending' OR (v.status = 'failed' AND v.retry_count < ?1)) "
+            "  AND e.erased_at IS NULL AND e.retention_mode = 'audit_retain' "
+            "  AND e.payload_inline IS NOT NULL "
+            "ORDER BY v.tenant_id, v.engram_ref, v.clause_id LIMIT ?2";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK) {
             throw make_sqlite_error(conn.raw(), "embedding_worker: source scan prepare");

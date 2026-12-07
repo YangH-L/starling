@@ -15,12 +15,46 @@
 #include "starling/neocortex/persona_container.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/prospective/commitment_engine.hpp"
+#include "starling/retrieval/context_pack.hpp"
 #include "starling/schema/common_ground_scope.hpp"
 
 namespace starling::hippocampus {
 
 namespace {
+
+bool any_evidence_erased(sqlite3* db,
+                         std::string_view tenant_id,
+                         std::string_view evidence_json) {
+    if (evidence_json.empty()) return false;
+    const auto refs = nlohmann::json::parse(evidence_json, nullptr, false);
+    if (!refs.is_array()) return false;
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT 1 FROM engrams WHERE tenant_id = ?1 AND id = ?2 AND erased_at IS NOT NULL LIMIT 1",
+            -1, &raw, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    persistence::StmtHandle h(raw);
+    for (const auto& item : refs) {
+        if (!item.is_object()) continue;
+        std::string engram_id;
+        if (const auto it = item.find("engram_ref"); it != item.end() && it->is_string()) {
+            engram_id = it->get_ref<const std::string&>();
+        } else if (const auto it2 = item.find("engram_id"); it2 != item.end() && it2->is_string()) {
+            engram_id = it2->get_ref<const std::string&>();
+        }
+        if (engram_id.empty()) continue;
+        sqlite3_reset(h.get());
+        sqlite3_clear_bindings(h.get());
+        persistence::detail::bind_sv(h.get(), 1, tenant_id);
+        persistence::detail::bind_sv(h.get(), 2, engram_id);
+        if (sqlite3_step(h.get()) == SQLITE_ROW) return true;
+    }
+    return false;
+}
 
 bool json_array_contains(const std::string& json_arr, std::string_view target) {
     const auto parsed = nlohmann::json::parse(json_arr, nullptr, false);
@@ -139,25 +173,25 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                 ? "  AND consolidation_state IN ('volatile','consolidated','archived') "
                 : "  AND consolidation_state IN ('consolidated','archived') ";
             const std::string sql = std::string(
-                "SELECT predicate, object_value FROM statements "
+                "SELECT predicate, object_value, polarity FROM statements "
                 "WHERE tenant_id = ?1 AND holder_id = ?2 AND subject_id = ?3 "
                 "  AND object_kind <> 'statement' "
                 "  AND provenance <> 'tom_inferred' ") +
                 state_clause +
                 "  AND review_status = 'approved' "
+                "  AND (perceived_by_json IS NULL OR perceived_by_json = '' "
+                "       OR (json_valid(perceived_by_json) AND json_type(perceived_by_json) = 'array' "
+                "           AND (json_array_length(perceived_by_json) = 0 "
+                "                OR EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb "
+                "                           WHERE _pb.value = ?2)))) "
+                "  AND starling_ts_key(?4) IS NOT NULL "
                 "  AND (observed_at IS NULL OR observed_at = '' "
-                "       OR CASE WHEN julianday(observed_at) IS NOT NULL AND julianday(?4) IS NOT NULL "
-                "               THEN julianday(observed_at) <= julianday(?4) "
-                "               ELSE observed_at <= ?4 END) "
+                "       OR (starling_ts_key(observed_at) IS NOT NULL AND starling_ts_key(observed_at) <= starling_ts_key(?4))) "
                 "  AND (valid_from IS NULL OR valid_from = '' "
-                "       OR CASE WHEN julianday(valid_from) IS NOT NULL AND julianday(?4) IS NOT NULL "
-                "               THEN julianday(valid_from) <= julianday(?4) "
-                "               ELSE valid_from <= ?4 END) "
+                "       OR (starling_ts_key(valid_from) IS NOT NULL AND starling_ts_key(valid_from) <= starling_ts_key(?4))) "
                 "  AND (valid_to IS NULL OR valid_to = '' "
-                "       OR CASE WHEN julianday(valid_to) IS NOT NULL AND julianday(?4) IS NOT NULL "
-                "               THEN julianday(valid_to) > julianday(?4) "
-                "               ELSE valid_to > ?4 END) "
-                "ORDER BY salience DESC, observed_at DESC LIMIT 10";
+                "       OR (starling_ts_key(valid_to) IS NOT NULL AND starling_ts_key(valid_to) > starling_ts_key(?4))) "
+                "ORDER BY salience DESC, starling_ts_key(observed_at) DESC, observed_at DESC LIMIT 10";
             sqlite3_stmt* raw = nullptr;
             if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
                 throw persistence::detail::make_sqlite_error(
@@ -170,14 +204,11 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
             persistence::detail::bind_sv(h.get(), 4, effective_as_of);
             std::string s;
             while (sqlite3_step(h.get()) == SQLITE_ROW) {
-                const auto* pred_raw = reinterpret_cast<const char*>(
-                    sqlite3_column_text(h.get(), 0));
-                const auto* obj_raw = reinterpret_cast<const char*>(
-                    sqlite3_column_text(h.get(), 1));
-                const std::string pred = pred_raw != nullptr ? pred_raw : "";
-                const std::string obj = obj_raw != nullptr ? obj_raw : "";
+                const std::string pred = persistence::detail::column_text_exact(h.get(), 0);
+                const std::string obj = persistence::detail::column_text_exact(h.get(), 1);
+                const std::string pol = persistence::detail::column_text_exact(h.get(), 2);
                 if (!s.empty()) s += "; ";
-                s += pred + ": " + obj;
+                s += retrieval::format_polarity_scope(pred + ": " + obj, pol);
             }
             if (!s.empty()) {
                 sections["persona"] = std::move(s);
@@ -227,23 +258,19 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                     const auto j = nlohmann::json::parse(content_json, nullptr, false);
                     if (j.is_object() && j.contains("grounded") && j["grounded"].is_array()) {
                         const char* st_sql =
-                            "SELECT subject_id, predicate, object_value, COALESCE(perceived_by_json,'[]') "
+                            "SELECT subject_id, predicate, object_value, COALESCE(perceived_by_json,'[]'), "
+                            "       polarity, COALESCE(evidence_json,'[]') "
                             "FROM statements "
                             "WHERE id = ?1 AND tenant_id = ?2 "
                             "  AND consolidation_state <> 'forgotten' "
                             "  AND review_status NOT IN ('rejected','pending_review') "
+                            "  AND starling_ts_key(?3) IS NOT NULL "
                             "  AND (observed_at IS NULL OR observed_at = '' "
-                            "       OR CASE WHEN julianday(observed_at) IS NOT NULL AND julianday(?3) IS NOT NULL "
-                            "               THEN julianday(observed_at) <= julianday(?3) "
-                            "               ELSE observed_at <= ?3 END) "
+                            "       OR (starling_ts_key(observed_at) IS NOT NULL AND starling_ts_key(observed_at) <= starling_ts_key(?3))) "
                             "  AND (valid_from IS NULL OR valid_from = '' "
-                            "       OR CASE WHEN julianday(valid_from) IS NOT NULL AND julianday(?3) IS NOT NULL "
-                            "               THEN julianday(valid_from) <= julianday(?3) "
-                            "               ELSE valid_from <= ?3 END) "
+                            "       OR (starling_ts_key(valid_from) IS NOT NULL AND starling_ts_key(valid_from) <= starling_ts_key(?3))) "
                             "  AND (valid_to IS NULL OR valid_to = '' "
-                            "       OR CASE WHEN julianday(valid_to) IS NOT NULL AND julianday(?3) IS NOT NULL "
-                            "               THEN julianday(valid_to) > julianday(?3) "
-                            "               ELSE valid_to > ?3 END) "
+                            "       OR (starling_ts_key(valid_to) IS NOT NULL AND starling_ts_key(valid_to) > starling_ts_key(?3))) "
                             "LIMIT 1";
                         sqlite3_stmt* sraw = nullptr;
                         if (sqlite3_prepare_v2(db, st_sql, -1, &sraw, nullptr) != SQLITE_OK) {
@@ -262,17 +289,19 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                             persistence::detail::bind_sv(sh.get(), 3, effective_as_of);
                             if (sqlite3_step(sh.get()) != SQLITE_ROW) continue;
                             auto col_str = [&](int col) {
-                                const auto* txt = reinterpret_cast<const char*>(
-                                    sqlite3_column_text(sh.get(), col));
-                                return txt != nullptr ? std::string(txt) : std::string();
+                                return persistence::detail::column_text_exact(sh.get(), col);
                             };
                             const std::string perceived = col_str(3);
                             if (!json_array_contains(perceived, p.agent_id) ||
                                 !json_array_contains(perceived, p.interlocutor)) {
                                 continue;
                             }
+                            if (any_evidence_erased(db, p.tenant_id, col_str(5))) {
+                                continue;
+                            }
                             if (!s.empty()) s += "\n";
-                            s += "- " + col_str(0) + " " + col_str(1) + " " + col_str(2);
+                            s += "- " + retrieval::format_statement_proposition(
+                                            col_str(0), col_str(1), col_str(2), col_str(4));
                         }
                         if (!s.empty()) {
                             sections["common_ground"] = std::move(s);
@@ -306,6 +335,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
         rp.include_volatile          = p.include_volatile;
         rp.exclude_tom_inferred      = p.strict_holder_scope;
         rp.exclude_statement_objects = p.strict_holder_scope;
+        rp.as_of_iso8601             = effective_as_of;
         auto raw_hits = retriever.vector_recall(adapter.connection(), rp).rows;
         if (p.strict_holder_scope) {
             for (auto& h : raw_hits) {
@@ -323,7 +353,9 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
             std::string s;
             for (const auto& h : hits) {
                 if (!s.empty()) s += "\n";
-                s += "- " + h.row.subject_id + " " + h.row.predicate + " " + h.row.object_value;
+                s += "- " + retrieval::format_statement_proposition(
+                                h.row.subject_id, h.row.predicate,
+                                h.row.object_value, h.row.polarity);
             }
             sections["relevant_memories"] = std::move(s);
         }
@@ -332,7 +364,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
     // pending_commitments ← 前瞻环;fired → ⚠ DUE(B3 提醒闭环)。
     {
         const auto pend = prospective::CommitmentEngine(adapter).pending(
-            adapter.connection(), p.tenant_id, p.agent_id, p.interlocutor);
+            adapter.connection(), p.tenant_id, p.agent_id, p.interlocutor, effective_as_of);
         if (!pend.empty()) {
             std::string s;
             for (const auto& c : pend) {

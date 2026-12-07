@@ -774,3 +774,194 @@ def test_registry_lazy_backfill_source_units_for_upgraded_closed_worlds(tmp_path
         assert "w-legacy" not in opened
     finally:
         pool2.close_all()
+
+
+def test_strict_working_set_renders_negative_polarity_and_historical_as_of(tmp_path):
+    """P1 #11 & P2 #3: strict working_set preserves NOT/UNKNOWN polarity and excludes future rows at as_of."""
+    eng = DashboardEngine(_ctx(tmp_path, name="w-pol"), {})
+    try:
+        conn = sqlite3.connect(eng._db_path)
+        try:
+            def ins(sid, holder, obj, pol, obs, pb):
+                conn.execute(
+                    "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,"
+                    "subject_kind,subject_id,predicate,object_kind,object_value,"
+                    "canonical_object_hash,canonical_object_hash_version,modality,polarity,"
+                    "confidence,observed_at,salience,affect_json,activation,last_accessed,"
+                    "provenance,evidence_json,perceived_by_json,consolidation_state,"
+                    "review_status,nesting_depth,created_at,updated_at) VALUES("
+                    "?,?,?,?, 'cognizer','bob','likes','str', ?, ?,'v1','BELIEVES',?,"
+                    "0.9,?,0.8,'{}',0.0,?,'user_input','[]',?,'consolidated','approved',0,?,?)",
+                    (sid, "w-pol", holder, "first_person", obj, f"h-{sid}", pol, obs, obs, pb, obs, obs),
+                )
+
+            ins("s-neg", "alice", "tea", "neg", "2026-06-01T00:00:00Z", '["alice","bob"]')
+            ins("s-fut", "alice", "future_coffee", "pos", "2026-06-20T00:00:00Z", '["alice","bob"]')
+            conn.commit()
+        finally:
+            conn.close()
+
+        eng.embed_pending("2026-06-01T01:00:00Z")
+        ws_hist = eng.working_set(
+            "bob",
+            goal="tea coffee",
+            holder="alice",
+            as_of="2026-06-05T00:00:00Z",
+            strict_holder_scope=True,
+        )
+        assert "NOT (bob likes tea)" in ws_hist["render"]
+        assert "future_coffee" not in ws_hist["render"]
+    finally:
+        eng.close()
+
+
+def test_nanosecond_and_year9999_as_of_and_retain_conflict_across_routes(tmp_path):
+    """P1 #7 & cross-repo coordination: 9-digit ns + year-9999 as_of across all M5 routes."""
+    from starling.dashboard.routes.client import _validate_iso_ts
+
+    nano = "2026-06-01T02:00:00.123456789Z"
+    nano_early = "2026-06-01T02:00:00.123456781Z"
+    y9999 = "9999-12-31T23:59:59.5Z"
+    assert _validate_iso_ts(nano, "as_of") == nano
+    assert _validate_iso_ts(y9999, "as_of") == y9999
+
+    lane = {
+        "enabled": True,
+        "tau_source": 0.1,
+        "model": "stub",
+        "dim": 8,
+        "k_source": 10,
+        "chunk_byte_budget": 16000,
+    }
+    eng = DashboardEngine(_ctx(tmp_path, name="w-nano", source_lane=lane), {})
+    try:
+        ret = eng.retain_source_turns(
+            "k-nano",
+            [
+                {
+                    "speaker": "alice",
+                    "text": "nano turn",
+                    "session_id": "s-nano",
+                    "turn_index": 0,
+                    "audience": ["alice"],
+                    "provenance": "source_time",
+                    "turn_id": None,
+                    "observed_at": nano_early,
+                }
+            ],
+            ["alice"],
+            created_at=nano_early,
+        )
+        cid = ret["unit_content_ids"][0]
+        with pytest.raises(_core.EventConflict):
+            eng.retain_source_turns(
+                "k-nano",
+                [
+                    {
+                        "speaker": "alice",
+                        "text": "nano turn",
+                        "session_id": "s-nano",
+                        "turn_index": 0,
+                        "audience": ["alice"],
+                        "provenance": "source_time",
+                        "turn_id": None,
+                        "observed_at": nano,
+                    }
+                ],
+                ["alice"],
+                created_at=nano,
+            )
+
+        eng.embed_pending("2026-06-01T02:01:00Z")
+        for ts in (nano, y9999):
+            assert eng.resolve_source_units([cid], holder="alice", as_of=ts)["units"][cid]["text"] == "nano turn"
+            pq = eng.plan_query("nano turn", holder="alice", as_of=ts, filter_source_by_tau=False)
+            assert pq["source_results"]
+            eng.working_set("alice", goal="nano", holder="alice", as_of=ts)
+            assert eng.nested_beliefs("bob", holder="alice", as_of=ts) == []
+            assert eng.commitments(holder="alice", as_of=ts) == []
+    finally:
+        eng.close()
+
+
+def test_registry_preserves_minus_one_when_backfill_stats_fail(tmp_path, monkeypatch):
+    """P2 #7: pre-sentinel registry resets 0 -> -1 once on open and keeps -1 on failed refresh."""
+    cfg = DashboardConfig(
+        db_path=str(tmp_path / "dashboard.db"),
+        token="",
+        tick_interval_s=0.0,
+        ingest_spool_path=str(tmp_path / "spool"),
+    )
+    reg = _core.WorldRegistry.open(str(tmp_path), cfg.db_path, cfg.tenant)
+    pool = WorldPool(reg, cfg, clock=lambda: "2026-06-01T00:00:00Z")
+    pool.sync_default_settings()
+    try:
+        pool.create_world("w-pre60d", "")
+        pool.close_world("w-pre60d")
+    finally:
+        pool.close_all()
+
+    with sqlite3.connect(str(tmp_path / "registry.db")) as conn:
+        conn.execute("UPDATE worlds SET source_units = 0 WHERE name = 'w-pre60d'")
+        conn.execute("DELETE FROM meta WHERE key = 'source_units_sentinel_v1'")
+        conn.commit()
+
+    reg2 = _core.WorldRegistry.open(str(tmp_path), cfg.db_path, cfg.tenant)
+    assert reg2.get("w-pre60d")["source_units"] == -1
+    pool2 = WorldPool(reg2, cfg, clock=lambda: "2026-06-01T00:00:00Z")
+    try:
+        def fail_stats(db_path, tenant, *, frozen=False):
+            raise RuntimeError("transient sqlite busy")
+
+        monkeypatch.setattr(_core, "world_stats", fail_stats)
+        listed = {w["name"]: w for w in pool2.list_worlds()["worlds"]}
+        assert listed["w-pre60d"]["source_units"] == -1
+        assert reg2.get("w-pre60d")["source_units"] == -1
+    finally:
+        pool2.close_all()
+
+
+def test_source_vector_model_mismatch_raises_recall_degraded(tmp_path):
+    """P2 #4: restored model-A source vectors under same-dim model-B calibration surface mismatch and fail strict."""
+    lane_a = {
+        "enabled": True,
+        "tau_source": 0.1,
+        "model": "stub",
+        "dim": 8,
+        "k_source": 10,
+        "chunk_byte_budget": 16000,
+    }
+    eng = DashboardEngine(_ctx(tmp_path, name="w-svmod", source_lane=lane_a), {})
+    try:
+        eng.retain_source_turns(
+            "svmod-1",
+            [
+                {
+                    "speaker": "alice",
+                    "text": "vector model A turn",
+                    "session_id": "s-sv",
+                    "turn_index": 0,
+                    "audience": ["alice"],
+                    "provenance": "source_time",
+                    "turn_id": None,
+                    "observed_at": "2026-06-01T00:00:00Z",
+                }
+            ],
+            ["alice"],
+            created_at="2026-06-01T00:00:00Z",
+        )
+        eng.embed_pending("2026-06-01T00:01:00Z")
+        with sqlite3.connect(eng._db_path) as conn:
+            conn.execute("UPDATE source_unit_vectors SET model = 'model-A'")
+            conn.commit()
+
+        relaxed = eng.plan_query(
+            "vector model", holder="alice", strict=False, filter_source_by_tau=True
+        )
+        assert relaxed["source_results"] == []
+        assert relaxed["receipt"]["source_degraded_reason"] == "source_vector_model_mismatch"
+
+        with pytest.raises(starling.RecallDegradedError):
+            eng.plan_query("vector model", holder="alice", strict=True, filter_source_by_tau=True)
+    finally:
+        eng.close()

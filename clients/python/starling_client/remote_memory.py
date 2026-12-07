@@ -180,6 +180,7 @@ class RemoteMemory:
 
     def working_set(self, interlocutor: str, *, goal: str | None = None,
                     token_budget: int = 2000, recall_k: int = 5,
+                    as_of: str | None = None,
                     include_volatile: bool = True) -> WorkingSetResult:
         """Assemble strict holder-scoped working set for `interlocutor`."""
         raw = self._call(
@@ -188,6 +189,7 @@ class RemoteMemory:
             goal=goal,
             token_budget=int(token_budget),
             recall_k=int(recall_k),
+            as_of=as_of,
             include_volatile=bool(include_volatile),
         )
         return WorkingSetResult(

@@ -709,3 +709,29 @@ TEST(WorldSettingsCompose, CreateWithAnExplicitEndpointNeverInheritsAProviderNam
     }
     EXPECT_EQ(seen, created + 1);                                         // 建成的世界加默认世界
 }
+
+TEST(RegistryDb, PreSentinelUpgradedRegistryInvalidatesFalseZeroSourceUnitsOnce) {
+    const TempDir tmp;
+    {
+        auto reg = open_db(tmp);
+        (void)reg.create_world("populated-closed", "", {}, "", kNow);
+    }
+    const fs::path reg_file = tmp.path() / "registry.db";
+    // Simulate a registry opened by pre-sentinel build: column source_units=0 while populated,
+    // and meta lacks 'source_units_sentinel_v1'. Also seed a genuinely refreshed world=0 and a second -1.
+    sql_exec(reg_file,
+             "UPDATE worlds SET source_units = 0 WHERE name = 'populated-closed';"
+             "DELETE FROM meta WHERE key = 'source_units_sentinel_v1';");
+
+    {
+        auto reg = open_db(tmp);
+        EXPECT_EQ(reg.get("populated-closed").source_units, -1);
+        EXPECT_EQ(reg.get("default").source_units, -1);
+        // Once sentinel is marked, updating back to a verified 0 persists across subsequent opens.
+        reg.update_stats("populated-closed", 1, 2, kNow, kNow, 0);
+    }
+    {
+        auto reg2 = open_db(tmp);
+        EXPECT_EQ(reg2.get("populated-closed").source_units, 0);
+    }
+}

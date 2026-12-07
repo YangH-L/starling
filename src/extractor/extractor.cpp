@@ -981,18 +981,9 @@ ExtractionRunResult Extractor::persist(
             // subject is the topic, not the bearer.
             // Gated to nesting_depth==0 + desire modality/predicate + non-empty
             // non-agent subject; anything else falls back to the agent — additive.
-            if (!policy_.semantic_claim_contract && policy_.attribute_first_order_mental_to_holder
-                    && stmt.llm_nesting_depth == 0
-                    && is_first_order_desire(stmt.modality, stmt.predicate)
-                    && !stmt.subject_id.empty()
-                    && stmt.subject_id != std::string(holder_id)) {
-                stmt.holder_id = stmt.subject_id;
-            } else {
-                stmt.holder_id = std::string(holder_id);
-            }
             // 优先级：显式 audience（remember_event 等权威在场集）> 来源 engram 听众 > 默认推断。
-            // scope_parties 仅在 interlocutor 与 holder_id 均被最终 perceived_by 覆盖时才保留，
-            // 避免窄受众（如 {"alice"}）把私密陈述误写入 Alice+Bob 的 common_ground。
+            // 先解析 authoritative audience，再判 opt-in desire 归属权，确保受众不含 subject 时
+            // 保留 observing holder（Alice 私密提及 "Bob wants tea" 不归属到 Bob）。
             bool audience_authoritative = false;
             if (!explicit_audience.empty()) {
                 stmt.perceived_by = explicit_audience;
@@ -1004,8 +995,25 @@ ExtractionRunResult Extractor::persist(
                 std::vector<std::string> pair{std::string(holder_id), std::string(interlocutor)};
                 std::sort(pair.begin(), pair.end());
                 stmt.perceived_by = std::move(pair);
-            } else if (stmt.perceived_by.empty()) {
-                stmt.perceived_by = {std::string(holder_id)};
+            }
+
+            const bool subject_in_perceived_by =
+                !stmt.subject_id.empty() &&
+                std::find(stmt.perceived_by.begin(), stmt.perceived_by.end(), stmt.subject_id) !=
+                    stmt.perceived_by.end();
+            if (!policy_.semantic_claim_contract && policy_.attribute_first_order_mental_to_holder
+                    && stmt.llm_nesting_depth == 0
+                    && is_first_order_desire(stmt.modality, stmt.predicate)
+                    && !stmt.subject_id.empty()
+                    && stmt.subject_id != std::string(holder_id)
+                    && (!audience_authoritative || subject_in_perceived_by)) {
+                stmt.holder_id = stmt.subject_id;
+            } else {
+                stmt.holder_id = std::string(holder_id);
+            }
+
+            if (stmt.perceived_by.empty()) {
+                stmt.perceived_by = {stmt.holder_id};
             }
 
             if (!interlocutor.empty() && stmt.holder_id != interlocutor &&

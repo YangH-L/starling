@@ -26,6 +26,16 @@ std::string source_unit_content_id(std::string_view session_id,
                                    std::string_view observed_at,
                                    std::string_view provenance);
 
+// Legacy compatibility variant that hashes the raw stored observed_at string
+// without normalizing explicit timezone offsets or fractional precision.
+std::string legacy_raw_source_unit_content_id(std::string_view session_id,
+                                              std::int64_t turn_index,
+                                              std::string_view speaker,
+                                              std::string_view text,
+                                              const std::vector<std::string>& sorted_audience,
+                                              std::string_view observed_at,
+                                              std::string_view provenance);
+
 struct SourceTurnRetainStats {
     std::size_t documents = 0;
     std::size_t turns = 0;

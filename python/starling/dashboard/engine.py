@@ -1431,6 +1431,7 @@ class DashboardEngine:
                 "source_rejected": getattr(rc, "source_rejected", 0),
                 "source_no_time": getattr(rc, "source_no_time", 0),
                 "source_truncated": getattr(rc, "source_truncated", 0),
+                "source_degraded_reason": getattr(rc, "source_degraded_reason", ""),
                 "frontier_visible_engrams": getattr(rc, "frontier_visible_engrams", 0),
                 "evidence_erased_count": rc.evidence_erased_count,
                 "projection_lag_events": rc.projection_lag_events,

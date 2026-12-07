@@ -36,7 +36,8 @@ public:
                      std::string_view now_iso);
     std::vector<CommitmentView> pending(persistence::Connection& conn,
             std::string_view tenant_id, std::string_view holder_id,
-            std::string_view interlocutor_id);
+            std::string_view interlocutor_id,
+            std::string_view as_of_iso8601 = "");
     persistence::Connection& connection() { return adapter_.connection(); }
 private:
     persistence::SqliteAdapter& adapter_;

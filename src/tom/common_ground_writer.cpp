@@ -418,7 +418,9 @@ int CommonGroundWriter::sweep_timeout_downgrade(persistence::Connection& conn,
     const char* sql =
         "UPDATE common_ground"
         " SET status='suspected_diverge', updated_at=?"
-        " WHERE status='asserted_unack' AND created_at < ?";
+        " WHERE status='asserted_unack'"
+        "   AND starling_ts_key(created_at) IS NOT NULL"
+        "   AND starling_ts_key(created_at) < starling_ts_key(?)";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)
         throw make_sqlite_error(db, "sweep_timeout_downgrade prepare");

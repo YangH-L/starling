@@ -35,6 +35,8 @@ class EmbedStats:
     failed: int = 0
     source_embedded: int = 0
     source_failed: int = 0
+    exhausted: int = 0
+    source_exhausted: int = 0
 
 
 @dataclass(frozen=True)

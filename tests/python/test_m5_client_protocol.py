@@ -966,3 +966,60 @@ def test_holder_matching_tenant_id_reserved_prefix_and_group_departure_race(tmp_
                 alice_grp.close()
         finally:
             client.close()
+
+
+def test_http_client_nanosecond_and_year9999_as_of_roundtrip(tmp_path):
+    """Cross-repo coordination: HTTP ClientApp -> routes/client.py -> _memory_core -> C++ accept
+    full 1-9 digit nanosecond UTC and year-9999 as_of without rounding or OverflowError."""
+    app, _fakes = _make_app(tmp_path)
+    with TestClient(app) as tc:
+        tc.app.state.pool._monotonic_ms = _Clock()
+        client = _connect_tc(tc)
+        try:
+            client.create_world("w-ns")
+            alice = client.open("w-ns", holder="alice")
+            try:
+                nano = "2026-06-01T02:00:00.123456789Z"
+                nano_early = "2026-06-01T02:00:00.123456781Z"
+                y9999 = "9999-12-31T23:59:59.5Z"
+                ret = alice.retain_source_turns(
+                    "ns-key",
+                    [{
+                        "speaker": "alice",
+                        "text": "Nano precision line",
+                        "session_id": "s-ns",
+                        "turn_index": 0,
+                        "audience": ["alice"],
+                        "observed_at": nano_early,
+                    }],
+                    ["alice"],
+                    created_at=nano_early,
+                )
+                with pytest.raises(EventConflict) as conflict:
+                    alice.retain_source_turns(
+                        "ns-key",
+                        [{
+                            "speaker": "alice",
+                            "text": "Nano precision line",
+                            "session_id": "s-ns",
+                            "turn_index": 0,
+                            "audience": ["alice"],
+                            "observed_at": nano,
+                        }],
+                        ["alice"],
+                        created_at=nano,
+                    )
+                assert conflict.value.code == "event_conflict"
+
+                alice.embed_pending("2026-06-01T02:01:00Z")
+                cid = ret.unit_content_ids[0]
+                for ts in (nano, y9999):
+                    assert alice.resolve_source_units([cid], as_of=ts)[cid].text == "Nano precision line"
+                    assert alice.plan_query("Nano precision", as_of=ts).source_results
+                    alice.working_set("alice", goal="Nano", as_of=ts)
+                    assert alice.nested_beliefs("bob", as_of=ts) == []
+                    assert alice.commitments(as_of=ts) == []
+            finally:
+                alice.close()
+        finally:
+            client.close()

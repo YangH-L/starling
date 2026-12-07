@@ -3,12 +3,46 @@
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
 
+struct sqlite3;
+
 namespace starling::cognizer {
+
+struct NonStatementWitness {
+    bool saw_metadata = false;
+    bool authorized = false;
+};
+
+struct EngramWitnessResult {
+    bool saw_engram_metadata = false;
+    bool engram_exists = false;
+    bool authorized = false;
+    std::optional<std::string> earliest_witness_ts;
+};
+
+// Checks independent non-statement witness provenance for (tenant_id, cognizer_id, engram_id):
+// source_unit_meta, events, source_documents, and cognizer_presence_log.
+// Sets saw_metadata=true if any provenance row or an `engrams` row exists.
+[[nodiscard]] NonStatementWitness check_non_statement_witness(
+    sqlite3* db,
+    std::string_view tenant_id,
+    std::string_view cognizer_id,
+    std::string_view engram_id);
+
+// Shared independent witness evaluation used by MigrationRunner, KnowledgeFrontier,
+// and replay handlers. Computes authorization and the earliest independently supported
+// witness timestamp across source_unit_meta, events, source_documents, cognizer_presence_log,
+// and non-forgotten/non-rejected statements.
+[[nodiscard]] EngramWitnessResult evaluate_engram_witness(
+    sqlite3* db,
+    std::string_view tenant_id,
+    std::string_view cognizer_id,
+    std::string_view engram_id);
 
 class KnowledgeFrontier {
 public:
