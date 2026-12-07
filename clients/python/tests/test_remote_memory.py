@@ -134,7 +134,30 @@ def test_signatures_match_the_spec():
                                          ("strict", KW, True), ("include_volatile", KW, True)]
     assert _sig(RemoteMemory.remember_event) == [("key", POS, None), ("text", POS, None),
                                                  ("interlocutor", KW, None),
-                                                 ("epoch", KW, "2026-01-01T00:00:00Z")]
+                                                 ("epoch", KW, "2026-01-01T00:00:00Z"),
+                                                 ("audience", KW, None)]
+    assert _sig(RemoteMemory.retain_source_turns) == [
+        ("key", POS, None), ("turns", POS, None), ("allowed_holders", POS, None),
+        ("created_at", KW, None), ("epoch", KW, "2026-01-01T00:00:00Z"),
+        ("allow_observer_only", KW, False),
+    ]
+    assert _sig(RemoteMemory.resolve_source_units) == [("content_ids", POS, None), ("as_of", KW, None)]
+    assert _sig(RemoteMemory.plan_query) == [
+        ("query", POS, None), ("intent", KW, "FACT_LOOKUP"), ("perspective", KW, None),
+        ("target", KW, None), ("subject", KW, None), ("predicate", KW, None),
+        ("k", KW, 10), ("as_of", KW, None), ("include_volatile", KW, True), ("strict", KW, True),
+    ]
+    assert _sig(RemoteMemory.working_set) == [
+        ("interlocutor", POS, None), ("goal", KW, None), ("token_budget", KW, 2000),
+        ("recall_k", KW, 5), ("include_volatile", KW, True),
+    ]
+    assert _sig(RemoteMemory.nested_beliefs) == [
+        ("about", POS, None), ("as_of", KW, None), ("max_unwrap", KW, 4),
+        ("include_volatile", KW, True),
+    ]
+    assert _sig(RemoteMemory.commitments) == [
+        ("about", POS, ""), ("as_of", KW, None), ("include_volatile", KW, True),
+    ]
     assert _sig(RemoteMemory.abandon_event) == [("key", POS, None)]
     assert _sig(RemoteMemory.content_ids) == [("statement_ids", POS, None)]   # 与 Memory.content_ids 同名（A9）
     for name in ("digest", "pending_events", "next_seq"):

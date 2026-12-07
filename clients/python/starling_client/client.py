@@ -124,8 +124,19 @@ class Client:
 
     # ── service info and handles ───────────────────────────────────────
 
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """Server capability strings from the connect handshake (`info.capabilities`)."""
+        raw = self._info.get("capabilities")
+        if raw is None or isinstance(raw, (str, bytes)):
+            return frozenset()
+        try:
+            return frozenset(str(cap) for cap in raw)
+        except TypeError:
+            return frozenset()
+
     def info(self) -> dict:
-        """{version, commit, protocol, extraction_config, default_settings}; no keys or addresses."""
+        """{version, commit, protocol, capabilities, extraction_config, default_settings, key_set}; no keys or addresses."""
         return self._post("/info", {})
 
     def open(self, world: str, *, holder: str, read_only: bool = False,

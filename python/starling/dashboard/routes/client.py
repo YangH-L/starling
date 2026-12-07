@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Literal
 
@@ -23,7 +26,7 @@ from fastapi import APIRouter, Body, Depends, FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from starling import _core
 from starling._memory_core import LLMNotConfigured, RecallDegradedError
@@ -44,6 +47,32 @@ _ENDPOINT_SECTIONS = ("extraction", "embedding", "chat", "consolidation")
 # StatementRow 的全部字段（召回的 row 整行序列化，裁定 R77），取自绑定本身，字段增减不用改这里。
 _ROW_FIELDS = tuple(name for name, attr in vars(_core.StatementRow).items()
                     if isinstance(attr, property))
+_CAPABILITIES = (
+    "shared_perception_v1",
+    "planner_query_v1",
+    "working_set_v1",
+    "social_memory_v1",
+)
+_PLANNER_INTENTS = Literal[
+    "FACT_LOOKUP",
+    "BELIEF_OF_OTHER",
+    "META_BELIEF",
+    "HISTORY",
+    "COMMITMENT_DUE",
+    "PREFERENCE",
+    "NORM_LOOKUP",
+    "COMMON_GROUND",
+    "ABSTAIN_CHECK",
+]
+_VALUE_ERROR_IS_INVALID_REQUEST = frozenset({
+    "remember_event",
+    "retain_source_turns",
+    "resolve_source_units",
+    "plan_query",
+    "working_set",
+    "nested_beliefs",
+    "commitments",
+})
 
 
 class _Body(BaseModel):
@@ -99,11 +128,137 @@ class _RecallArgs(_Body):
         return self
 
 
+def _validate_nonempty_str(value: str, name: str) -> str:
+    if not value.strip():
+        raise ValueError(f"{name} must not be empty")
+    return value
+
+
+def _validate_iso_ts(value: str | None, name: str) -> str | None:
+    if value is None:
+        return None
+    s = value.strip()
+    if not s:
+        raise ValueError(f"{name} must not be empty")
+    try:
+        datetime.fromisoformat(s.replace("Z", "+00:00") if s.endswith("Z") else s)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an ISO-8601 timestamp") from exc
+    return s
+
+
 class _RememberEventArgs(_Body):
     key: str
     text: str
     interlocutor: str
     epoch: str = "2026-01-01T00:00:00Z"
+    audience: list[str] | None = None
+
+    @field_validator("audience")
+    @classmethod
+    def _check_audience(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned = [item.strip() for item in value]
+        if not cleaned or any(not item for item in cleaned):
+            raise ValueError("audience must be a non-empty list of non-empty strings")
+        return cleaned
+
+
+class _RetainSourceTurnsArgs(_Body):
+    key: str = Field(min_length=1)
+    turns: list[dict] = Field(min_length=1)
+    allowed_holders: list[str] = Field(min_length=1)
+    created_at: str | None = None
+    epoch: str = "2026-01-01T00:00:00Z"
+    allow_observer_only: bool = False
+
+    @field_validator("key", "epoch")
+    @classmethod
+    def _check_nonempty(cls, value: str, info) -> str:
+        return _validate_nonempty_str(value, info.field_name)
+
+    @field_validator("created_at")
+    @classmethod
+    def _check_created_at(cls, value: str | None) -> str | None:
+        return _validate_iso_ts(value, "created_at")
+
+    @field_validator("allowed_holders")
+    @classmethod
+    def _check_allowed_holders(cls, value: list[str]) -> list[str]:
+        if not value or any(not item.strip() for item in value):
+            raise ValueError("allowed_holders must be a non-empty list of non-empty strings")
+        return value
+
+    @field_validator("turns")
+    @classmethod
+    def _check_turns(cls, value: list[dict]) -> list[dict]:
+        for turn in value:
+            aud = turn.get("audience")
+            if not isinstance(aud, list) or not aud:
+                raise ValueError("each turn must carry a non-empty audience list")
+            if any(not isinstance(member, str) or not member.strip() for member in aud):
+                raise ValueError("turn audience entries must be non-empty strings")
+        return value
+
+
+class _ResolveSourceUnitsArgs(_Body):
+    content_ids: list[str]
+    as_of: str | None = None
+
+    @field_validator("as_of")
+    @classmethod
+    def _check_as_of(cls, value: str | None) -> str | None:
+        return _validate_iso_ts(value, "as_of")
+
+
+class _PlanQueryArgs(_Body):
+    query: str
+    intent: _PLANNER_INTENTS = "FACT_LOOKUP"
+    perspective: str | None = None
+    target: str | None = None
+    subject: str | None = None
+    predicate: str | None = None
+    k: int = Field(default=10, ge=0)
+    as_of: str | None = None
+    include_volatile: bool = True
+    strict: bool = True
+
+    @field_validator("as_of")
+    @classmethod
+    def _check_as_of(cls, value: str | None) -> str | None:
+        return _validate_iso_ts(value, "as_of")
+
+
+class _WorkingSetArgs(_Body):
+    interlocutor: str
+    goal: str | None = None
+    token_budget: int = Field(default=2000, ge=0)
+    recall_k: int = Field(default=5, ge=0)
+    include_volatile: bool = True
+
+
+class _NestedBeliefsArgs(_Body):
+    about: str
+    as_of: str | None = None
+    max_unwrap: int = Field(default=4, ge=1)
+    include_volatile: bool = True
+
+    @field_validator("as_of")
+    @classmethod
+    def _check_as_of(cls, value: str | None) -> str | None:
+        return _validate_iso_ts(value, "as_of")
+
+
+class _CommitmentsArgs(_Body):
+    about: str = ""
+    as_of: str | None = None
+    include_volatile: bool = True
+
+    @field_validator("as_of")
+    @classmethod
+    def _check_as_of(cls, value: str | None) -> str | None:
+        return _validate_iso_ts(value, "as_of")
 
 
 class _KeyArgs(_Body):
@@ -188,8 +343,124 @@ def _recall(engine, holder: str, args: _RecallArgs):
 
 
 def _remember_event(engine, holder: str, args: _RememberEventArgs):
+    if args.audience is not None and holder not in args.audience:
+        raise _fail("invalid_request")
+    extra = {"audience": args.audience} if args.audience is not None else {}
     return engine.remember_event(args.key, args.text, holder=holder, interlocutor=args.interlocutor,
-                                 epoch=args.epoch)
+                                 epoch=args.epoch, **extra)
+
+
+def _group_contains_holder(engine, args: _RetainSourceTurnsArgs, turn: dict, holder: str,
+                           group_ids: list[str]) -> bool:
+    """Resolve `group:` entries at the exact `when` timestamp C++ uses for `group_members_at`."""
+    db_path = getattr(engine, "_db_path", None)
+    if not db_path or db_path == ":memory:":
+        return False
+    obs = turn.get("observed_at")
+    when = obs if isinstance(obs, str) and obs else None
+    with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        if when is None:
+            row = conn.execute(
+                "SELECT created_at FROM shared_source_events WHERE tenant_id=? AND event_key=?",
+                (engine.tenant, args.key),
+            ).fetchone()
+            if row is not None and row[0]:
+                when = str(row[0])
+            elif args.created_at:
+                when = args.created_at
+            else:
+                seq = int(engine.next_seq())
+                base = datetime.fromisoformat(
+                    args.epoch.replace("Z", "+00:00") if args.epoch.endswith("Z") else args.epoch
+                )
+                if base.tzinfo is None:
+                    base = base.replace(tzinfo=timezone.utc)
+                when = (base.astimezone(timezone.utc) + timedelta(seconds=seq)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+        placeholders = ",".join("?" for _ in group_ids)
+        hit = conn.execute(
+            f"SELECT 1 FROM cognizer_group_membership "
+            f"WHERE tenant_id = ? AND cognizer_id = ? AND group_id IN ({placeholders}) "
+            f"AND joined_at <= ? AND (left_at IS NULL OR left_at > ?) LIMIT 1",
+            (engine.tenant, holder, *group_ids, when, when),
+        ).fetchone()
+        return hit is not None
+
+
+def _retain_source_turns(engine, holder: str, args: _RetainSourceTurnsArgs):
+    if holder not in args.allowed_holders:
+        raise _fail("invalid_request")
+    for turn in args.turns:
+        members = [m.strip() for m in turn["audience"]]
+        if holder in members:
+            continue
+        group_ids = [m[6:] for m in members if m.startswith("group:")]
+        if not group_ids or not _group_contains_holder(engine, args, turn, holder, group_ids):
+            raise _fail("invalid_request")
+    return engine.retain_source_turns(
+        args.key,
+        args.turns,
+        args.allowed_holders,
+        created_at=args.created_at,
+        epoch=args.epoch,
+        allow_observer_only=args.allow_observer_only,
+    )
+
+
+def _resolve_source_units(engine, holder: str, args: _ResolveSourceUnitsArgs):
+    return engine.resolve_source_units(args.content_ids, holder=holder, as_of=args.as_of)
+
+
+def _plan_query(engine, holder: str, args: _PlanQueryArgs):
+    if args.perspective not in (None, "", holder):
+        raise _fail("invalid_request")
+    return engine.plan_query(
+        args.query,
+        holder=holder,
+        intent=args.intent,
+        perspective=args.perspective,
+        target=args.target,
+        subject=args.subject,
+        predicate=args.predicate,
+        k=args.k,
+        as_of=args.as_of,
+        include_volatile=args.include_volatile,
+        strict=args.strict,
+        filter_source_by_tau=True,
+    )
+
+
+def _working_set(engine, holder: str, args: _WorkingSetArgs):
+    return engine.working_set(
+        args.interlocutor,
+        goal=args.goal,
+        token_budget=args.token_budget,
+        recall_k=args.recall_k,
+        holder=holder,
+        include_volatile=args.include_volatile,
+        strict_holder_scope=True,
+    )
+
+
+def _nested_beliefs(engine, holder: str, args: _NestedBeliefsArgs):
+    return engine.nested_beliefs(
+        args.about,
+        holder=holder,
+        as_of=args.as_of,
+        max_unwrap=args.max_unwrap,
+        include_volatile=args.include_volatile,
+    )
+
+
+def _commitments(engine, holder: str, args: _CommitmentsArgs):
+    return engine.commitments(
+        holder=holder,
+        about=args.about,
+        as_of=args.as_of,
+        include_volatile=args.include_volatile,
+    )
 
 
 def _abandon_event(engine, holder: str, args: _KeyArgs):
@@ -206,6 +477,12 @@ _METHODS = {
     "pending_events": (_NoArgs, False, lambda engine, _holder, _args: engine.pending_events()),
     "next_seq": (_NoArgs, False, lambda engine, _holder, _args: engine.next_seq()),
     "embed_pending": (_EmbedPendingArgs, True, lambda engine, _holder, args: engine.embed_pending(args.now)),
+    "retain_source_turns": (_RetainSourceTurnsArgs, True, _retain_source_turns),
+    "resolve_source_units": (_ResolveSourceUnitsArgs, False, _resolve_source_units),
+    "plan_query": (_PlanQueryArgs, False, _plan_query),
+    "working_set": (_WorkingSetArgs, False, _working_set),
+    "nested_beliefs": (_NestedBeliefsArgs, False, _nested_beliefs),
+    "commitments": (_CommitmentsArgs, False, _commitments),
 }
 
 
@@ -213,14 +490,16 @@ def _engine_error_code(method: str, exc: Exception) -> str | None:
     """引擎调用里抛出的非池、非 C++ 世界错误 → 码；None 表示不认识（按 internal_error 处理）。
 
     KeyError 只在 abandon_event 上是 event_not_found（C++ 的「这个 holder 没有这个 key」，绑定译成 KeyError）；别的方法里
-    的 KeyError、ValueError 是服务端的 bug，回 internal_error（修复轮 1 F2）。参数在调引擎之前已经过模型校验，所以这里不会把
-    请求错误误判成 500；唯一的例外是 recall 的 strict=True 配 mode="completion"（C++ 之外、引擎之前的组合校验）。"""
+    的 KeyError、ValueError 是服务端的 bug，回 internal_error（修复轮 1 F2）。M5 新增门面方法及带受众校验的
+    remember_event 会由 C++ 对参数/前缀歧义抛 std::invalid_argument (ValueError)，对应映射为 invalid_request。"""
     if isinstance(exc, RecallDegradedError):
         return "recall_degraded"
     if isinstance(exc, _core.EventConflict):
         return "event_conflict"
     if isinstance(exc, KeyError):
         return "event_not_found" if method == "abandon_event" else None
+    if isinstance(exc, ValueError) and method in _VALUE_ERROR_IS_INVALID_REQUEST:
+        return "invalid_request"
     if isinstance(exc, LLMNotConfigured):
         return "llm_not_configured"
     if isinstance(exc, _core.WriteGateRejected):
@@ -280,13 +559,14 @@ def _public_default_settings(pool, providers: dict) -> tuple[dict, dict[str, boo
 
 
 def _info(pool, providers: dict) -> dict:
-    """{version, commit, protocol, extraction_config, default_settings, key_set}（spec §13.4、§8.2）。version 与 commit 编在 C++
+    """{version, commit, protocol, capabilities, extraction_config, default_settings, key_set}（spec §13.4、§8.2）。version 与 commit 编在 C++
     里（裁定 R88）。extraction_config 是引擎生效的 ExtractionConfig：池建的每个引擎都用缺省构造（DashboardEngine 不传
     extraction）。key_set 见 _public_default_settings（裁定 R101）。"""
     extraction = dataclasses.asdict(ExtractionConfig())
     extraction["extra_core_predicates"] = list(extraction["extra_core_predicates"])
     settings, key_set = _public_default_settings(pool, providers)
     return {"version": _core.__version__, "commit": _core.build_commit(), "protocol": PROTOCOL,
+            "capabilities": list(_CAPABILITIES),
             "extraction_config": extraction, "default_settings": settings, "key_set": key_set}
 
 
@@ -313,7 +593,7 @@ def _world_item(pool, rec: dict, open_worlds: set[str], closing: set[str]) -> di
     计数由池现读（不算活动），关着的取注册表缓存列。不含路径。"""
     name = rec["name"]
     counts = {"holders": rec["holders"], "statements": rec["statements"],
-              "last_write_at": rec["last_write_at"]}
+              "source_units": rec["source_units"], "last_write_at": rec["last_write_at"]}
     if name in open_worlds:
         live = pool.live_stats(name)
         if live is not None:
@@ -324,6 +604,7 @@ def _world_item(pool, rec: dict, open_worlds: set[str], closing: set[str]) -> di
             "fork_of_world": _flag(rec["fork_of_world"]),
             "fork_of_snapshot": _flag(rec["fork_of_snapshot"]),
             "holders": counts["holders"], "statements": counts["statements"],
+            "source_units": int(counts["source_units"]),
             "last_write_at": counts["last_write_at"],
             "status": _status(name, open_worlds, closing)}
 

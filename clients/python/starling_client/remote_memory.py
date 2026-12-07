@@ -18,9 +18,25 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
+from collections.abc import Mapping, Sequence
 
 from . import errors
-from .types import EmbedStats, PendingEvent, RememberResult, StatementRow, from_fields
+from .types import (
+    CommitmentResult,
+    EmbedStats,
+    NestedBeliefChainLevel,
+    NestedBeliefResult,
+    PendingEvent,
+    PlannerRecallResult,
+    RememberResult,
+    SharedSourceResult,
+    SourceRecallHit,
+    SourceUnit,
+    StatementRow,
+    WorkingSetBlock,
+    WorkingSetResult,
+    from_fields,
+)
 
 # close() 每次请求服务端最多等多久（秒）。timeout=None 时按这一段反复问，直到服务端的在途调用归零；每次 HTTP 请求的超时是这一段
 # 加上客户端的请求超时，所以不会因为服务端在等而先超时（最后修复波 A8）。
@@ -80,11 +96,147 @@ class RemoteMemory:
                  "row": from_fields(StatementRow, hit["row"])} for hit in hits]
 
     def remember_event(self, key: str, text: str, *, interlocutor: str,
-                       epoch: str = "2026-01-01T00:00:00Z") -> RememberResult:
+                       epoch: str = "2026-01-01T00:00:00Z",
+                       audience: Sequence[str] | None = None) -> RememberResult:
         """Remember `text` once under `key` (idempotent). Raises `EventConflict`
         like `Memory.remember_event`."""
-        return from_fields(RememberResult, self._call("remember_event", key=key, text=text,
-                                                      interlocutor=interlocutor, epoch=epoch))
+        args: dict = {"key": key, "text": text, "interlocutor": interlocutor, "epoch": epoch}
+        if audience is not None:
+            args["audience"] = [str(member) for member in audience]
+        return from_fields(RememberResult, self._call("remember_event", **args))
+
+    def retain_source_turns(self, key: str, turns: Sequence[Mapping],
+                            allowed_holders: Sequence[str], *,
+                            created_at: str | None = None,
+                            epoch: str = "2026-01-01T00:00:00Z",
+                            allow_observer_only: bool = False) -> SharedSourceResult:
+        """Atomically retain shared-perception source turns under idempotent `key`."""
+        raw = self._call(
+            "retain_source_turns",
+            key=key,
+            turns=[dict(turn) for turn in turns],
+            allowed_holders=[str(h) for h in allowed_holders],
+            created_at=created_at,
+            epoch=epoch,
+            allow_observer_only=bool(allow_observer_only),
+        )
+        return SharedSourceResult(
+            outcome=str(raw.get("outcome", "")),
+            engram_refs=tuple(raw.get("engram_refs") or ()),
+            unit_content_ids=tuple(raw.get("unit_content_ids") or ()),
+            documents=int(raw.get("documents", 0)),
+            turns=int(raw.get("turns", 0)),
+            audience_rows=int(raw.get("audience_rows", 0)),
+            seq=int(raw.get("seq", 0)),
+            created_at=str(raw.get("created_at", "")),
+        )
+
+    def resolve_source_units(self, content_ids: Sequence[str], *,
+                             as_of: str | None = None) -> dict[str, SourceUnit | str]:
+        """Resolve 64-hex content IDs or unique 12-hex prefixes visible to this holder."""
+        raw = self._call(
+            "resolve_source_units",
+            content_ids=[str(cid) for cid in content_ids],
+            as_of=as_of,
+        )
+        units = raw.get("units") if isinstance(raw, dict) else {}
+        return {
+            cid: ("missing" if val == "missing" or val is None else from_fields(SourceUnit, val))
+            for cid, val in units.items()
+        }
+
+    def plan_query(self, query: str, *, intent: str = "FACT_LOOKUP",
+                   perspective: str | None = None, target: str | None = None,
+                   subject: str | None = None, predicate: str | None = None,
+                   k: int = 10, as_of: str | None = None,
+                   include_volatile: bool = True,
+                   strict: bool = True) -> PlannerRecallResult:
+        """Run intent-routed perspective retrieval planning for this holder."""
+        raw = self._call(
+            "plan_query",
+            query=query,
+            intent=intent,
+            perspective=perspective,
+            target=target,
+            subject=subject,
+            predicate=predicate,
+            k=int(k),
+            as_of=as_of,
+            include_volatile=bool(include_volatile),
+            strict=bool(strict),
+        )
+        return PlannerRecallResult(
+            results=tuple(raw.get("results") or ()),
+            source_results=tuple(
+                from_fields(SourceRecallHit, item) for item in (raw.get("source_results") or ())
+            ),
+            context_pack=str(raw.get("context_pack", "")),
+            abstained=bool(raw.get("abstained", False)),
+            abstention_reason=str(raw.get("abstention_reason", "")),
+            receipt=dict(raw.get("receipt") or {}),
+            plan_steps=tuple(raw.get("plan_steps") or ()),
+            scopes_searched=tuple(raw.get("scopes_searched") or ()),
+        )
+
+    def working_set(self, interlocutor: str, *, goal: str | None = None,
+                    token_budget: int = 2000, recall_k: int = 5,
+                    include_volatile: bool = True) -> WorkingSetResult:
+        """Assemble strict holder-scoped working set for `interlocutor`."""
+        raw = self._call(
+            "working_set",
+            interlocutor=interlocutor,
+            goal=goal,
+            token_budget=int(token_budget),
+            recall_k=int(recall_k),
+            include_volatile=bool(include_volatile),
+        )
+        return WorkingSetResult(
+            render=str(raw.get("render", "")),
+            blocks=tuple(from_fields(WorkingSetBlock, b) for b in (raw.get("blocks") or ())),
+            truncated=tuple(raw.get("truncated") or ()),
+        )
+
+    def nested_beliefs(self, about: str, *, as_of: str | None = None,
+                       max_unwrap: int = 4,
+                       include_volatile: bool = True) -> list[NestedBeliefResult]:
+        """Return holder-scoped nested belief chains about `about`."""
+        items = self._call(
+            "nested_beliefs",
+            about=about,
+            as_of=as_of,
+            max_unwrap=int(max_unwrap),
+            include_volatile=bool(include_volatile),
+        )
+        return [
+            NestedBeliefResult(
+                content_id=str(item.get("content_id", "missing")),
+                outer=from_fields(StatementRow, item["outer"]),
+                inner=from_fields(StatementRow, item["inner"]),
+                chain=tuple(
+                    from_fields(NestedBeliefChainLevel, lvl) for lvl in (item.get("chain") or ())
+                ),
+            )
+            for item in (items or ())
+        ]
+
+    def commitments(self, about: str = "", *, as_of: str | None = None,
+                    include_volatile: bool = True) -> list[CommitmentResult]:
+        """Return active commitments visible from this holder's perspective."""
+        items = self._call(
+            "commitments",
+            about=about,
+            as_of=as_of,
+            include_volatile=bool(include_volatile),
+        )
+        return [
+            CommitmentResult(
+                content_id=str(item.get("content_id", "missing")),
+                stmt=from_fields(StatementRow, item["stmt"]),
+                state=str(item.get("state", "")),
+                deadline=str(item.get("deadline", "")),
+            )
+            for item in (items or ())
+        ]
 
     def abandon_event(self, key: str) -> None:
         """Abandon this holder's pending event `key`. Raises `KeyError`
