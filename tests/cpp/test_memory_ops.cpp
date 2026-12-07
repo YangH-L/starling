@@ -7,13 +7,16 @@
 #include "starling/embedding/embedding_adapter.hpp"
 #include "starling/extractor/fake_llm_adapter.hpp"
 #include "starling/governance/write_gate.hpp"
+#include "starling/memory/memory_events.hpp"
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/stmt.hpp"
 #include "starling/runtime_health.hpp"
+#include "starling/vector/source_vector_index.hpp"
 #include "starling/vector/vector_index.hpp"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 #include <sqlite3.h>
 #include <unistd.h>
 
@@ -534,6 +537,170 @@ TEST(MemoryOps, EmbedPendingContinuesPastBatchWithPartialFailure) {
     EXPECT_EQ(out.failed, 1);
     EXPECT_EQ(row_count(a->connection(),
         "SELECT COUNT(*) FROM statement_vectors WHERE status='embedded'"), 40);
+}
+
+namespace {
+
+class CountingSourceEmbedder final : public embedding::EmbeddingAdapter {
+public:
+    enum class Mode { Succeed, AlwaysDown, PermanentWithPoison };
+    explicit CountingSourceEmbedder(Mode mode = Mode::Succeed, std::string poison_text = {})
+        : mode_(mode), poison_text_(std::move(poison_text)) {}
+
+    embedding::EmbeddingResult embed(std::string_view text) override {
+        ++embed_calls;
+        if (mode_ == Mode::AlwaysDown) {
+            throw embedding::EmbeddingError("down");
+        }
+        if (mode_ == Mode::PermanentWithPoison && text == poison_text_) {
+            throw std::runtime_error("poison unit");
+        }
+        return inner_.embed(text);
+    }
+
+    std::vector<embedding::EmbeddingResult> embed_batch(
+            const std::vector<std::string>& texts) override {
+        ++embed_batch_calls;
+        if (mode_ == Mode::AlwaysDown) {
+            throw embedding::EmbeddingError("batch down");
+        }
+        if (mode_ == Mode::PermanentWithPoison) {
+            throw std::runtime_error("permanent_batch");
+        }
+        std::vector<embedding::EmbeddingResult> out;
+        out.reserve(texts.size());
+        for (const auto& text : texts) {
+            out.push_back(inner_.embed(text));
+        }
+        return out;
+    }
+
+    int dim() const override { return inner_.dim(); }
+    std::string model() const override { return inner_.model(); }
+
+    int embed_calls = 0;
+    int embed_batch_calls = 0;
+
+private:
+    Mode mode_;
+    std::string poison_text_;
+    embedding::StubEmbeddingAdapter inner_{8};
+};
+
+void seed_pending_source_units(persistence::SqliteAdapter& adapter, int count) {
+    nlohmann::json turns = nlohmann::json::array();
+    for (int idx = 0; idx < count; ++idx) {
+        turns.push_back({
+            {"speaker", "alice"},
+            {"text", "source utterance number " + std::to_string(idx)},
+            {"session_id", "scene-drain"},
+            {"turn_index", idx},
+            {"audience", {"alice", "bob"}},
+            {"turn_id", nullptr},
+            {"observed_at", "2026-06-11T10:00:00Z"},
+            {"provenance", "source_time"},
+        });
+    }
+    const auto res = retain_shared_source_event(
+        adapter, "default", "ev-src-" + std::to_string(count), {"alice", "bob"},
+        turns.dump(), "", "2026-06-11T10:00:00Z");
+    ASSERT_EQ(res.outcome, "accepted");
+    ASSERT_EQ(res.turns, static_cast<std::size_t>(count));
+}
+
+}  // namespace
+
+TEST(EmbedPending, DrainsOver32SourceUnitsWithEmbedBatch) {
+    auto a = make_adapter();
+    constexpr int kUnits = 45;
+    const int batch_size = embedding::WorkerConfig().batch_size;
+    ASSERT_GT(kUnits, batch_size);
+    ASSERT_NO_FATAL_FAILURE(seed_pending_source_units(*a, kUnits));
+
+    CountingSourceEmbedder emb(CountingSourceEmbedder::Mode::Succeed);
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex source_idx;
+    embedding::EmbeddingWorker worker(*a, emb, stmt_idx, {}, &source_idx);
+
+    const auto out = embed_pending(*a, worker, "2026-06-11T10:05:00Z");
+    EXPECT_EQ(out.embedded, 0);
+    EXPECT_EQ(out.failed, 0);
+    EXPECT_EQ(out.source_embedded, kUnits);
+    EXPECT_EQ(out.source_failed, 0);
+    const int expected_batches = (kUnits + batch_size - 1) / batch_size;
+    EXPECT_EQ(emb.embed_batch_calls, expected_batches);
+    EXPECT_EQ(emb.embed_calls, 0);
+    EXPECT_EQ(row_count(a->connection(),
+        "SELECT COUNT(*) FROM source_unit_vectors WHERE status='embedded'"), kUnits);
+
+    const auto again = embed_pending(*a, worker, "2026-06-11T10:05:01Z");
+    EXPECT_EQ(again.embedded, 0);
+    EXPECT_EQ(again.failed, 0);
+    EXPECT_EQ(again.source_embedded, 0);
+    EXPECT_EQ(again.source_failed, 0);
+    EXPECT_EQ(emb.embed_batch_calls, expected_batches);
+}
+
+TEST(EmbedPending, ReportsSourceFailed) {
+    auto a = make_adapter();
+    constexpr int kUnits = 40;
+    const int batch_size = embedding::WorkerConfig().batch_size;
+    ASSERT_NO_FATAL_FAILURE(seed_pending_source_units(*a, kUnits));
+
+    CountingSourceEmbedder emb(CountingSourceEmbedder::Mode::AlwaysDown);
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex source_idx;
+    embedding::EmbeddingWorker worker(*a, emb, stmt_idx, {}, &source_idx);
+
+    const auto out = embed_pending(*a, worker, "2026-06-11T10:05:00Z");
+    EXPECT_EQ(out.embedded, 0);
+    EXPECT_EQ(out.failed, 0);
+    EXPECT_EQ(out.source_embedded, 0);
+    EXPECT_EQ(out.source_failed, batch_size);
+    EXPECT_EQ(emb.embed_batch_calls, 1);
+    EXPECT_EQ(emb.embed_calls, 0);
+    EXPECT_EQ(row_count(a->connection(),
+        "SELECT MAX(retry_count) FROM source_unit_vectors WHERE status='failed'"), 1);
+}
+
+TEST(EmbedPending, DrainsMixedStatementsAndSourceUnits) {
+    auto a = make_adapter();
+    ASSERT_NO_FATAL_FAILURE(seed_pending_statements(*a, 2));
+    ASSERT_NO_FATAL_FAILURE(seed_pending_source_units(*a, 45));
+
+    CountingSourceEmbedder emb(CountingSourceEmbedder::Mode::Succeed);
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex source_idx;
+    embedding::EmbeddingWorker worker(*a, emb, stmt_idx, {}, &source_idx);
+
+    const auto out = embed_pending(*a, worker, "2026-06-11T10:05:00Z");
+    EXPECT_EQ(out.embedded, 2);
+    EXPECT_EQ(out.failed, 0);
+    EXPECT_EQ(out.source_embedded, 45);
+    EXPECT_EQ(out.source_failed, 0);
+    EXPECT_EQ(emb.embed_calls, 0);
+}
+
+TEST(EmbedPending, ContinuesPastPartialSourceFailureAndStopsAtMaxRetry) {
+    auto a = make_adapter();
+    constexpr int kUnits = 40;
+    ASSERT_NO_FATAL_FAILURE(seed_pending_source_units(*a, kUnits));
+
+    CountingSourceEmbedder emb(CountingSourceEmbedder::Mode::PermanentWithPoison,
+                               "source utterance number 0");
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex source_idx;
+    embedding::EmbeddingWorker worker(*a, emb, stmt_idx, {}, &source_idx);
+
+    const auto out = embed_pending(*a, worker, "2026-06-11T10:05:00Z");
+    EXPECT_EQ(out.embedded, 0);
+    EXPECT_EQ(out.failed, 0);
+    EXPECT_EQ(out.source_embedded, kUnits - 1);
+    EXPECT_EQ(out.source_failed, embedding::WorkerConfig().max_retry);
+    EXPECT_EQ(row_count(a->connection(),
+        "SELECT COUNT(*) FROM source_unit_vectors WHERE status='embedded'"), kUnits - 1);
+    EXPECT_EQ(row_count(a->connection(),
+        "SELECT COUNT(*) FROM source_unit_vectors WHERE status='failed' AND retry_count=3"), 1);
 }
 
 // ── 设置页「危险区」:clear_tenant ───────────────────────────────────────────

@@ -5,11 +5,19 @@
 #include "starling/memory/memory_digest.hpp"
 
 #include "starling/crypto/sha256.hpp"
+#include "starling/embedding/embedding_adapter.hpp"
+#include "starling/embedding/embedding_worker.hpp"
+#include "starling/extractor/fake_llm_adapter.hpp"
+#include "starling/memory/memory_events.hpp"
+#include "starling/memory/memory_ops.hpp"
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/vector/source_vector_index.hpp"
+#include "starling/vector/vector_index.hpp"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <map>
 #include <memory>
@@ -287,6 +295,169 @@ TEST(MemoryDigest, DuplicateContentRowsSortDeterministically) {
     insert_statement(b->connection(), {.id = "z-2"});   // 反序插入
     insert_statement(b->connection(), {.id = "z-1"});
     EXPECT_EQ(digest(a->connection(), kTenant), digest(b->connection(), kTenant));
+}
+
+namespace {
+
+constexpr const char* kPerHolderClaims =
+    R"JSON([{"holder":"alice","holder_perspective":"FIRST_PERSON","subject":"Bob","predicate":"responsible_for","object":"auth","modality":"BELIEVES","polarity":"POS","nesting_depth":0}])JSON";
+constexpr const char* kEpoch = "2026-01-01T00:00:00Z";
+
+nlohmann::json make_shared_turn(std::string_view speaker, std::string_view text,
+                                std::string_view session_id, std::int64_t turn_index,
+                                const std::vector<std::string>& audience,
+                                std::string_view observed_at) {
+    return {
+        {"speaker", speaker},
+        {"text", text},
+        {"session_id", session_id},
+        {"turn_index", turn_index},
+        {"audience", audience},
+        {"turn_id", nullptr},
+        {"observed_at", observed_at},
+        {"provenance", "source_time"},
+    };
+}
+
+}  // namespace
+
+// per_holder 模式: events.audience_json='' 且 BeliefTracker 写了 cognizer_presence_log,
+// 左脑表为空时必须产出与旧版 3 键(无 audience_json 列、无左脑表)逐字节一致的摘要。
+TEST(MemoryDigest, PerHolderWithPresenceLogUnchanged) {
+    auto a = make_adapter();
+    auto b = make_adapter();
+    extractor::FakeLLMAdapter llm;
+    llm.set_default_response(extractor::LLMResponse{.raw_xml = kPerHolderClaims, .ok = true});
+
+    RememberParams params;
+    params.tenant_id = std::string(kTenant);
+    params.holder_id = "alice";
+    params.interlocutor = "bob";
+    params.adapter_name = "facade";
+    params.source_prefix = "mem-";
+
+    for (auto* adapter : {a.get(), b.get()}) {
+        const auto res = remember_event(*adapter, llm, params, RememberPrompts{},
+                                        "ev-ph-1", "bob: I handle auth", kEpoch);
+        ASSERT_EQ(res.outcome, "accepted");
+        embedding::StubEmbeddingAdapter emb(8);
+        vector::SqliteBlobVectorIndex idx;
+        embedding::EmbeddingWorker worker(*adapter, emb, idx);
+        ASSERT_EQ(embed_pending(*adapter, worker, "2026-01-01T00:01:00Z").embedded, 1);
+    }
+
+    // BeliefTracker 已在 per_holder 模式下写入 cognizer_presence_log。
+    {
+        persistence::Stmt q(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log WHERE tenant_id=?1");
+        q.bind(kTenant);
+        ASSERT_TRUE(q.step_row());
+        EXPECT_GE(sqlite3_column_int64(q.raw(), 0), 1);
+    }
+
+    // 把 b 还原成 0038/0040 历史形态(清掉 presence_log、去掉 0041 audience_json 与左脑表),
+    // 验证 a 的摘要与历史 3 键格式逐字节相等。
+    exec(b->connection(), "DELETE FROM cognizer_presence_log");
+    exec(b->connection(), "DROP TABLE shared_source_events");
+    exec(b->connection(), "DROP TABLE source_unit_vectors");
+    exec(b->connection(), "DROP TABLE source_unit_meta");
+    exec(b->connection(), "ALTER TABLE events DROP COLUMN audience_json");
+
+    const std::string legacy_digest = digest(b->connection(), kTenant);
+    EXPECT_EQ(digest(a->connection(), kTenant), legacy_digest);
+
+    // 往 a 再插一条右脑在场行也不得触发左脑摘要。
+    exec(a->connection(),
+         "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel) "
+         "VALUES('extra:eng','default','carol','right-only-engram','2026-01-01T00:02:00Z','default')");
+    EXPECT_EQ(digest(a->connection(), kTenant), legacy_digest);
+
+    // 对比: 一旦 events.audience_json 非空(例如 hybrid 模式写入), 摘要必须变化。
+    exec(a->connection(), R"(UPDATE events SET audience_json='["alice","bob"]' WHERE key='ev-ph-1')");
+    EXPECT_NE(digest(a->connection(), kTenant), legacy_digest);
+}
+
+// 左脑表非空时纳入 4 个左脑键, 感知全部左脑内容变更并排除墙钟/重试/行身份等簿记列。
+TEST(MemoryDigest, SharedSourceSensitiveAndClockInvariant) {
+    auto a = make_adapter();
+    auto b = make_adapter();
+
+    const auto turns = nlohmann::json::array({
+        make_shared_turn("alice", "the lantern is lit", "scene-1", 0, {"alice", "bob"},
+                         "2026-01-02T00:00:00Z"),
+        make_shared_turn("bob", "meet by the fountain", "scene-1", 1, {"alice", "bob"},
+                         "2026-01-02T00:01:00Z"),
+    });
+
+    const auto out_a = retain_shared_source_event(
+        *a, kTenant, "shared-1", {"alice", "bob"}, turns.dump(), "", kEpoch);
+    const auto out_b = retain_shared_source_event(
+        *b, kTenant, "shared-1", {"alice", "bob"}, turns.dump(), "", kEpoch);
+    ASSERT_EQ(out_a.outcome, "accepted");
+    ASSERT_EQ(out_b.outcome, "accepted");
+    ASSERT_NE(out_a.engram_refs, out_b.engram_refs);
+
+    for (auto* adapter : {a.get(), b.get()}) {
+        embedding::StubEmbeddingAdapter emb(8);
+        vector::SqliteBlobVectorIndex stmt_idx;
+        vector::SqliteSourceVectorIndex source_idx;
+        embedding::EmbeddingWorker worker(*adapter, emb, stmt_idx, {}, &source_idx);
+        ASSERT_EQ(worker.tick_one_batch(adapter->connection(), "2026-01-02T00:05:00Z").source_embedded, 2);
+    }
+
+    const std::string base_a = digest(a->connection(), kTenant);
+    EXPECT_EQ(base_a, digest(b->connection(), kTenant));
+    const std::string empty_three_key =
+        crypto::sha256_hex(R"({"events":[],"statement_vectors":[],"statements":[]})");
+    EXPECT_NE(base_a, empty_three_key);
+
+    // 1. 墙钟/重试/行身份簿记列变更不得影响摘要。
+    exec(b->connection(),
+         "UPDATE source_unit_vectors SET last_attempt_at='2030-05-05T00:00:00Z',"
+         " embedded_at='2031-06-06T00:00:00Z', retry_count=7");
+    exec(b->connection(), "UPDATE shared_source_events SET created_at='2032-07-07T00:00:00Z'");
+    exec(b->connection(), "UPDATE cognizer_presence_log SET id='renamed-' || cognizer_id");
+    EXPECT_EQ(digest(b->connection(), kTenant), base_a);
+
+    // 2. 右脑 cognizer_presence_log(engram_id 不在 source_unit_meta 中)不得污染 source_presence。
+    exec(b->connection(),
+         "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel) "
+         "VALUES('right-p','default','carol','untracked-right-engram','2026-01-02T00:09:00Z','default')");
+    EXPECT_EQ(digest(b->connection(), kTenant), base_a);
+
+    // 3. 左脑 4 张表的真实内容变更都必须改变摘要。
+    // (a) 左脑 cognizer_presence_log
+    const std::string eng_id = out_b.engram_refs.at(0);
+    exec(b->connection(),
+         ("INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel) "
+          "VALUES('left-p','default','carol','" + eng_id + "','2026-01-02T00:02:00Z','default')")
+             .c_str());
+    const std::string after_presence = digest(b->connection(), kTenant);
+    EXPECT_NE(after_presence, base_a);
+
+    // (b) source_unit_vectors 向量内容
+    exec(b->connection(), "UPDATE source_unit_vectors SET index_vector=zeroblob(32) WHERE clause_id='c0'");
+    const std::string after_vec = digest(b->connection(), kTenant);
+    EXPECT_NE(after_vec, after_presence);
+
+    // (c) source_unit_meta 内容
+    exec(b->connection(), "UPDATE source_unit_meta SET speaker='eve' WHERE clause_id='c0'");
+    const std::string after_meta = digest(b->connection(), kTenant);
+    EXPECT_NE(after_meta, after_vec);
+
+    // (d) shared_source_events 内容
+    exec(b->connection(), "UPDATE shared_source_events SET seq=99 WHERE event_key='shared-1'");
+    const std::string after_sse = digest(b->connection(), kTenant);
+    EXPECT_NE(after_sse, after_meta);
+
+    // 4. 其他租户的左脑数据不得进入 kTenant 摘要。
+    (void)retain_shared_source_event(
+        *a, "other", "shared-other", {"carol"},
+        nlohmann::json::array({make_shared_turn("carol", "other tenant", "s-o", 0, {"carol"},
+                                                "2026-01-03T00:00:00Z")})
+            .dump(),
+        "", kEpoch);
+    EXPECT_EQ(digest(a->connection(), kTenant), base_a);
 }
 
 }  // namespace starling::memoryops

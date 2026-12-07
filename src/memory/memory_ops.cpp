@@ -840,12 +840,15 @@ EmbedPendingOutcome embed_pending(persistence::SqliteAdapter& adapter,
                                   std::string_view now_iso) {
     auto& conn = adapter.connection();
     EmbedPendingOutcome out;
-    // 每个继续循环的批次至少把一行永久置为 embedded(不再被扫描),积压有限,所以必然终止。
+    // 每个继续循环的批次至少把一行(语句或左脑来源单元)永久置为 embedded(不再被扫描),
+    // 积压有限,所以必然终止。
     while (true) {
         const auto stats = worker.tick_one_batch(conn, now_iso);
         out.embedded += stats.embedded;
         out.failed += stats.failed;
-        if (stats.embedded == 0) {
+        out.source_embedded += stats.source_embedded;
+        out.source_failed += stats.source_failed;
+        if (stats.embedded == 0 && stats.source_embedded == 0) {
             break;
         }
     }
