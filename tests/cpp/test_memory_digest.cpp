@@ -534,4 +534,86 @@ TEST(MemoryDigest, NestedContentIdsAreInvariantAcrossBatchSizesAndOrders) {
     EXPECT_EQ(digest(a->connection(), kTenant), digest(b->connection(), kTenant));
 }
 
+TEST(MemoryDigest, UpgradedV40AndV41PreserveDigestAndHolderCutoffsAffectDigest) {
+    // 1. P2 #18: Schema 41->42 (and 40->42) migrations preserve identical logical digests
+    //    vs native 42 equivalent writes (normalizing witness_provenance, receipt_version,
+    //    request_sha256, resolved_audience_json, audience_authoritative, and content_id).
+    auto native_db = make_adapter();
+    auto up41_db = make_adapter();
+    for (auto* ad : {native_db.get(), up41_db.get()}) {
+        auto& conn = ad->connection();
+        insert_engram(conn, "eng-mig", "ch-mig");
+        insert_statement(conn, StatementSpec{.id = "s-mig", .object_value = "parity", .engram_id = "eng-mig"});
+        ASSERT_EQ(sqlite3_exec(
+            conn.raw(),
+            "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+            "audience_json,turn_index,observed_at,provenance,content_id) "
+            "VALUES('default','eng-mig','c0','alice','s-mig','[\"alice\"]',0,'2026-01-01T00:00:00Z','source_time','cid-v42');"
+            "INSERT INTO shared_source_events(tenant_id,event_key,payload_sha256,engram_refs_json,"
+            "unit_content_ids_json,documents,turns,audience_rows,seq,created_at,"
+            "resolved_audience_json,receipt_version,request_sha256) "
+            "VALUES('default','ev-mig','sha-1','[\"eng-mig\"]','[]',1,1,1,1,'2026-01-01T00:00:00Z','[]',1,'');"
+            "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) "
+            "VALUES('p-mig','default','alice','eng-mig','2026-01-01T00:00:00Z','default','legacy');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+    }
+
+    // Downgrade up41_db -> v41 and re-migrate to latest.
+    up41_db->connection().exec(
+        "DROP TABLE IF EXISTS holder_read_cutoffs;"
+        "DROP TABLE IF EXISTS commitment_transitions;"
+        "DROP TABLE IF EXISTS source_unit_backfill_unresolved;"
+        "DROP TABLE IF EXISTS zvec_vectors;"
+        "ALTER TABLE shared_source_events DROP COLUMN resolved_audience_json;"
+        "ALTER TABLE shared_source_events DROP COLUMN receipt_version;"
+        "ALTER TABLE shared_source_events DROP COLUMN request_sha256;"
+        "ALTER TABLE statements DROP COLUMN audience_authoritative;"
+        "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;"
+        "ALTER TABLE commitment_triggers DROP COLUMN fired_at;"
+        "DELETE FROM schema_migrations WHERE version >= 42;");
+    persistence::MigrationRunner(up41_db->connection().raw()).migrate_to_latest();
+
+    const std::string base41 = digest(native_db->connection(), kTenant);
+    EXPECT_EQ(base41, digest(up41_db->connection(), kTenant));
+
+    // Genuine v40 -> v42 upgrade (before shared_source_events / content_id / witness_provenance existed).
+    auto native40_equiv = make_adapter();
+    auto up40_db = make_adapter();
+    for (auto* ad : {native40_equiv.get(), up40_db.get()}) {
+        auto& conn = ad->connection();
+        insert_engram(conn, "eng-v40", "ch-v40");
+        insert_statement(conn, StatementSpec{.id = "s-v40", .object_value = "parity40", .engram_id = "eng-v40"});
+        ASSERT_EQ(sqlite3_exec(
+            conn.raw(),
+            "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+            "audience_json,turn_index,observed_at,provenance,content_id) "
+            "VALUES('default','eng-v40','c0','alice','s-v40','[\"alice\"]',0,'2026-01-01T00:00:00Z','source_time','cid-v40');"
+            "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) "
+            "VALUES('p-v40','default','alice','eng-v40','2026-01-01T00:00:00Z','default','legacy');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+    }
+    up40_db->connection().exec(
+        "DROP TABLE IF EXISTS shared_source_events;"
+        "DROP TABLE IF EXISTS holder_read_cutoffs;"
+        "DROP TABLE IF EXISTS commitment_transitions;"
+        "DROP TABLE IF EXISTS source_unit_backfill_unresolved;"
+        "DROP TABLE IF EXISTS zvec_vectors;"
+        "ALTER TABLE statements DROP COLUMN audience_authoritative;"
+        "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;"
+        "ALTER TABLE commitment_triggers DROP COLUMN fired_at;"
+        "DROP INDEX IF EXISTS idx_source_unit_meta_content_id;"
+        "ALTER TABLE source_unit_meta DROP COLUMN content_id;"
+        "ALTER TABLE events DROP COLUMN audience_json;"
+        "DELETE FROM migration_data_state WHERE name='backfill_source_content_ids_v1';"
+        "DELETE FROM schema_migrations WHERE version >= 41;");
+    persistence::MigrationRunner(up40_db->connection().raw()).migrate_to_latest();
+    EXPECT_EQ(digest(native40_equiv->connection(), kTenant), digest(up40_db->connection(), kTenant));
+
+    // P2 #17: holder_read_cutoffs changes ARE reflected in library_digest!
+    native_db->connection().exec(
+        "INSERT INTO holder_read_cutoffs(tenant_id,holder_id,cutoff_ts) "
+        "VALUES('default','alice','2026-06-01T00:00:00Z')");
+    EXPECT_NE(digest(native_db->connection(), kTenant), base41);
+}
+
 }  // namespace starling::memoryops

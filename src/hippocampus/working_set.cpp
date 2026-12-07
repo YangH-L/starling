@@ -204,9 +204,8 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                 std::vector<std::string> canonical_parties{p.agent_id, p.interlocutor};
                 std::sort(canonical_parties.begin(), canonical_parties.end());
 
-                // P2 #6: Reconstruct common_ground membership at effective_as_of from
-                // grounding_acts (falling back to common_ground timestamps if no acts exist,
-                // or containers fallback only when no common_ground rows exist for this pair).
+                // P2 #6 / P2 #8: Reconstruct common_ground membership at effective_as_of using
+                // the shared act-history + legacy-row helper so future acts never hide valid history.
                 std::vector<std::string> candidate_stmt_ids;
                 bool has_pair_cg_rows = false;
                 if (persistence::detail::table_exists(db, "common_ground")) {
@@ -223,48 +222,6 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                     }
                     persistence::StmtHandle cg_h(cg_raw);
                     persistence::detail::bind_sv(cg_h.get(), 1, p.tenant_id);
-
-                    const bool has_acts_table =
-                        persistence::detail::table_exists(db, "grounding_acts");
-                    sqlite3_stmt* acts_raw = nullptr;
-                    std::optional<persistence::StmtHandle> acts_h;
-                    sqlite3_stmt* any_acts_raw = nullptr;
-                    std::optional<persistence::StmtHandle> any_acts_h;
-                    if (has_acts_table) {
-                        if (sqlite3_prepare_v2(
-                                db,
-                                "SELECT act FROM grounding_acts "
-                                "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
-                                "  AND starling_ts_key(?3) IS NOT NULL "
-                                "  AND starling_ts_key(occurred_at) IS NOT NULL "
-                                "  AND starling_ts_key(occurred_at) <= starling_ts_key(?3) "
-                                "ORDER BY starling_ts_key(occurred_at) ASC, rowid ASC",
-                                -1, &acts_raw, nullptr) != SQLITE_OK) {
-                            throw persistence::detail::make_sqlite_error(
-                                db, "build_working_set: strict grounding_acts prepare");
-                        }
-                        acts_h.emplace(acts_raw);
-                        if (sqlite3_prepare_v2(
-                                db,
-                                "SELECT 1 FROM grounding_acts "
-                                "WHERE tenant_id = ?1 AND common_ground_id = ?2 LIMIT 1",
-                                -1, &any_acts_raw, nullptr) != SQLITE_OK) {
-                            throw persistence::detail::make_sqlite_error(
-                                db, "build_working_set: strict grounding_acts exists prepare");
-                        }
-                        any_acts_h.emplace(any_acts_raw);
-                    }
-
-                    auto ts_le = [&](std::string_view ts) -> bool {
-                        if (ts.empty()) return true;
-                        const auto cmp = persistence::try_compare_timestamps(ts, effective_as_of);
-                        return cmp.has_value() && *cmp <= 0;
-                    };
-                    auto ts_gt = [&](std::string_view ts) -> bool {
-                        if (ts.empty()) return true;
-                        const auto cmp = persistence::try_compare_timestamps(ts, effective_as_of);
-                        return cmp.has_value() && *cmp > 0;
-                    };
 
                     while (sqlite3_step(cg_h.get()) == SQLITE_ROW) {
                         const auto col_s = [&](int idx) {
@@ -285,59 +242,10 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                         const std::string superseded_by = col_s(7);
                         const std::string updated_at = col_s(8);
 
-                        bool grounded_then = false;
-                        if (has_acts_table && acts_h.has_value() && any_acts_h.has_value()) {
-                            sqlite3_reset(acts_h->get());
-                            sqlite3_clear_bindings(acts_h->get());
-                            persistence::detail::bind_sv(acts_h->get(), 1, p.tenant_id);
-                            persistence::detail::bind_sv(acts_h->get(), 2, cg_id);
-                            persistence::detail::bind_sv(acts_h->get(), 3, effective_as_of);
-                            bool saw_act = false;
-                            std::string hist_status;
-                            bool hist_superseded = false;
-                            while (sqlite3_step(acts_h->get()) == SQLITE_ROW) {
-                                saw_act = true;
-                                const std::string act =
-                                    persistence::detail::column_text_exact(acts_h->get(), 0);
-                                if (act == "assert") {
-                                    hist_status = "asserted_unack";
-                                } else if (act == "acknowledge") {
-                                    hist_status = "grounded";
-                                } else if (act == "repair" || act == "unground") {
-                                    hist_status = "suspected_diverge";
-                                } else if (act == "withdraw") {
-                                    hist_status = "recanted";
-                                } else if (act == "expire") {
-                                    hist_status = "expired";
-                                } else if (act == "supersede") {
-                                    hist_superseded = true;
-                                }
-                            }
-                            if (saw_act) {
-                                grounded_then = (hist_status == "grounded" && !hist_superseded);
-                            } else {
-                                sqlite3_reset(any_acts_h->get());
-                                sqlite3_clear_bindings(any_acts_h->get());
-                                persistence::detail::bind_sv(any_acts_h->get(), 1, p.tenant_id);
-                                persistence::detail::bind_sv(any_acts_h->get(), 2, cg_id);
-                                const bool any_acts =
-                                    (sqlite3_step(any_acts_h->get()) == SQLITE_ROW);
-                                if (!any_acts) {
-                                    grounded_then = (cur_status == "grounded") &&
-                                                    ts_le(created_at) &&
-                                                    ts_le(grounded_at) &&
-                                                    ts_gt(expired_at) &&
-                                                    (superseded_by.empty() || ts_gt(updated_at));
-                                }
-                            }
-                        } else {
-                            grounded_then = (cur_status == "grounded") &&
-                                            ts_le(created_at) &&
-                                            ts_le(grounded_at) &&
-                                            ts_gt(expired_at) &&
-                                            (superseded_by.empty() || ts_gt(updated_at));
-                        }
-                        if (grounded_then && !stmt_id.empty()) {
+                        const auto hist = tom::common_ground::resolve_state_as_of(
+                            db, p.tenant_id, cg_id, cur_status, created_at, grounded_at,
+                            expired_at, superseded_by, updated_at, effective_as_of);
+                        if (hist.status == "grounded" && !hist.superseded && !stmt_id.empty()) {
                             candidate_stmt_ids.push_back(stmt_id);
                         }
                     }

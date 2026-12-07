@@ -319,6 +319,9 @@ class Memory:
         返回 dict:entries(row/score/label)、context_pack(LLM-ready 文本)、
         abstained、abstention_reason、receipt(完整回执对象)。
         """
+        if not isinstance(use_holder_cutoff, bool):
+            raise TypeError(
+                f"use_holder_cutoff must be a bool, got {type(use_holder_cutoff).__name__}")
         extra = {} if not use_holder_cutoff else {"use_holder_cutoff": True}
         r = self._core.plan_query(text, intent=intent, perspective=perspective,
                                   target=target, subject=subject,

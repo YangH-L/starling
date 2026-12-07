@@ -435,12 +435,13 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
             ev.event_type   = "statement.recalled";
             ev.primary_id   = row.id;
             ev.aggregate_id = row.id;
-            ev.payload_json =
-                std::string("{\"statement_id\":\"") + row.id
-              + "\",\"querier\":\""    + params.holder_id
-              + "\",\"perspective\":\"" + params.holder_id
-              + "\",\"intent\":\"FACT_LOOKUP\""
-              + ",\"query_id\":\""     + params.query_id + "\"}";
+            ev.payload_json = nlohmann::json{
+                {"statement_id", row.id},
+                {"querier", params.holder_id},
+                {"perspective", params.holder_id},
+                {"intent", "FACT_LOOKUP"},
+                {"query_id", params.query_id},
+            }.dump();
             ev.version    = "v1";
             ev.idempotency_key = starling::bus::compute_idempotency_key(
                 "statement.recalled",

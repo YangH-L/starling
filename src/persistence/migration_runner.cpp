@@ -65,35 +65,47 @@ void step_done_or_throw(sqlite3_stmt* stmt, const char* context) {
     }
 }
 
-bool data_migration_completed(sqlite3* db, std::string_view name) {
+std::optional<std::string> data_migration_value(sqlite3* db, std::string_view name) {
     if (!detail::table_exists(db, "migration_data_state")) {
-        return false;
+        return std::nullopt;
     }
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(
-            db, "SELECT 1 FROM migration_data_state WHERE name = ?1 LIMIT 1",
+            db, "SELECT completed_at FROM migration_data_state WHERE name = ?1 LIMIT 1",
             -1, &raw, nullptr) != SQLITE_OK) {
-        return false;
+        return std::nullopt;
     }
     StmtHandle h(raw);
     detail::bind_sv(h.get(), 1, name);
-    return sqlite3_step(h.get()) == SQLITE_ROW;
+    if (sqlite3_step(h.get()) == SQLITE_ROW) {
+        return column_text_exact(h.get(), 0);
+    }
+    return std::nullopt;
 }
 
-void record_data_migration_completed(sqlite3* db, std::string_view name) {
+bool data_migration_completed(sqlite3* db, std::string_view name) {
+    return data_migration_value(db, name).has_value();
+}
+
+void record_data_migration_value(sqlite3* db, std::string_view name, std::string_view val) {
+    exec_or_throw(db,
+        "CREATE TABLE IF NOT EXISTS migration_data_state ("
+        "name TEXT PRIMARY KEY, completed_at TEXT NOT NULL)");
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(
             db,
             "INSERT OR REPLACE INTO migration_data_state(name, completed_at) VALUES(?1, ?2)",
             -1, &raw, nullptr) != SQLITE_OK) {
-        throw std::runtime_error("record_data_migration_completed prepare failed");
+        throw std::runtime_error("record_data_migration_value prepare failed");
     }
     StmtHandle h(raw);
     detail::bind_sv(h.get(), 1, name);
-    detail::bind_sv(h.get(), 2, now_iso8601_utc());
-    if (sqlite3_step(h.get()) != SQLITE_DONE) {
-        throw std::runtime_error("record_data_migration_completed step failed");
-    }
+    detail::bind_sv(h.get(), 2, val);
+    step_done_or_throw(h.get(), "record_data_migration_value step");
+}
+
+void record_data_migration_completed(sqlite3* db, std::string_view name) {
+    record_data_migration_value(db, name, now_iso8601_utc());
 }
 
 void clear_data_migration_mark(sqlite3* db, std::string_view name) {
@@ -104,11 +116,12 @@ void clear_data_migration_mark(sqlite3* db, std::string_view name) {
     if (sqlite3_prepare_v2(
             db, "DELETE FROM migration_data_state WHERE name = ?1",
             -1, &raw, nullptr) != SQLITE_OK) {
-        return;
+        throw std::runtime_error(
+            std::string("clear_data_migration_mark prepare failed: ") + sqlite3_errmsg(db));
     }
     StmtHandle h(raw);
     detail::bind_sv(h.get(), 1, name);
-    (void)sqlite3_step(h.get());
+    step_done_or_throw(h.get(), "clear_data_migration_mark step");
 }
 
 std::unordered_map<std::string, std::string> decode_clause_texts(std::string_view payload) {
@@ -138,7 +151,19 @@ void backfill_empty_source_content_ids(sqlite3* db, bool force_rescan) {
     }
     const bool has_unresolved_table =
         detail::table_exists(db, "source_unit_backfill_unresolved");
-    if (!force_rescan && data_migration_completed(db, kBackfillContentIdMark)) {
+    bool has_unresolved_rows = false;
+    if (has_unresolved_table) {
+        sqlite3_stmt* ur_raw = nullptr;
+        if (sqlite3_prepare_v2(
+                db, "SELECT 1 FROM source_unit_backfill_unresolved LIMIT 1",
+                -1, &ur_raw, nullptr) != SQLITE_OK) {
+            throw std::runtime_error("backfill unresolved check prepare failed");
+        }
+        StmtHandle ur_h(ur_raw);
+        has_unresolved_rows = step_row_or_throw(ur_h.get(), "backfill unresolved check step");
+    }
+    if (!force_rescan && !has_unresolved_rows &&
+        data_migration_completed(db, kBackfillContentIdMark)) {
         // Fast guard in case pre-backfill rows exist after schema 41 migration already landed.
         sqlite3_stmt* chk = nullptr;
         bool any_empty = false;
@@ -367,7 +392,34 @@ void backfill_empty_source_content_ids(sqlite3* db, bool force_rescan) {
             }
         }
 
-        if (unresolved_count == 0) {
+        std::size_t total_unresolved = unresolved_count;
+        if (has_unresolved_table) {
+            exec_or_throw(
+                db,
+                "DELETE FROM source_unit_backfill_unresolved "
+                "WHERE NOT EXISTS ("
+                "  SELECT 1 FROM source_unit_meta m "
+                "  JOIN engrams e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
+                "  WHERE m.tenant_id = source_unit_backfill_unresolved.tenant_id "
+                "    AND m.engram_ref = source_unit_backfill_unresolved.engram_ref "
+                "    AND m.clause_id = source_unit_backfill_unresolved.clause_id "
+                "    AND (m.content_id IS NULL OR m.content_id = '') "
+                "    AND e.payload_inline IS NOT NULL"
+                ")");
+            sqlite3_stmt* cnt_raw = nullptr;
+            if (sqlite3_prepare_v2(
+                    db, "SELECT COUNT(*) FROM source_unit_backfill_unresolved",
+                    -1, &cnt_raw, nullptr) != SQLITE_OK) {
+                throw std::runtime_error("backfill unresolved count prepare failed");
+            }
+            StmtHandle cnt_h(cnt_raw);
+            if (step_row_or_throw(cnt_h.get(), "backfill unresolved count step")) {
+                total_unresolved = static_cast<std::size_t>(
+                    std::max<sqlite3_int64>(0, sqlite3_column_int64(cnt_h.get(), 0)));
+            }
+        }
+
+        if (total_unresolved == 0) {
             record_data_migration_completed(db, kBackfillContentIdMark);
         } else {
             clear_data_migration_mark(db, kBackfillContentIdMark);
@@ -379,66 +431,23 @@ void backfill_empty_source_content_ids(sqlite3* db, bool force_rescan) {
     }
 }
 
-bool is_episodic_physical_witness(sqlite3* db,
-                                  std::string_view tenant_id,
-                                  std::string_view cognizer_id,
-                                  std::string_view engram_id) {
-    if (!detail::table_exists(db, "statements") || !detail::table_exists(db, "episodic_events")) {
-        return false;
+std::optional<std::string> should_advance_witness_ts(
+    const std::optional<std::string>& witness_ts,
+    std::string_view stored_ts) {
+    if (!witness_ts.has_value() || witness_ts->empty() ||
+        !canonical_utc_timestamp_key(*witness_ts).has_value()) {
+        return std::nullopt;
     }
-    std::string escaped;
-    escaped.reserve(engram_id.size());
-    for (const char ch : engram_id) {
-        if (ch == '\\' || ch == '%' || ch == '_') escaped.push_back('\\');
-        escaped.push_back(ch);
+    const std::string norm =
+        normalize_utc_timestamp(*witness_ts, /*require_tz=*/false).value_or(*witness_ts);
+    if (stored_ts.empty() || !canonical_utc_timestamp_key(stored_ts).has_value()) {
+        return norm;
     }
-    const std::string like_pattern = "%" + escaped + "%";
-    sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(
-            db,
-            "SELECT s.subject_id, COALESCE(e.participants_json, '[]'), COALESCE(s.evidence_json, '[]') "
-            "FROM statements s "
-            "JOIN episodic_events e ON e.statement_id = s.id AND e.tenant_id = s.tenant_id "
-            "WHERE s.tenant_id = ?1 AND s.modality = 'occurred' "
-            "  AND s.evidence_json LIKE ?2 ESCAPE '\\'",
-            -1, &raw, nullptr) != SQLITE_OK) {
-        return false;
+    const auto cmp = try_compare_timestamps(norm, stored_ts);
+    if (cmp.has_value() && *cmp > 0) {
+        return norm;
     }
-    StmtHandle h(raw);
-    detail::bind_sv(h.get(), 1, tenant_id);
-    detail::bind_sv(h.get(), 2, like_pattern);
-    while (sqlite3_step(h.get()) == SQLITE_ROW) {
-        const std::string ev_json = column_text_exact(h.get(), 2);
-        const auto ev_parsed = nlohmann::json::parse(ev_json, nullptr, false);
-        bool matches_engram = false;
-        if (ev_parsed.is_array()) {
-            for (const auto& item : ev_parsed) {
-                if (!item.is_object()) continue;
-                const auto r1 = item.find("engram_ref");
-                const auto r2 = item.find("engram_id");
-                if ((r1 != item.end() && r1->is_string() && r1->get_ref<const std::string&>() == engram_id) ||
-                    (r2 != item.end() && r2->is_string() && r2->get_ref<const std::string&>() == engram_id)) {
-                    matches_engram = true;
-                    break;
-                }
-            }
-        }
-        if (!matches_engram) {
-            continue;
-        }
-        if (column_text_exact(h.get(), 0) == cognizer_id) {
-            return true;
-        }
-        const auto ps = nlohmann::json::parse(column_text_exact(h.get(), 1), nullptr, false);
-        if (ps.is_array()) {
-            for (const auto& p : ps) {
-                if (p.is_string() && p.get_ref<const std::string&>() == cognizer_id) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
+    return std::nullopt;
 }
 
 void reconcile_legacy_frontier_grants(sqlite3* db) {
@@ -516,12 +525,8 @@ void reconcile_legacy_frontier_grants(sqlite3* db) {
                 bogus_facts.push_back(c);
                 continue;
             }
-            if (w.earliest_witness_ts.has_value() && !w.earliest_witness_ts->empty()) {
-                const auto cmp = try_compare_timestamps(*w.earliest_witness_ts, c.asserted_at);
-                if (cmp.has_value() && *cmp > 0) {
-                    const auto norm = normalize_utc_timestamp(*w.earliest_witness_ts, /*require_tz=*/false);
-                    advance_facts.emplace_back(c, norm.value_or(*w.earliest_witness_ts));
-                }
+            if (const auto adv = should_advance_witness_ts(w.earliest_witness_ts, c.asserted_at)) {
+                advance_facts.emplace_back(c, *adv);
             }
             continue;
         }
@@ -532,37 +537,45 @@ void reconcile_legacy_frontier_grants(sqlite3* db) {
             }
             continue;
         }
-        if (w.earliest_witness_ts.has_value() && !w.earliest_witness_ts->empty()) {
-            const auto cmp = try_compare_timestamps(*w.earliest_witness_ts, c.asserted_at);
-            if (cmp.has_value() && *cmp > 0) {
-                const auto norm = normalize_utc_timestamp(*w.earliest_witness_ts, /*require_tz=*/false);
-                advance_facts.emplace_back(c, norm.value_or(*w.earliest_witness_ts));
-            }
+        if (const auto adv = should_advance_witness_ts(w.earliest_witness_ts, c.asserted_at)) {
+            advance_facts.emplace_back(c, *adv);
         }
     }
 
+    struct PresenceUpdate {
+        PresenceRow row;
+        std::string observed_at;
+        bool promote = false;
+    };
     std::vector<PresenceRow> bogus_presence;
-    std::vector<std::pair<PresenceRow, std::string>> advance_presence;
+    std::vector<PresenceUpdate> update_presence;
     for (const auto& p : presence_candidates) {
         const auto w = cognizer::evaluate_engram_witness(db, p.tenant_id, p.cognizer_id, p.engram_id);
         if (!w.authorized) {
-            if ((w.saw_engram_metadata || w.engram_exists) &&
-                !is_episodic_physical_witness(db, p.tenant_id, p.cognizer_id, p.engram_id)) {
+            if (w.saw_engram_metadata || w.engram_exists) {
                 bogus_presence.push_back(p);
             }
             continue;
         }
-        if (w.earliest_witness_ts.has_value() && !w.earliest_witness_ts->empty()) {
-            const auto cmp = try_compare_timestamps(*w.earliest_witness_ts, p.observed_at);
-            if (cmp.has_value() && *cmp > 0) {
-                const auto norm = normalize_utc_timestamp(*w.earliest_witness_ts, /*require_tz=*/false);
-                advance_presence.emplace_back(p, norm.value_or(*w.earliest_witness_ts));
-            }
+        const auto adv = should_advance_witness_ts(w.earliest_witness_ts, p.observed_at);
+        const bool has_valid_ts =
+            w.earliest_witness_ts.has_value() && !w.earliest_witness_ts->empty() &&
+            canonical_utc_timestamp_key(*w.earliest_witness_ts).has_value();
+        const bool promote = w.independent_or_authoritative && has_valid_ts;
+        if (adv.has_value() || promote) {
+            const std::string fallback_norm = p.observed_at.empty()
+                ? std::string{}
+                : normalize_utc_timestamp(p.observed_at, /*require_tz=*/false).value_or(p.observed_at);
+            update_presence.push_back(PresenceUpdate{
+                .row = p,
+                .observed_at = adv.value_or(fallback_norm),
+                .promote = promote,
+            });
         }
     }
 
     if (bogus_facts.empty() && advance_facts.empty() &&
-        bogus_presence.empty() && advance_presence.empty()) {
+        bogus_presence.empty() && update_presence.empty()) {
         return;
     }
 
@@ -639,22 +652,25 @@ void reconcile_legacy_frontier_grants(sqlite3* db) {
                 step_done_or_throw(del_h.get(), "reconcile_legacy_frontier_grants: delete presence step");
             }
         }
-        if (!advance_presence.empty()) {
+        if (!update_presence.empty()) {
             sqlite3_stmt* ts_raw = nullptr;
             if (sqlite3_prepare_v2(
                     db,
-                    "UPDATE cognizer_presence_log SET observed_at = ?1 "
-                    "WHERE id = ?2 AND tenant_id = ?3",
+                    "UPDATE cognizer_presence_log "
+                    "SET observed_at = ?1, "
+                    "    witness_provenance = CASE WHEN ?2 <> 0 THEN 'authoritative' ELSE witness_provenance END "
+                    "WHERE id = ?3 AND tenant_id = ?4",
                     -1, &ts_raw, nullptr) != SQLITE_OK) {
                 throw std::runtime_error("reconcile_legacy_frontier_grants: advance presence prepare failed");
             }
             StmtHandle ts_h(ts_raw);
-            for (const auto& [row, new_ts] : advance_presence) {
+            for (const auto& upd : update_presence) {
                 sqlite3_reset(ts_h.get());
                 sqlite3_clear_bindings(ts_h.get());
-                detail::bind_sv(ts_h.get(), 1, new_ts);
-                detail::bind_sv(ts_h.get(), 2, row.id);
-                detail::bind_sv(ts_h.get(), 3, row.tenant_id);
+                detail::bind_sv(ts_h.get(), 1, upd.observed_at);
+                sqlite3_bind_int(ts_h.get(), 2, upd.promote ? 1 : 0);
+                detail::bind_sv(ts_h.get(), 3, upd.row.id);
+                detail::bind_sv(ts_h.get(), 4, upd.row.tenant_id);
                 step_done_or_throw(ts_h.get(), "reconcile_legacy_frontier_grants: advance presence step");
             }
         }
@@ -669,27 +685,96 @@ void reconcile_legacy_perception_positions(sqlite3* db) {
     if (!detail::table_exists(db, "perception_state")) {
         return;
     }
-    sqlite3_stmt* chk_raw = nullptr;
-    if (sqlite3_prepare_v2(
-            db,
-            "SELECT DISTINCT a.tenant_id FROM perception_state a "
-            "JOIN perception_state b ON a.tenant_id = b.tenant_id "
-            "WHERE starling_ts_key(a.observed_at) IS NOT NULL "
-            "  AND starling_ts_key(b.observed_at) IS NOT NULL "
-            "  AND starling_ts_key(a.observed_at) < starling_ts_key(b.observed_at) "
-            "  AND a.position > b.position",
-            -1, &chk_raw, nullptr) != SQLITE_OK) {
+    auto compute_sig = [&]() -> std::pair<sqlite3_int64, std::string> {
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(position), 0) "
+                "FROM perception_state",
+                -1, &raw, nullptr) != SQLITE_OK) {
+            return {0, {}};
+        }
+        StmtHandle h(raw);
+        if (!step_row_or_throw(h.get(), "reconcile_legacy_perception_positions: sig step")) {
+            return {0, {}};
+        }
+        const sqlite3_int64 cnt = sqlite3_column_int64(h.get(), 0);
+        const sqlite3_int64 max_rid = sqlite3_column_int64(h.get(), 1);
+        const sqlite3_int64 sum_pos = sqlite3_column_int64(h.get(), 2);
+        return {cnt, std::to_string(cnt) + "|" + std::to_string(max_rid) + "|" + std::to_string(sum_pos)};
+    };
+
+    constexpr std::string_view kPerceptionOrderMark = "reconcile_perception_positions_v2";
+    const auto [row_count, cur_sig] = compute_sig();
+    if (row_count == 0) {
         return;
     }
-    StmtHandle chk(chk_raw);
+    const auto saved_sig = data_migration_value(db, kPerceptionOrderMark);
+    if (saved_sig.has_value() && *saved_sig == cur_sig) {
+        return;
+    }
+
+    const bool has_episodic = detail::table_exists(db, "episodic_events");
+    const char* scan_sql = has_episodic
+        ? "SELECT ps.tenant_id, COALESCE(starling_ts_key(ps.observed_at), ps.observed_at), e.seq "
+          "FROM perception_state ps "
+          "LEFT JOIN episodic_events e ON e.tenant_id = ps.tenant_id AND e.statement_id = ps.source_event_id "
+          "ORDER BY ps.tenant_id ASC, ps.position ASC, ps.rowid ASC"
+        : "SELECT ps.tenant_id, COALESCE(starling_ts_key(ps.observed_at), ps.observed_at), NULL "
+          "FROM perception_state ps "
+          "ORDER BY ps.tenant_id ASC, ps.position ASC, ps.rowid ASC";
     std::vector<std::string> tenants;
-    while (step_row_or_throw(chk.get(), "reconcile_legacy_perception_positions: check step")) {
-        tenants.push_back(column_text_exact(chk.get(), 0));
+    {
+        sqlite3_stmt* scan_raw = nullptr;
+        if (sqlite3_prepare_v2(db, scan_sql, -1, &scan_raw, nullptr) != SQLITE_OK) {
+            return;
+        }
+        StmtHandle scan(scan_raw);
+        std::string cur_tenant;
+        std::string prev_key;
+        bool has_prev = false;
+        bool prev_has_seq = false;
+        sqlite3_int64 prev_seq = 0;
+        bool tenant_dirty = false;
+        while (step_row_or_throw(scan.get(), "reconcile_legacy_perception_positions: scan order")) {
+            const std::string t = column_text_exact(scan.get(), 0);
+            const std::string key = column_text_exact(scan.get(), 1);
+            const bool has_seq = sqlite3_column_type(scan.get(), 2) != SQLITE_NULL;
+            const sqlite3_int64 seq = has_seq ? sqlite3_column_int64(scan.get(), 2) : 0;
+            if (!has_prev || t != cur_tenant) {
+                cur_tenant = t;
+                prev_key = key;
+                prev_has_seq = has_seq;
+                prev_seq = seq;
+                has_prev = true;
+                tenant_dirty = false;
+                continue;
+            }
+            if (!tenant_dirty) {
+                const bool inverted =
+                    (key < prev_key) ||
+                    (key == prev_key && prev_has_seq && has_seq && seq < prev_seq);
+                if (inverted) {
+                    tenant_dirty = true;
+                    tenants.push_back(t);
+                }
+            }
+            prev_key = key;
+            prev_has_seq = has_seq;
+            prev_seq = seq;
+        }
     }
     if (tenants.empty()) {
+        exec_or_throw(db, "BEGIN IMMEDIATE");
+        try {
+            record_data_migration_value(db, kPerceptionOrderMark, cur_sig);
+            exec_or_throw(db, "COMMIT");
+        } catch (...) {
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            throw;
+        }
         return;
     }
-    const bool has_episodic = detail::table_exists(db, "episodic_events");
     exec_or_throw(db, "BEGIN IMMEDIATE");
     try {
         const char* sel_sql = has_episodic
@@ -736,6 +821,9 @@ void reconcile_legacy_perception_positions(sqlite3* db) {
                 step_done_or_throw(upd.get(), "reconcile_legacy_perception_positions: update step");
             }
         }
+        const auto [after_cnt, after_sig] = compute_sig();
+        (void)after_cnt;
+        record_data_migration_value(db, kPerceptionOrderMark, after_sig);
         exec_or_throw(db, "COMMIT");
     } catch (...) {
         sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);

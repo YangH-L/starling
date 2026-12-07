@@ -86,8 +86,10 @@ constexpr const char* kPerceivedByViewerClause =
     " AND (?10 = '' OR perceived_by_json IS NULL OR perceived_by_json = ''"
     "      OR (json_valid(perceived_by_json) AND json_type(perceived_by_json) = 'array'"
     "          AND (json_array_length(perceived_by_json) = 0"
-    "               OR EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb"
-    "                          WHERE _pb.value = ?10)))) ";
+    "               OR (EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb"
+    "                           WHERE _pb.value = ?10)"
+    "                   AND EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb_owner"
+    "                               WHERE _pb_owner.value = holder_id))))) ";
 constexpr const char* kReviewAndValidTail =
     " AND review_status NOT IN ('rejected','pending_review')"
     " AND starling_ts_key(?9) IS NOT NULL"
@@ -100,8 +102,10 @@ constexpr const char* kReviewAndValidTail =
     " AND (?10 = '' OR perceived_by_json IS NULL OR perceived_by_json = ''"
     "      OR (json_valid(perceived_by_json) AND json_type(perceived_by_json) = 'array'"
     "          AND (json_array_length(perceived_by_json) = 0"
-    "               OR EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb"
-    "                          WHERE _pb.value = ?10)))) ";
+    "               OR (EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb"
+    "                           WHERE _pb.value = ?10)"
+    "                   AND EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb_owner"
+    "                               WHERE _pb_owner.value = holder_id))))) ";
 
 const char* state_clause(bool include_volatile) {
     return include_volatile ? kVolatileStateClause : kStableStateClause;
@@ -358,6 +362,11 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         throw std::invalid_argument(
             "RetrievalPlanner: tenant_id/querier/as_of/query_id are required");
     }
+    const auto norm_as_of = persistence::normalize_utc_timestamp(
+        q.as_of_iso8601, /*require_tz=*/true);
+    if (!norm_as_of.has_value()) {
+        throw std::invalid_argument("RetrievalPlanner: invalid as_of_iso8601 timestamp");
+    }
     if(q.temporal_evidence && q.temporal_evidence->tenant_id!=q.tenant_id) {
         throw std::invalid_argument("RetrievalPlanner: temporal evidence tenant must match query tenant");
 }
@@ -380,7 +389,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         (q.intent == QueryIntent::ABSTAIN_CHECK) ? "exhaustive" : "progressive";
     const std::string perspective = rc.perspective;
     const std::string effective_as_of = persistence::apply_holder_read_cutoff(
-        db, q.tenant_id, perspective, q.as_of_iso8601, q.use_holder_cutoff);
+        db, q.tenant_id, perspective, *norm_as_of, q.use_holder_cutoff);
 
     // ── 1. parse:意图显式传入;归一结构化提示。──────────────────────────
     rc.plan_steps.push_back({"parse",
@@ -394,7 +403,8 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     pctx.querier = q.querier;
     const std::string cg_other = q.target.empty() ? perspective : q.target;
     for (const auto& e : tom::common_ground::query(adapter_, q.querier, cg_other,
-                                                   q.tenant_id, effective_as_of)) {
+                                                   q.tenant_id, effective_as_of,
+                                                   q.include_volatile)) {
         if (e.status == "grounded") pctx.common_ids.insert(e.statement_id);
         if (e.status == "recanted") pctx.recanted_ids.insert(e.statement_id);
     }
@@ -526,9 +536,6 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         sql += (q.intent == QueryIntent::HISTORY)
                    ? " ORDER BY starling_ts_key(observed_at) ASC, observed_at ASC"
                    : " ORDER BY starling_ts_key(observed_at) DESC, observed_at DESC";
-        if (!need_mask) {
-            sql += " LIMIT ?5";
-        }
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
             throw make_sqlite_error(db, "planner: statement_main prepare");
@@ -540,9 +547,6 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
 }
         if (!q.predicate.empty()) {  bind_sv(h.get(), 4, q.predicate);
 }
-        if (!need_mask) {
-            sqlite3_bind_int(h.get(), 5, step.max_candidates);
-        }
         bind_sv(h.get(), 9, effective_as_of);
         bind_sv(h.get(), 10, perspective);
         int kept = 0;
@@ -551,9 +555,16 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             if (need_mask && !evidence_is_visible(row.row.evidence_json, visible)) {
                 continue;
             }
+            // Validate evidence certificates before admitting rows or counting toward
+            // progressive sufficiency so invalid rows never suppress semantic recall.
+            const auto claim_reason = claim_evidence_error(conn, row.row);
+            if (!claim_reason.empty()) {
+                record_claim_exclusion(rc, row.row.tenant_id, row.row.id, claim_reason);
+                continue;
+            }
             fetched.push_back(std::move(row));
             ++kept;
-            if (need_mask && step.max_candidates >= 0 && kept >= step.max_candidates) {
+            if (step.max_candidates >= 0 && kept >= step.max_candidates) {
                 break;
             }
         }
@@ -604,6 +615,13 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                 if (!tom::common_ground::statement_is_eligible_for_parties(
                         adapter_, f.row.tenant_id, id, {q.querier, cg_other},
                         effective_as_of, q.include_volatile, &cg_vis_cache)) {
+                    return;
+                }
+            }
+            if (semantic_row == nullptr) {
+                const auto claim_reason = claim_evidence_error(conn, f.row);
+                if (!claim_reason.empty()) {
+                    record_claim_exclusion(rc, f.row.tenant_id, f.row.id, claim_reason);
                     return;
                 }
             }
@@ -908,16 +926,6 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
 
     // mask 应用:在 fetch 阶段已前置过滤，不再积累/泄露不可见行的 masked count。
     rc.frontier_masked_count = 0;
-
-    // Direct evidence eligibility is checked after tenant/perspective masking,
-    // before ranking; malformed certificates cannot become answer context.
-    fetched.erase(std::remove_if(fetched.begin(), fetched.end(), [&](const auto& f) {
-        const auto reason = claim_evidence_error(conn, f.row);
-        if (reason.empty()) { return false;
-}
-        record_claim_exclusion(rc, f.row.tenant_id, f.row.id, reason);
-        return true;
-    }), fetched.end());
 
     // ── 5. fuse:按 id 去重(保最高 base)→ Affect-aware rerank → 截断 k。──
     std::unordered_map<std::string, FetchedRow> dedup;
@@ -1231,10 +1239,13 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             ev.event_type   = "statement.recalled";
             ev.primary_id   = e.row.id;
             ev.aggregate_id = e.row.id;
-            ev.payload_json = std::string("{\"statement_id\":\"") + e.row.id +
-                "\",\"querier\":\"" + q.querier + "\",\"perspective\":\"" +
-                perspective + "\",\"intent\":\"" + rc.intent_name +
-                "\",\"query_id\":\"" + q.query_id + "\"}";
+            ev.payload_json = nlohmann::json{
+                {"statement_id", e.row.id},
+                {"querier", q.querier},
+                {"perspective", perspective},
+                {"intent", rc.intent_name},
+                {"query_id", q.query_id},
+            }.dump();
             ev.version = "v1";
             ev.idempotency_key = bus::compute_idempotency_key(
                 "statement.recalled", e.row.id, e.row.id, q.query_id, bucket);

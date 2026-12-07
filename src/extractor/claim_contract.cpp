@@ -171,7 +171,8 @@ Json source_turn(const Json& turn, bool preserve_invalid_time = false,
 // v3/v4 共享归一化：v3 强制非空 speaker 且 speaker ∈ audience；v4（allow_observer_only=true）
 // 放开这两项，仍强制 audience 非空去重 trim、session_id 非空、turn_index >= 0、provenance 合法。
 Json source_turn_with_audience(const Json& turn, bool allow_observer_only,
-                               bool require_explicit_tz = true) {
+                               bool require_explicit_tz = true,
+                               bool preserve_historical_bytes = false) {
     try {
         // v3/v4 字段由本函数校验；这里只借用 v1 的通用字段归一化，需先排除 audience/provenance。
         Json stripped = turn;
@@ -181,13 +182,14 @@ Json source_turn_with_audience(const Json& turn, bool allow_observer_only,
         Json result = source_turn(stripped, /*preserve_invalid_time=*/false,
                                   /*allow_empty_speaker=*/allow_observer_only);
         fields(turn,{"speaker","text","audience","session_id","turn_index","provenance","turn_id","observed_at"});
-        const std::string speaker_val(trim(result.at("speaker").get_ref<const std::string&>()));
-        require(speaker_val.find('\0') == std::string::npos,
-                "source_span_failure", "speaker contains invalid NUL byte");
+        const std::string raw_speaker = result.at("speaker").get<std::string>();
+        const std::string speaker_val(trim(raw_speaker));
+        if (!preserve_historical_bytes) {
+            require(raw_speaker.find('\0') == std::string::npos,
+                    "source_span_failure", "speaker contains invalid NUL byte");
+        }
         if (require_explicit_tz) {
-            require(speaker_val.find('\r') == std::string::npos &&
-                        speaker_val.find('\n') == std::string::npos &&
-                        speaker_val.find('\x7f') == std::string::npos,
+            require(!persistence::detail::has_disallowed_control_bytes(raw_speaker),
                     "source_span_failure", "speaker contains invalid control byte");
             require(result.at("text").get<std::string>().find('\0') == std::string::npos,
                     "source_span_failure", "text contains invalid NUL byte");
@@ -201,14 +203,18 @@ Json source_turn_with_audience(const Json& turn, bool allow_observer_only,
         for (const auto& member : audience) {
             require(member.is_string(),"source_span_failure","audience entries must be strings");
             const std::string raw = member.get<std::string>();
-            require(raw.find('\0') == std::string::npos,
-                    "source_span_failure", "audience entries must not contain NUL bytes");
+            if (!preserve_historical_bytes) {
+                require(raw.find('\0') == std::string::npos,
+                        "source_span_failure", "audience entries must not contain NUL bytes");
+            }
             std::string who(trim(raw));   // trim 返回 view，必须拷成 string 再存
             require(!who.empty(),"source_span_failure","audience entries must be non-empty strings");
             if (require_explicit_tz) {
-                require(who.find('\r') == std::string::npos &&
-                            who.find('\n') == std::string::npos &&
-                            who.find('\x7f') == std::string::npos,
+                const bool raw_has_non_space_ctrl = std::ranges::any_of(raw, [](unsigned char ch) {
+                    return (ch < 0x20U || ch == 0x7FU) && ch != '\t';
+                });
+                require(!raw_has_non_space_ctrl &&
+                            !persistence::detail::has_disallowed_control_bytes(who),
                         "source_span_failure", "audience entries must not contain invalid control bytes");
             }
             if (std::ranges::find(members, who) == members.end()) {
@@ -230,13 +236,16 @@ Json source_turn_with_audience(const Json& turn, bool allow_observer_only,
         for (const auto& who : members) {
             normalized.push_back(who);
         }
-        const std::string session_val(trim(turn.at("session_id").get<std::string>()));
+        const std::string raw_session = turn.at("session_id").get<std::string>();
+        const std::string session_val(trim(raw_session));
         require(turn.at("session_id").is_string() && !session_val.empty(),
                 "source_span_failure","session_id must be a non-empty string");
-        require(turn.at("session_id").get<std::string>().find('\0') == std::string::npos,
-                "source_span_failure","session_id must not contain NUL bytes");
+        if (!preserve_historical_bytes) {
+            require(raw_session.find('\0') == std::string::npos,
+                    "source_span_failure","session_id must not contain NUL bytes");
+        }
         if (require_explicit_tz) {
-            require(!persistence::detail::has_disallowed_control_bytes(session_val),
+            require(!persistence::detail::has_disallowed_control_bytes(raw_session),
                     "source_span_failure","session_id must not contain invalid control bytes");
         }
         const auto& index = turn.at("turn_index");
@@ -274,11 +283,15 @@ Json source_turn_with_audience(const Json& turn, bool allow_observer_only,
         return result;
     } catch (const std::exception& e) { throw ContractError("source_span_failure",e.what()); }
 }
-Json source_turn_v3(const Json& turn, bool require_explicit_tz = true) {
-    return source_turn_with_audience(turn, /*allow_observer_only=*/false, require_explicit_tz);
+Json source_turn_v3(const Json& turn, bool require_explicit_tz = true,
+                    bool preserve_historical_bytes = false) {
+    return source_turn_with_audience(
+        turn, /*allow_observer_only=*/false, require_explicit_tz, preserve_historical_bytes);
 }
-Json source_turn_v4(const Json& turn, bool require_explicit_tz = true) {
-    return source_turn_with_audience(turn, /*allow_observer_only=*/true, require_explicit_tz);
+Json source_turn_v4(const Json& turn, bool require_explicit_tz = true,
+                    bool preserve_historical_bytes = false) {
+    return source_turn_with_audience(
+        turn, /*allow_observer_only=*/true, require_explicit_tz, preserve_historical_bytes);
 }
 Json source_turn_metadata(const Json& unit) {    Json result=Json::object();
     for (const char* key : {"speaker","session_id","turn_id","turn_index","observed_at","raw_observed_at","time_status"})
@@ -323,8 +336,10 @@ Json units(std::string_view payload) {
                 Json turn;
                 try {
                     const Json parsed = strict_json(text.substr(prefix.size()), false);
-                    turn = is_v4 ? source_turn_v4(parsed, /*require_explicit_tz=*/false)
-                                 : source_turn_v3(parsed, /*require_explicit_tz=*/false);
+                    turn = is_v4 ? source_turn_v4(parsed, /*require_explicit_tz=*/false,
+                                                /*preserve_historical_bytes=*/true)
+                                 : source_turn_v3(parsed, /*require_explicit_tz=*/false,
+                                                  /*preserve_historical_bytes=*/true);
                 } catch (const std::exception& e) {
                     throw ContractError("source_span_failure", e.what());
                 }

@@ -51,9 +51,15 @@ constexpr int kDefaultDeadlineWindowMinutes = 24 * 60;
 // Add minutes to an ISO-8601 timestamp while preserving offsets and subsecond
 // fractions. Returns the input unchanged if it doesn't parse.
 std::string add_minutes_to_iso(const std::string& iso, int minutes) {
-    const auto shifted = persistence::shift_utc_timestamp(
-        iso, static_cast<std::int64_t>(minutes) * 60, /*require_tz=*/false);
-    return shifted.value_or(iso);
+    const auto norm = persistence::normalize_utc_timestamp(iso, /*require_tz=*/false);
+    if (!norm.has_value()) {
+        return iso;
+    }
+    if (const auto shifted = persistence::shift_utc_timestamp(
+            *norm, static_cast<std::int64_t>(minutes) * 60, /*require_tz=*/false)) {
+        return *shifted;
+    }
+    return minutes >= 0 ? "9999-12-31T23:59:59.999999999Z" : "0001-01-01T00:00:00Z";
 }
 
 // 32 random hex chars for new trigger ids (mirrors arbitration.cpp).

@@ -1665,7 +1665,7 @@ TEST(MemoryEvents, RejectsNulAndInteriorControlBytesWhileTrimmingEdges) {
                  std::invalid_argument);
 
     auto bad_aud = event_params();
-    bad_aud.audience = {"alice", "bob\n"};
+    bad_aud.audience = {kHolder, "bob\n"};
     EXPECT_THROW((void)remember_event(*adapter, llm, bad_aud, RememberPrompts{}, "k-aud-lf", "hi", kEpoch),
                  std::invalid_argument);
 

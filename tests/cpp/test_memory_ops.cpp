@@ -1196,4 +1196,30 @@ TEST(BackupTo, CopyOfCopyIsStable) {
     }
 }
 
+TEST(MemoryOps, RejectsInteriorControlBytesBeforeAnyEngramOrOutboxWrite) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    extractor::FakeLLMAdapter llm;
+    llm.set_default_response(extractor::LLMResponse{.raw_xml = kCannedJson, .ok = true});
+
+    auto check_rejected_cleanly = [&](RememberParams bad) {
+        EXPECT_THROW((void)remember_prepare(*a, bad), std::invalid_argument);
+        EXPECT_THROW((void)remember(*a, llm, "", bad), std::invalid_argument);
+        EXPECT_EQ(row_count(conn, "SELECT COUNT(*) FROM engrams"), 0);
+        EXPECT_EQ(row_count(conn, "SELECT COUNT(*) FROM bus_events"), 0);
+    };
+
+    auto bad_holder = params("hello");
+    bad_holder.holder_id = "ali\x01" "ce";
+    check_rejected_cleanly(bad_holder);
+
+    auto bad_interlocutor = params("hello");
+    bad_interlocutor.interlocutor = "bo\nb";
+    check_rejected_cleanly(bad_interlocutor);
+
+    auto bad_audience = params("hello");
+    bad_audience.audience = {"cog-self", "bo\x01" "b"};
+    check_rejected_cleanly(bad_audience);
+}
+
 }  // namespace starling::memoryops

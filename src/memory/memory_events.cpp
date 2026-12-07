@@ -251,10 +251,10 @@ void require_pending_row_updated(persistence::Connection& conn, std::string_view
 }
 
 std::string trim_ascii(std::string_view value) {
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
         value.remove_prefix(1);
     }
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())) != 0) {
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
         value.remove_suffix(1);
     }
     return std::string(value);
@@ -287,6 +287,7 @@ bool is_lower_hex(std::string_view text) {
 struct SharedSourceEventRow {
     bool found = false;
     std::string payload_sha256;
+    std::string request_sha256;
     std::int64_t seq = 0;
     std::string engram_refs_json = "[]";
     std::string unit_content_ids_json = "[]";
@@ -304,14 +305,23 @@ SharedSourceEventRow read_shared_source_event(persistence::Connection& conn,
     const bool has_v2 =
         persistence::detail::column_exists(conn.raw(), "shared_source_events", "receipt_version") &&
         persistence::detail::column_exists(conn.raw(), "shared_source_events", "resolved_audience_json");
-    const char* sql = has_v2
+    const bool has_req_sha =
+        has_v2 &&
+        persistence::detail::column_exists(conn.raw(), "shared_source_events", "request_sha256");
+    const char* sql = has_req_sha
         ? "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
           "documents, turns, audience_rows, created_at, "
-          "COALESCE(resolved_audience_json,''), COALESCE(receipt_version,1) "
+          "COALESCE(resolved_audience_json,''), COALESCE(receipt_version,1), "
+          "COALESCE(request_sha256,'') "
           "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2"
-        : "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
-          "documents, turns, audience_rows, created_at, '', 1 "
-          "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2";
+        : (has_v2
+            ? "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
+              "documents, turns, audience_rows, created_at, "
+              "COALESCE(resolved_audience_json,''), COALESCE(receipt_version,1), '' "
+              "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2"
+            : "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
+              "documents, turns, audience_rows, created_at, '', 1, '' "
+              "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2");
     persistence::Stmt stmt(conn.raw(), sql);
     stmt.bind(tenant, key);
     SharedSourceEventRow row;
@@ -329,6 +339,7 @@ SharedSourceEventRow read_shared_source_event(persistence::Connection& conn,
     row.created_at = column_string(stmt.raw(), 7);
     row.resolved_audience_json = column_string(stmt.raw(), 8);
     row.receipt_version = sqlite3_column_int(stmt.raw(), 9);
+    row.request_sha256 = column_string(stmt.raw(), 10);
     return row;
 }
 
@@ -352,14 +363,14 @@ std::string truncate_utc_to_microseconds(std::string_view utc_ts, bool pad_to_si
     }
     const std::size_t dot = utc_ts.find('.');
     if (dot == std::string_view::npos) {
+        if (pad_to_six) {
+            return std::string(utc_ts.substr(0, utc_ts.size() - 1)) + ".000000Z";
+        }
         return std::string(utc_ts);
     }
     const std::string_view frac = utc_ts.substr(dot + 1, utc_ts.size() - dot - 2);
     std::string kept(frac.substr(0, std::min<std::size_t>(6U, frac.size())));
     if (pad_to_six) {
-        if (kept.empty()) {
-            return std::string(utc_ts.substr(0, dot)) + "Z";
-        }
         if (kept.size() < 6U) {
             kept.append(6U - kept.size(), '0');
         }
@@ -1030,12 +1041,17 @@ SharedSourceEventOutcome retain_shared_source_event(
     }
 
     cognizer::KnowledgeFrontier frontier(adapter);
+    nlohmann::json request_turns = nlohmann::json::array();
     nlohmann::json canonical_turns = nlohmann::json::array();
     nlohmann::json legacy_turns = nlohmann::json::array();
     nlohmann::json micro_trim_turns = nlohmann::json::array();
     nlohmann::json micro_pad_turns = nlohmann::json::array();
+    std::vector<bool> turn_has_group;
+    std::vector<std::optional<std::string>> turn_norm_obs;
     std::set<std::string> union_audience;
     std::map<std::string, std::string> incoming_holder_max_ts;
+    bool any_turn_has_group = false;
+    std::string deferred_expansion_error;
 
     for (const auto& turn : input) {
         std::string when = effective_created_at;
@@ -1063,7 +1079,9 @@ SharedSourceEventOutcome retain_shared_source_event(
                 when = *norm_obs;
             }
         }
+        std::set<std::string> raw_tokens;
         std::set<std::string> members;
+        bool has_group = false;
         for (const auto& raw_member : turn.at("audience")) {
             if (!raw_member.is_string()) {
                 throw std::invalid_argument("audience entries must be strings");
@@ -1080,7 +1098,10 @@ SharedSourceEventOutcome retain_shared_source_event(
             if (who.empty() || who.starts_with("__system_tenant__:")) {
                 throw std::invalid_argument("audience entries must be valid non-empty strings");
             }
+            raw_tokens.insert(who);
             if (who.starts_with("group:")) {
+                has_group = true;
+                any_turn_has_group = true;
                 const std::string group_id = trim_ascii(std::string_view(who).substr(6));
                 if (group_id.empty()) {
                     throw std::invalid_argument("audience group token must be nonempty");
@@ -1092,24 +1113,48 @@ SharedSourceEventOutcome retain_shared_source_event(
                 members.insert(who);
             }
         }
-        if (members.empty()) {
-            throw std::invalid_argument("audience expands to no members");
-        }
-        for (const auto& member : members) {
-            if (persistence::detail::has_disallowed_control_bytes(member) ||
-                !allowed.contains(member)) {
-                throw std::invalid_argument("audience member outside allowed_holders");
+        if (deferred_expansion_error.empty()) {
+            if (members.empty()) {
+                deferred_expansion_error = "audience expands to no members";
+            } else {
+                for (const auto& member : members) {
+                    if (persistence::detail::has_disallowed_control_bytes(member) ||
+                        !allowed.contains(member)) {
+                        deferred_expansion_error = "audience member outside allowed_holders";
+                        break;
+                    }
+                }
+                if (deferred_expansion_error.empty() && !required_holder.empty() &&
+                    !members.contains(std::string(required_holder))) {
+                    deferred_expansion_error =
+                        "retain_shared_source_event: handle holder outside expanded audience";
+                }
             }
-        }
-        if (!required_holder.empty() && !members.contains(std::string(required_holder))) {
-            throw std::invalid_argument(
-                "retain_shared_source_event: handle holder outside expanded audience");
         }
         for (const auto& member : members) {
             union_audience.insert(member);
             record_max_ts(incoming_holder_max_ts, member, effective_created_at);
             record_max_ts(incoming_holder_max_ts, member, when);
         }
+
+        nlohmann::json req_turn = turn;
+        req_turn["audience"] = std::vector<std::string>(raw_tokens.begin(), raw_tokens.end());
+        if (!req_turn.contains("turn_id")) {
+            req_turn["turn_id"] = nullptr;
+        }
+        if (!norm_obs.has_value()) {
+            req_turn["observed_at"] = nullptr;
+        } else {
+            req_turn["observed_at"] = *norm_obs;
+        }
+        if (!req_turn.contains("provenance") || req_turn["provenance"].is_null() ||
+            (req_turn["provenance"].is_string() &&
+             req_turn["provenance"].get<std::string>().empty())) {
+            req_turn["provenance"] = !norm_obs.has_value() ? "ingest_clock" : "source_time";
+        }
+        request_turns.push_back(std::move(req_turn));
+        turn_has_group.push_back(has_group);
+        turn_norm_obs.push_back(norm_obs);
 
         nlohmann::json canonical = turn;
         canonical["audience"] = std::vector<std::string>(members.begin(), members.end());
@@ -1145,15 +1190,13 @@ SharedSourceEventOutcome retain_shared_source_event(
         micro_pad_turns.push_back(std::move(micro_pad));
     }
 
-    // Validates v3/v4 contract (strict TZ & control bytes enforced for new/v2 writes;
-    // historical grammar tolerated for verified receipt_version == 1 retries).
-    try {
-        (void)extractor::claim_source_turn_payload(
-            canonical_turns.dump(), /*preserve_invalid_time=*/false,
-            allow_observer_only, /*require_explicit_tz=*/strict_v2);
-    } catch (const std::runtime_error& err) {
-        throw std::invalid_argument(err.what());
-    }
+    const nlohmann::json req_sha_doc = {
+        {"allow_observer_only", allow_observer_only},
+        {"created_at", norm_created_at},
+        {"epoch_iso", norm_epoch},
+        {"turns", request_turns},
+    };
+    const std::string request_sha256 = "req-v1:" + crypto::sha256_hex(req_sha_doc.dump());
 
     const nlohmann::json sha_doc = {
         {"allow_observer_only", allow_observer_only},
@@ -1165,50 +1208,6 @@ SharedSourceEventOutcome retain_shared_source_event(
     const std::string versioned_sha = "v2:" + norm_sha;
 
     if (existing.found) {
-        bool hash_matches =
-            (existing.payload_sha256 == versioned_sha || existing.payload_sha256 == norm_sha);
-        if (!hash_matches && existing.receipt_version == 1) {
-            const nlohmann::json legacy_sha_doc = {
-                {"allow_observer_only", allow_observer_only},
-                {"created_at", std::string(created_at)},
-                {"epoch_iso", std::string(epoch_iso)},
-                {"turns", legacy_turns},
-            };
-            const std::string legacy_sha = crypto::sha256_hex(legacy_sha_doc.dump());
-            const std::string legacy_versioned = "v2:" + legacy_sha;
-
-            const nlohmann::json micro_trim_doc = {
-                {"allow_observer_only", allow_observer_only},
-                {"created_at", truncate_utc_to_microseconds(norm_created_at, false)},
-                {"epoch_iso", truncate_utc_to_microseconds(norm_epoch, false)},
-                {"turns", micro_trim_turns},
-            };
-            const std::string micro_trim_sha = crypto::sha256_hex(micro_trim_doc.dump());
-            const std::string micro_trim_v2 = "v2:" + micro_trim_sha;
-
-            const nlohmann::json micro_pad_doc = {
-                {"allow_observer_only", allow_observer_only},
-                {"created_at", truncate_utc_to_microseconds(norm_created_at, true)},
-                {"epoch_iso", truncate_utc_to_microseconds(norm_epoch, true)},
-                {"turns", micro_pad_turns},
-            };
-            const std::string micro_pad_sha = crypto::sha256_hex(micro_pad_doc.dump());
-            const std::string micro_pad_v2 = "v2:" + micro_pad_sha;
-
-            hash_matches =
-                (existing.payload_sha256 == legacy_sha ||
-                 existing.payload_sha256 == legacy_versioned ||
-                 existing.payload_sha256 == micro_trim_sha ||
-                 existing.payload_sha256 == micro_trim_v2 ||
-                 existing.payload_sha256 == micro_pad_sha ||
-                 existing.payload_sha256 == micro_pad_v2);
-        }
-        if (!hash_matches) {
-            throw EventConflict(
-                "retain_shared_source_event: key already records a different payload (key=" +
-                std::string(key) + ")");
-        }
-
         const auto engram_refs = parse_statement_ids(existing.engram_refs_json);
         std::vector<std::string> committed_audience = parse_audience_json(existing.resolved_audience_json);
         std::map<std::string, std::string> committed_holder_max_ts;
@@ -1221,6 +1220,137 @@ SharedSourceEventOutcome retain_shared_source_event(
                 ? reconstructed_audience
                 : std::vector<std::string>(union_audience.begin(), union_audience.end());
         }
+
+        // Collect per-session committed audiences when substituting group:* tokens on legacy
+        // v1 receipts (which lack stored request_sha256).
+        std::map<std::string, std::vector<std::string>> session_committed_audience;
+        if (any_turn_has_group && existing.request_sha256.empty() && !engram_refs.empty() &&
+            persistence::detail::table_exists(conn.raw(), "source_unit_meta")) {
+            persistence::Stmt sq(
+                conn.raw(),
+                "SELECT COALESCE(session_id,''), COALESCE(audience_json,'[]') "
+                "FROM source_unit_meta WHERE tenant_id=?1 AND engram_ref=?2");
+            for (const auto& eng : engram_refs) {
+                if (eng.empty()) continue;
+                sqlite3_reset(sq.raw());
+                sqlite3_clear_bindings(sq.raw());
+                sq.bind(tenant_id, eng);
+                while (sq.step_row()) {
+                    const std::string sess = column_string(sq.raw(), 0);
+                    const auto aud = parse_audience_json(column_string(sq.raw(), 1));
+                    if (!sess.empty() && !aud.empty() && !session_committed_audience.contains(sess)) {
+                        session_committed_audience.emplace(sess, aud);
+                    }
+                }
+            }
+        }
+
+        auto build_substituted_turns = [&](const nlohmann::json& base_turns) {
+            nlohmann::json sub = base_turns;
+            for (std::size_t i = 0; i < sub.size(); ++i) {
+                if (i >= turn_has_group.size() || !turn_has_group[i]) {
+                    continue;
+                }
+                const std::string sess = sub[i].value("session_id", std::string());
+                const auto it = session_committed_audience.find(sess);
+                if (it != session_committed_audience.end() && !it->second.empty()) {
+                    sub[i]["audience"] = it->second;
+                } else if (!committed_audience.empty()) {
+                    sub[i]["audience"] = committed_audience;
+                }
+            }
+            return sub;
+        };
+
+        bool hash_matches = false;
+        if (!existing.request_sha256.empty()) {
+            hash_matches = (existing.request_sha256 == request_sha256);
+        } else {
+            hash_matches = deferred_expansion_error.empty() &&
+                (existing.payload_sha256 == versioned_sha || existing.payload_sha256 == norm_sha);
+
+            auto matches_doc_variants = [&](const nlohmann::json& turns_arr, bool v1_ts_variants) {
+                auto check_pair = [&](std::string_view c_ts, std::string_view e_ts) {
+                    const nlohmann::json doc = {
+                        {"allow_observer_only", allow_observer_only},
+                        {"created_at", std::string(c_ts)},
+                        {"epoch_iso", std::string(e_ts)},
+                        {"turns", turns_arr},
+                    };
+                    const std::string h = crypto::sha256_hex(doc.dump());
+                    return existing.payload_sha256 == h ||
+                           existing.payload_sha256 == ("v2:" + h);
+                };
+                if (check_pair(norm_created_at, norm_epoch)) {
+                    return true;
+                }
+                if (!v1_ts_variants) {
+                    return false;
+                }
+                std::vector<std::string> c_opts;
+                std::vector<std::string> e_opts;
+                auto push_uniq = [](std::vector<std::string>& vec, std::string val) {
+                    if (std::ranges::find(vec, val) == vec.end()) {
+                        vec.push_back(std::move(val));
+                    }
+                };
+                push_uniq(c_opts, norm_created_at);
+                push_uniq(c_opts, std::string(created_at));
+                push_uniq(c_opts, truncate_utc_to_microseconds(norm_created_at, false));
+                push_uniq(c_opts, truncate_utc_to_microseconds(norm_created_at, true));
+                push_uniq(e_opts, norm_epoch);
+                push_uniq(e_opts, std::string(epoch_iso));
+                push_uniq(e_opts, truncate_utc_to_microseconds(norm_epoch, false));
+                push_uniq(e_opts, truncate_utc_to_microseconds(norm_epoch, true));
+                for (const auto& c_ts : c_opts) {
+                    for (const auto& e_ts : e_opts) {
+                        if (check_pair(c_ts, e_ts)) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+
+            if (!hash_matches && any_turn_has_group && !committed_audience.empty()) {
+                hash_matches = matches_doc_variants(
+                    build_substituted_turns(canonical_turns), existing.receipt_version == 1);
+            }
+            if (!hash_matches && existing.receipt_version == 1) {
+                std::vector<nlohmann::json> candidate_turns = {
+                    legacy_turns, canonical_turns, micro_trim_turns, micro_pad_turns
+                };
+                if (any_turn_has_group && !committed_audience.empty()) {
+                    candidate_turns.push_back(build_substituted_turns(legacy_turns));
+                    candidate_turns.push_back(build_substituted_turns(micro_trim_turns));
+                    candidate_turns.push_back(build_substituted_turns(micro_pad_turns));
+                }
+                for (const auto& t_arr : candidate_turns) {
+                    if (matches_doc_variants(t_arr, /*v1_ts_variants=*/true)) {
+                        hash_matches = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!hash_matches) {
+            throw EventConflict(
+                "retain_shared_source_event: key already records a different payload (key=" +
+                std::string(key) + ")");
+        }
+
+        const nlohmann::json validation_turns =
+            any_turn_has_group && !committed_audience.empty()
+                ? build_substituted_turns(canonical_turns)
+                : canonical_turns;
+        try {
+            (void)extractor::claim_source_turn_payload(
+                validation_turns.dump(), /*preserve_invalid_time=*/false,
+                allow_observer_only, /*require_explicit_tz=*/strict_v2);
+        } catch (const std::runtime_error& err) {
+            throw std::invalid_argument(err.what());
+        }
+
         if (!required_holder.empty() && !committed_audience.empty() &&
             !std::ranges::binary_search(committed_audience, std::string(required_holder))) {
             throw std::invalid_argument(
@@ -1247,6 +1377,18 @@ SharedSourceEventOutcome retain_shared_source_event(
         return out;
     }
 
+    if (!deferred_expansion_error.empty()) {
+        throw std::invalid_argument(deferred_expansion_error);
+    }
+
+    try {
+        (void)extractor::claim_source_turn_payload(
+            canonical_turns.dump(), /*preserve_invalid_time=*/false,
+            allow_observer_only, /*require_explicit_tz=*/true);
+    } catch (const std::runtime_error& err) {
+        throw std::invalid_argument(err.what());
+    }
+
     nlohmann::json clock_turns = canonical_turns;
     for (auto& turn : clock_turns) {
         if (turn["observed_at"].is_null()) {
@@ -1255,7 +1397,7 @@ SharedSourceEventOutcome retain_shared_source_event(
         }
     }
 
-    const auto stats = retrieval::retain_source_turns_stats(
+    const auto stats = retrieval::retain_preexpanded_source_turns_stats(
         adapter, std::string(tenant_id), allowed_holders, clock_turns.dump(),
         effective_created_at, /*preserve_invalid_time=*/false, allow_observer_only,
         std::string(required_holder));
@@ -1272,7 +1414,23 @@ SharedSourceEventOutcome retain_shared_source_event(
     const bool has_v2 =
         persistence::detail::column_exists(conn.raw(), "shared_source_events", "receipt_version") &&
         persistence::detail::column_exists(conn.raw(), "shared_source_events", "resolved_audience_json");
-    if (has_v2) {
+    const bool has_req_sha =
+        has_v2 &&
+        persistence::detail::column_exists(conn.raw(), "shared_source_events", "request_sha256");
+    if (has_req_sha) {
+        persistence::Stmt ins(
+            conn.raw(),
+            "INSERT INTO shared_source_events("
+            "tenant_id,event_key,payload_sha256,seq,engram_refs_json,unit_content_ids_json,"
+            "documents,turns,audience_rows,created_at,resolved_audience_json,receipt_version,request_sha256) "
+            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,2,?12)");
+        ins.bind(tenant_id, key, versioned_sha, seq, engram_refs_json, unit_cids_json,
+                 static_cast<std::int64_t>(stats.documents),
+                 static_cast<std::int64_t>(stats.turns),
+                 static_cast<std::int64_t>(stats.audience_rows),
+                 effective_created_at, resolved_audience_json, request_sha256);
+        ins.step_done();
+    } else if (has_v2) {
         persistence::Stmt ins(
             conn.raw(),
             "INSERT INTO shared_source_events("
@@ -1489,7 +1647,8 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
                   "         AND (m.observed_at GLOB '*+*' "
                   "              OR (length(m.observed_at) >= 12 AND substr(m.observed_at, 12) GLOB '*-*') "
                   "              OR m.observed_at GLOB '*.*0[Zz]' "
-                  "              OR m.observed_at GLOB '*t*' "
+                  "              OR m.observed_at GLOB '* *'"
+                  "              OR m.observed_at GLOB '*t*'"
                   "              OR m.observed_at GLOB '*z*' "
                   "              OR (m.observed_at NOT GLOB '*Z' AND m.observed_at NOT GLOB '*z')))) "
                 : "") +
@@ -1540,9 +1699,6 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
             };
 
             for (auto& [req_id, state] : by_req) {
-                if (!state.is_prefix && !state.candidates.empty() && has_content_id) {
-                    continue;
-                }
                 if (state.seen_unit_keys.contains({engram_ref, clause_id})) {
                     continue;
                 }

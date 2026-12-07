@@ -39,24 +39,21 @@ void record_min_ts(std::map<std::string, std::string>& recipient_ts,
         raw_recipient.starts_with("__system_tenant__:")) {
         return;
     }
-    const std::string chosen = !raw_ts.empty()
-        ? std::string(raw_ts)
-        : std::string(fallback_ts);
+    const std::string chosen =
+        (!raw_ts.empty() && persistence::canonical_utc_timestamp_key(raw_ts).has_value())
+            ? std::string(raw_ts)
+            : std::string(fallback_ts);
+    if (chosen.empty() || !persistence::canonical_utc_timestamp_key(chosen).has_value()) {
+        return;
+    }
     const std::string key(raw_recipient);
     const auto it = recipient_ts.find(key);
     if (it == recipient_ts.end() || it->second.empty()) {
         recipient_ts[key] = chosen;
         return;
     }
-    if (chosen.empty()) {
-        return;
-    }
     const auto cmp = persistence::try_compare_timestamps(chosen, it->second);
-    if (cmp.has_value()) {
-        if (*cmp < 0) {
-            it->second = chosen;
-        }
-    } else if (chosen < it->second) {
+    if (cmp.has_value() && *cmp < 0) {
         it->second = chosen;
     }
 }
@@ -367,17 +364,13 @@ void handle_evidence_appended(
         }
     }
 
-    {
-        const bool has_presence_prov =
-            starling::persistence::detail::table_exists(conn.raw(), "cognizer_presence_log") &&
-            starling::persistence::detail::column_exists(
-                conn.raw(), "cognizer_presence_log", "witness_provenance");
-        const char* sql = has_presence_prov
-            ? "SELECT COALESCE(cognizer_id, ''), COALESCE(observed_at, '') FROM cognizer_presence_log "
-              "WHERE tenant_id = ?1 AND engram_id = ?2 "
-              "  AND witness_provenance NOT IN ('legacy', 'statement_inferred')"
-            : "SELECT COALESCE(cognizer_id, ''), COALESCE(observed_at, '') FROM cognizer_presence_log "
-              "WHERE tenant_id = ?1 AND engram_id = ?2";
+    if (starling::persistence::detail::table_exists(conn.raw(), "cognizer_presence_log") &&
+        starling::persistence::detail::column_exists(
+            conn.raw(), "cognizer_presence_log", "witness_provenance")) {
+        const char* sql =
+            "SELECT COALESCE(cognizer_id, ''), COALESCE(observed_at, '') FROM cognizer_presence_log "
+            "WHERE tenant_id = ?1 AND engram_id = ?2 "
+            "  AND COALESCE(witness_provenance, 'authoritative') NOT IN ('legacy', 'statement_inferred')";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
             throw starling::persistence::detail::make_sqlite_error(
@@ -393,7 +386,63 @@ void handle_evidence_appended(
         }
     }
 
-    {
+    if (starling::persistence::detail::table_exists(conn.raw(), "statements") &&
+        starling::persistence::detail::table_exists(conn.raw(), "episodic_events")) {
+        std::string escaped_ep;
+        escaped_ep.reserve(engram_id.size());
+        for (const char ch : engram_id) {
+            if (ch == '\\' || ch == '%' || ch == '_') escaped_ep.push_back('\\');
+            escaped_ep.push_back(ch);
+        }
+        const std::string ep_like = "%" + escaped_ep + "%";
+        const char* ep_sql =
+            "SELECT COALESCE(s.subject_id, ''), COALESCE(e.participants_json, '[]'), "
+            "       COALESCE(s.evidence_json, '[]'), COALESCE(NULLIF(s.observed_at, ''), s.created_at) "
+            "FROM statements s "
+            "JOIN episodic_events e ON e.statement_id = s.id AND e.tenant_id = s.tenant_id "
+            "WHERE s.tenant_id = ?1 "
+            "  AND LOWER(COALESCE(s.modality, '')) = 'occurred' "
+            "  AND s.consolidation_state <> 'forgotten' "
+            "  AND s.review_status NOT IN ('rejected', 'pending_review') "
+            "  AND s.evidence_json LIKE ?2 ESCAPE '\\'";
+        sqlite3_stmt* ep_raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), ep_sql, -1, &ep_raw, nullptr) != SQLITE_OK)
+            throw starling::persistence::detail::make_sqlite_error(
+                conn.raw(), "belief_tracker: episodic recipient prepare");
+        StmtHandle ep_h(ep_raw);
+        bind_sv(ep_h.get(), 1, tenant_id);
+        bind_sv(ep_h.get(), 2, ep_like);
+        while (sqlite3_step(ep_h.get()) == SQLITE_ROW) {
+            const std::string subj = column_text_exact(ep_h.get(), 0);
+            const std::string parts = column_text_exact(ep_h.get(), 1);
+            const std::string ev = column_text_exact(ep_h.get(), 2);
+            const std::string ts = column_text_exact(ep_h.get(), 3);
+            const auto refs = nlohmann::json::parse(
+                ev.empty() ? "[]" : ev, nullptr, /*allow_exceptions=*/false);
+            bool matches_engram = false;
+            if (refs.is_array()) {
+                for (const auto& item : refs) {
+                    if (!item.is_object()) continue;
+                    const auto r1 = item.find("engram_ref");
+                    const auto r2 = item.find("engram_id");
+                    if ((r1 != item.end() && r1->is_string() && r1->get_ref<const std::string&>() == engram_id) ||
+                        (r2 != item.end() && r2->is_string() && r2->get_ref<const std::string&>() == engram_id)) {
+                        matches_engram = true;
+                        break;
+                    }
+                }
+            }
+            if (!matches_engram) continue;
+            has_non_statement_metadata = true;
+            const std::string_view eff_ts = !ts.empty()
+                ? std::string_view(ts)
+                : std::string_view(fallback_observed_at);
+            record_min_ts(recipient_earliest_ts, subj, eff_ts, fallback_observed_at);
+            (void)add_json_array_recipients(parts, eff_ts);
+        }
+    }
+
+    if (starling::persistence::detail::table_exists(conn.raw(), "statements")) {
         std::string escaped;
         escaped.reserve(engram_id.size());
         for (const char ch : engram_id) {
@@ -428,6 +477,8 @@ void handle_evidence_appended(
         StmtHandle h(raw);
         bind_sv(h.get(), 1, tenant_id);
         bind_sv(h.get(), 2, like_pattern);
+        bool has_auth_stmt = false;
+        std::map<std::string, std::string> nonauth_recipient_ts;
         while (sqlite3_step(h.get()) == SQLITE_ROW) {
             const std::string holder = column_text_exact(h.get(), 0);
             const std::string ev = column_text_exact(h.get(), 1);
@@ -459,6 +510,7 @@ void handle_evidence_appended(
                 ? std::string_view(stmt_ts)
                 : std::string_view(fallback_observed_at);
             if (stmt_aud_auth) {
+                has_auth_stmt = true;
                 if (!add_json_array_recipients(pb, eff_ts)) {
                     record_min_ts(recipient_earliest_ts, holder, eff_ts, fallback_observed_at);
                 }
@@ -466,8 +518,13 @@ void handle_evidence_appended(
                 bool non_empty_pb = false;
                 const bool holder_in_pb = json_array_has_member(pb, holder, &non_empty_pb);
                 if (!non_empty_pb || holder_in_pb) {
-                    record_min_ts(recipient_earliest_ts, holder, eff_ts, fallback_observed_at);
+                    record_min_ts(nonauth_recipient_ts, holder, eff_ts, fallback_observed_at);
                 }
+            }
+        }
+        if (!has_non_statement_metadata && !has_auth_stmt) {
+            for (const auto& [recipient, ts] : nonauth_recipient_ts) {
+                record_min_ts(recipient_earliest_ts, recipient, ts, fallback_observed_at);
             }
         }
     }

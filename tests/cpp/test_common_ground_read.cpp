@@ -1,5 +1,6 @@
 // test_common_ground_read.cpp -- P2.e CommonGroundContainer.read
 #include "starling/neocortex/common_ground_container.hpp"
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/tom/common_ground.hpp"
 #include <gtest/gtest.h>
@@ -153,4 +154,87 @@ TEST(CommonGroundRead, HistoricalNonAuthoritativeRequiresIndependentTimelyWitnes
 
     cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
     EXPECT_EQ(cg.read(conn, "default", "alice::bob").grounded.size(), 1u);
+}
+
+TEST(CommonGroundRead, ExplicitNotToldErasureFutureActsAndUndatedWitness) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    auto& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    starling::cognizer::KnowledgeFrontier frontier(*adapter);
+
+    // 1. Materialized container + historical query must subtract explicit_not_told and erased engrams.
+    seed_stmt(db, "s-not-told", "secret_plan", R"(["alice","bob"])", /*audience_authoritative=*/1);
+    sqlite3_exec(db,
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-nt','default','user_provided','store','standard','public','src-nt',"
+        "'facade','1','1',0,'[]',1,'hnt','keep','2026-06-01T09:00:00Z'),"
+        "('eng-ud-cg','default','user_provided','store','standard','public','src-ucg',"
+        "'facade','1','1',0,'[]',1,'hucg','keep','');"
+        "UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-nt\"}]' WHERE id='s-not-told';",
+        nullptr, nullptr, nullptr);
+    seed_cg(db, "s-not-told", "grounded");
+
+    CommonGroundContainer cg(*adapter);
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+    EXPECT_EQ(cg.read(conn, "default", "alice::bob").grounded.size(), 1u);
+
+    // At T=06-04, explicit_not_told for bob hides s-not-told both historically (>= 06-04) and in stale container!
+    frontier.record_explicit_negation("default", "bob", "s-not-told", "eng-nt", "2026-06-04T00:00:00Z", conn);
+    EXPECT_EQ(starling::tom::common_ground::query(
+        *adapter, "alice", "bob", "default", "2026-06-03T00:00:00Z").size(), 1u);
+    EXPECT_TRUE(starling::tom::common_ground::query(
+        *adapter, "alice", "bob", "default", "2026-06-04T00:00:00Z").empty());
+    EXPECT_TRUE(cg.read(conn, "default", "alice::bob").grounded.empty());
+
+    // 2. Erasure filters materialized container read even when statement/CG row remain.
+    seed_stmt(db, "s-erased", "erased_fact", R"(["alice","bob"])", /*audience_authoritative=*/1);
+    sqlite3_exec(db,
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-er','default','user_provided','store','standard','public','src-er',"
+        "'facade','1','1',0,'[]',1,'her','keep','2026-06-01T09:00:00Z');"
+        "UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-er\"}]' WHERE id='s-erased';",
+        nullptr, nullptr, nullptr);
+    seed_cg(db, "s-erased", "grounded");
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+    EXPECT_EQ(cg.read(conn, "default", "alice::bob").grounded.size(), 1u);
+    sqlite3_exec(db, "UPDATE engrams SET erased_at='2026-06-03T00:00:00Z' WHERE id='eng-er'", nullptr, nullptr, nullptr);
+    EXPECT_TRUE(cg.read(conn, "default", "alice::bob").grounded.empty());
+
+    // 3. P1 #2: Undated witness must NOT authorize historical non-authoritative common ground.
+    seed_stmt(db, "s-ud-cg", "undated fact", R"(["alice","bob"])", /*audience_authoritative=*/0);
+    sqlite3_exec(db,
+        "UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-ud-cg\"}]' WHERE id='s-ud-cg';"
+        "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) VALUES"
+        "('default','alice','eng-ud-cg',''), ('default','bob','eng-ud-cg','');",
+        nullptr, nullptr, nullptr);
+    seed_cg(db, "s-ud-cg", "grounded");
+    EXPECT_TRUE(starling::tom::common_ground::query(
+        *adapter, "alice", "bob", "default", "2026-06-05T00:00:00Z").empty());
+
+    // 4. P2 #8: Future repair/supersede act on a legacy grounded row must NOT erase earlier grounded history!
+    {
+        auto adapter4 = SqliteAdapter::open(":memory:");
+        sqlite3* db4 = adapter4->connection().raw();
+        seed_stmt(db4, "s-rep-fut", "harbor_open", R"(["alice","bob"])", /*audience_authoritative=*/1);
+        sqlite3_exec(db4,
+            "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,grounded_at,created_at,updated_at) VALUES"
+            "('cg-rep-fut','default','s-rep-fut','suspected_diverge','[\"alice\",\"bob\"]',"
+            "'2026-06-01T09:00:00Z','2026-06-01T09:00:00Z','2026-06-05T00:00:00Z');"
+            "INSERT INTO grounding_acts(id,tenant_id,common_ground_id,statement_id,act,actor_cognizer_id,occurred_at) VALUES"
+            "('ga-fut-rep','default','cg-rep-fut','s-rep-fut','repair','bob','2026-06-05T00:00:00Z');",
+            nullptr, nullptr, nullptr);
+        const auto at_d3 = starling::tom::common_ground::query(
+            *adapter4, "alice", "bob", "default", "2026-06-03T00:00:00Z");
+        ASSERT_EQ(at_d3.size(), 1u);
+        EXPECT_EQ(at_d3[0].statement_id, "s-rep-fut");
+        EXPECT_EQ(at_d3[0].status, "grounded");
+        const auto at_d5 = starling::tom::common_ground::query(
+            *adapter4, "alice", "bob", "default", "2026-06-05T00:00:00Z");
+        ASSERT_EQ(at_d5.size(), 1u);
+        EXPECT_EQ(at_d5[0].status, "suspected_diverge");
+    }
 }

@@ -4295,11 +4295,27 @@ TEST(WorldStoreDigest, RollbackDigestMustMatch) {
 }
 
 TEST(WorldStats, StatErrorFailsLoudWithSnapshotFailedInsteadOfReturningZeroes) {
-    // A path exceeding filesystem component limits triggers ENAMETOOLONG (not ENOENT) on fs::exists().
+    // 1. Overlong path component triggers ENAMETOOLONG (not ENOENT).
     const std::string overlong_component(4096, 'x');
     EXPECT_EQ(code_of([&] { (void)world_stats(overlong_component, "sim-1"); }),
               "snapshot_failed");
     EXPECT_EQ(code_of([&] { (void)snapshot_world_time(overlong_component, "sim-1"); }),
+              "snapshot_failed");
+
+    // 2. Traversing a regular file ("not_a_dir/world.db") triggers ENOTDIR -> snapshot_failed!
+    const TempDir tmp;
+    const fs::path regular_file = tmp.path() / "not_a_dir";
+    { std::ofstream out(regular_file); out << "plain file"; }
+    const std::string enotdir_path = (regular_file / "world.db").string();
+    EXPECT_EQ(code_of([&] { (void)world_stats(enotdir_path, "sim-1"); }),
+              "snapshot_failed");
+    EXPECT_EQ(code_of([&] { (void)snapshot_world_time(enotdir_path, "sim-1"); }),
+              "snapshot_failed");
+    EXPECT_EQ(code_of([&] {
+                  (void)world_digest(enotdir_path, "sim-1", persistence::ReadOnlyFreeze::Frozen);
+              }),
+              "snapshot_failed");
+    EXPECT_EQ(code_of([&] { verify_world_tenant(enotdir_path, "sim-1"); }),
               "snapshot_failed");
 }
 

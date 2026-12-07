@@ -24,11 +24,13 @@ struct EngramWitnessResult {
     bool saw_engram_metadata = false;
     bool engram_exists = false;
     bool authorized = false;
+    bool independent_or_authoritative = false;
     std::optional<std::string> earliest_witness_ts;
 };
 
 struct ExplicitToldWitnessResult {
     bool authorized = false;
+    bool saw_metadata = false;
     std::optional<std::string> earliest_witness_ts;
 };
 

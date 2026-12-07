@@ -110,6 +110,7 @@ int make_library(const fs::path& db, bool schema_behind) {
         writer->connection().exec("DROP TABLE IF EXISTS zvec_vectors");
         writer->connection().exec("ALTER TABLE shared_source_events DROP COLUMN resolved_audience_json");
         writer->connection().exec("ALTER TABLE shared_source_events DROP COLUMN receipt_version");
+        writer->connection().exec("ALTER TABLE shared_source_events DROP COLUMN request_sha256");
         writer->connection().exec("ALTER TABLE statements DROP COLUMN audience_authoritative");
         writer->connection().exec("ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance");
         writer->connection().exec("ALTER TABLE commitment_triggers DROP COLUMN fired_at");

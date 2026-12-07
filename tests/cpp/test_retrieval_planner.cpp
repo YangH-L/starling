@@ -10,6 +10,7 @@
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
 #include "starling/retrieval/source_retriever.hpp"
+#include "starling/tom/common_ground_writer.hpp"
 #include "starling/vector/source_vector_index.hpp"
 #include "starling/vector/vector_index.hpp"
 
@@ -1218,6 +1219,99 @@ TEST(RetrievalPlanner, ViewerPerspectiveSemanticRefillFutureEdgesAndHolderCutoff
     ASSERT_FALSE(r_cut.abstained);
     ASSERT_EQ(r_cut.entries.size(), 1u);
     EXPECT_EQ(r_cut.entries[0].row.id, "s-cutoff-item");
+}
+
+TEST(RetrievalPlanner, CrossHolderOwnerCheckHintIneligibleSemanticRefillMalformedAsOfAndVolatileCg) {
+    Rig rig;
+    auto& conn = rig.a->connection();
+    cognizer::KnowledgeFrontier frontier(*rig.a);
+    conn.exec(
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-own','default','user_provided','store','standard','public','own','facade','1','1',0,'[]',1,'hown','keep','2026-06-01T00:00:00Z');");
+    frontier.record_presence_from_statement("default", {"caller", "target"}, "eng-own", "2026-06-01T00:00:00Z", conn);
+
+    // 1. P1 #4: Statement held by 'target' whose non-empty perceived_by_json includes 'caller'
+    //    while OMITTING owning holder 'target' must be excluded in SQL before counting or returning!
+    insert_statement(conn, "s-no-owner", "target", "Bob", "prefers", "omitted_owner_tea",
+                     "consolidated", 0.9, "2026-06-01T00:00:00Z", R"(["caller"])");
+    conn.exec("UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-own\"}]' WHERE id='s-no-owner'");
+    rig.idx.insert(conn, "s-no-owner", "default", rig.emb.embed("omitted_owner_tea").vector);
+
+    for (const QueryIntent intent : {QueryIntent::BELIEF_OF_OTHER, QueryIntent::PREFERENCE}) {
+        auto q = rig.q(intent);
+        q.querier = "target";
+        q.perspective = "caller";
+        q.target = "target";
+        q.text = "omitted_owner_tea";
+        const auto res = rig.planner.run(q);
+        EXPECT_TRUE(res.abstained);
+        EXPECT_EQ(res.receipt.candidate_counts.fetched, 0);
+        EXPECT_EQ(res.context_pack.find("omitted_owner_tea"), std::string::npos);
+    }
+    SemanticRetrieverParams sp;
+    sp.tenant_id = "default";
+    sp.holder_id = "target";
+    sp.viewer_id = "caller";
+    sp.query_text = "omitted_owner_tea";
+    sp.k = 5;
+    EXPECT_TRUE(rig.semantic.vector_recall(conn, sp).rows.empty());
+
+    // 2. P2 #5: Structured hint matches k ineligible claim_evidence_error rows -> must NOT trigger
+    //    after_first_sufficient early-stop before semantic_index runs!
+    for (int i = 0; i < 3; ++i) {
+        const std::string id = "s-hint-bad-" + std::to_string(i);
+        insert_statement(conn, id.c_str(), "alice", "Harbor", "prefers", "hint_bad",
+                         "consolidated", 0.9, "2026-06-05T00:00:00Z", R"(["alice"])");
+        conn.exec(("UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-own\"}]', "
+                   "semantic_claim_json='{\"broken\":true}' WHERE id='" + id + "'").c_str());
+    }
+    insert_statement(conn, "s-hint-good-sem", "alice", "Port", "likes", "harbor espresso",
+                     "consolidated", 0.9, "2026-06-05T00:00:00Z", R"(["alice"])");
+    conn.exec("UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-own\"}]' WHERE id='s-hint-good-sem'");
+    rig.idx.insert(conn, "s-hint-good-sem", "default", rig.emb.embed("Harbor").vector);
+
+    auto q_hint = rig.q(QueryIntent::FACT_LOOKUP);
+    q_hint.querier = "alice";
+    q_hint.subject_id = "Harbor";
+    q_hint.predicate = "prefers";
+    q_hint.text = "Harbor";
+    q_hint.k = 1;
+    const auto r_hint = rig.planner.run(q_hint);
+    ASSERT_FALSE(r_hint.abstained);
+    ASSERT_EQ(r_hint.entries.size(), 1u);
+    EXPECT_EQ(r_hint.entries[0].row.id, "s-hint-good-sem");
+    EXPECT_NE(r_hint.receipt.stop_reason, "after_first_sufficient");
+
+    // 3. P2 #19: Malformed as_of throws std::invalid_argument regardless of use_holder_cutoff.
+    conn.exec("INSERT INTO holder_read_cutoffs(tenant_id,holder_id,cutoff_ts) VALUES('default','alice','2026-06-20T00:00:00Z')");
+    for (bool use_cutoff : {false, true}) {
+        auto q_bad = rig.q(QueryIntent::FACT_LOOKUP);
+        q_bad.querier = "alice";
+        q_bad.as_of_iso8601 = "not-a-time";
+        q_bad.use_holder_cutoff = use_cutoff;
+        EXPECT_THROW((void)rig.planner.run(q_bad), std::invalid_argument);
+    }
+
+    // 4. P3 #2: COMMON_GROUND excludes volatile rows when include_volatile=false and admits when true.
+    insert_statement(conn, "s-cg-vol", "alice", "Pier", "opens", "sunrise",
+                     "volatile", 0.9, "2026-06-05T00:00:00Z", R"(["alice","bob"])");
+    conn.exec("UPDATE statements SET audience_authoritative=1, evidence_json='[{\"engram_ref\":\"eng-own\"}]' WHERE id='s-cg-vol'");
+    tom::CommonGroundWriter cgw(*rig.a);
+    const std::string cg_id = cgw.assert_(conn, "default", "s-cg-vol", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+    cgw.acknowledge(conn, cg_id, "bob", "2026-06-05T01:00:00Z");
+
+    auto q_cg = rig.q(QueryIntent::COMMON_GROUND);
+    q_cg.querier = "alice";
+    q_cg.target = "bob";
+    q_cg.include_volatile = false;
+    EXPECT_TRUE(rig.planner.run(q_cg).abstained);
+    q_cg.include_volatile = true;
+    const auto r_cg = rig.planner.run(q_cg);
+    ASSERT_FALSE(r_cg.abstained);
+    ASSERT_EQ(r_cg.entries.size(), 1u);
+    EXPECT_EQ(r_cg.entries[0].row.id, "s-cg-vol");
 }
 
 }  // namespace starling::retrieval

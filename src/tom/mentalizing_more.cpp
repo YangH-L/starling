@@ -218,8 +218,16 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
 {
     auto& conn = adapter.connection();
     sqlite3* db = conn.raw();
+    std::string validated_as_of;
+    if (!as_of.empty()) {
+        const auto norm = persistence::normalize_utc_timestamp(as_of, /*require_tz=*/true);
+        if (!norm.has_value()) {
+            throw std::invalid_argument("what_does_X_think_Y_believes: invalid as_of timestamp");
+        }
+        validated_as_of = *norm;
+    }
     const std::string effective_as_of = persistence::apply_holder_read_cutoff(
-        db, tenant, x, as_of, use_holder_cutoff);
+        db, tenant, x, validated_as_of, use_holder_cutoff);
 
     // ── Pass 1: anchor outer rows ────────────────────────────────────────────
     const char* state_clause = include_volatile
@@ -421,6 +429,9 @@ std::vector<CommitmentFact> who_committed(
     auto& conn = adapter.connection();
     sqlite3* db = conn.raw();
     const std::string like = "%" + std::string(about) + "%";
+    const std::string deadline_expr = as_of.empty()
+        ? "COALESCE(c.deadline,'')"
+        : prospective::commitment_deadline_at_sql(db, "c", "?3");
     const std::string sql = std::string("SELECT ") +
         "s.id, s.tenant_id, s.holder_id, s.holder_perspective, s.subject_kind, "
         "s.subject_id, s.predicate, s.object_kind, s.object_value, "
@@ -428,7 +439,7 @@ std::vector<CommitmentFact> who_committed(
         "s.observed_at, s.valid_from, s.valid_to, s.consolidation_state, "
         "s.review_status, s.evidence_json, "
         "CASE WHEN (?3 = '' OR c.state IN ('ACTIVE','created')) THEN c.state ELSE 'ACTIVE' END, "
-        "COALESCE(c.deadline,'') "
+        + deadline_expr + " "
         "FROM commitments c JOIN statements s "
         "  ON s.id = c.stmt_id AND s.tenant_id = c.tenant_id "
         "WHERE c.tenant_id = ?1 "
@@ -442,7 +453,7 @@ std::vector<CommitmentFact> who_committed(
         "       starling_ts_key(s.valid_from) <= starling_ts_key(?3)) "
         "  AND (s.valid_to IS NULL OR s.valid_to = '' OR ?3 = '' OR "
         "       starling_ts_key(s.valid_to) > starling_ts_key(?3)) "
-        "ORDER BY starling_ts_key(COALESCE(c.deadline,'')), c.deadline ASC";
+        "ORDER BY starling_ts_key(" + deadline_expr + "), " + deadline_expr + " ASC";
     std::vector<CommitmentFact> out;
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
@@ -476,8 +487,19 @@ std::vector<CommitmentFact> who_committed_visible(
     }
     auto& conn = adapter.connection();
     sqlite3* db = conn.raw();
+    std::string validated_as_of;
+    if (!as_of.empty()) {
+        const auto norm = persistence::normalize_utc_timestamp(as_of, /*require_tz=*/true);
+        if (!norm.has_value()) {
+            throw std::invalid_argument("who_committed_visible: invalid as_of timestamp");
+        }
+        validated_as_of = *norm;
+    }
     const std::string effective_as_of = persistence::apply_holder_read_cutoff(
-        db, tenant, holder, as_of, use_holder_cutoff);
+        db, tenant, holder, validated_as_of, use_holder_cutoff);
+    const std::string deadline_expr = effective_as_of.empty()
+        ? "COALESCE(c.deadline,'')"
+        : prospective::commitment_deadline_at_sql(db, "c", "?2");
     std::string sql = std::string("SELECT ") +
         "s.id, s.tenant_id, s.holder_id, s.holder_perspective, s.subject_kind, "
         "s.subject_id, s.predicate, s.object_kind, s.object_value, "
@@ -485,7 +507,7 @@ std::vector<CommitmentFact> who_committed_visible(
         "s.observed_at, s.valid_from, s.valid_to, s.consolidation_state, "
         "s.review_status, s.evidence_json, "
         "CASE WHEN (?2 = '' OR c.state IN ('ACTIVE','created')) THEN c.state ELSE 'ACTIVE' END, "
-        "COALESCE(c.deadline,''), "
+        + deadline_expr + ", "
         "COALESCE(s.perceived_by_json, '[]') "
         "FROM commitments c JOIN statements s "
         "  ON s.id = c.stmt_id AND s.tenant_id = c.tenant_id "
@@ -506,7 +528,7 @@ std::vector<CommitmentFact> who_committed_visible(
         like_pattern = "%" + escape_like(about) + "%";
         sql += "  AND s.object_value LIKE ?3 ESCAPE '\\' ";
     }
-    sql += "ORDER BY starling_ts_key(COALESCE(c.deadline,'')), c.deadline ASC";
+    sql += "ORDER BY starling_ts_key(" + deadline_expr + "), " + deadline_expr + " ASC";
 
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {

@@ -377,10 +377,10 @@ std::vector<std::string> canonicalize_audience(
     std::set<std::string> merged;
     for (const auto& entry : raw) {
         std::string_view sv(entry);
-        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
             sv.remove_prefix(1);
         }
-        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
             sv.remove_suffix(1);
         }
         if (sv.empty()) {

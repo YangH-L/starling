@@ -295,6 +295,7 @@ TEST(WorldFork, UpgradeSeedMigratesCopyAndKeepsOld) {
                               "DROP TABLE IF EXISTS zvec_vectors; "
                               "ALTER TABLE shared_source_events DROP COLUMN resolved_audience_json; "
                               "ALTER TABLE shared_source_events DROP COLUMN receipt_version; "
+                              "ALTER TABLE shared_source_events DROP COLUMN request_sha256; "
                               "ALTER TABLE statements DROP COLUMN audience_authoritative; "
                               "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance; "
                               "ALTER TABLE commitment_triggers DROP COLUMN fired_at;");

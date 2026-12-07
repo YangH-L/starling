@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 #include <sqlite3.h>
+#include <stdexcept>
 #include <string>
 
 using starling::cognizer::KnowledgeFrontier;
@@ -204,4 +205,112 @@ TEST(KnowledgeFrontierVisible, LegacyStatementInferredPresenceCannotAuthorizeWit
     EXPECT_FALSE(frontier.visible_engrams_at("default", "bob", "2026-06-05T00:00:00Z").contains("eng-leg-pres"));
     EXPECT_TRUE(frontier.visible_engrams_at("default", "bob", "2026-06-10T00:00:00Z").contains("eng-leg-pres"));
     EXPECT_FALSE(frontier.visible_engrams_at("default", "carol", "2026-06-15T00:00:00Z").contains("eng-leg-pres"));
+}
+
+TEST(KnowledgeFrontierVisible, SelfNamingNonAuthStmtLaterWitnessUndatedAndAuthMin) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    auto& conn = adapter->connection();
+    KnowledgeFrontier frontier(*adapter);
+
+    conn.exec(
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-self','default','user_provided','store','standard','public',"
+        "'src-sn','facade','1','1',0,'[]',1,'hsn','keep','2026-06-01T00:00:00Z'),"
+        "('eng-undated','default','user_provided','store','standard','public',"
+        "'src-ud','facade','1','1',0,'[]',1,'hud','keep',''),"
+        "('eng-min','default','user_provided','store','standard','public',"
+        "'src-mn','facade','1','1',0,'[]',1,'hmn','keep','2026-06-01T00:00:00Z');"
+        // T1=06-01 self-naming non-authoritative statement referencing eng-self for 'bob' and tenant-named 'default'.
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+        "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+        "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+        "('s-self-bob','default','bob','first_person','cognizer','bob','likes','str','tea','hb','v1','believes','pos',0.9,"
+        "'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[{\"engram_ref\":\"eng-self\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('s-self-def','default','default','first_person','cognizer','bob','likes','str','tea','hd','v1','believes','pos',0.9,"
+        "'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[{\"engram_ref\":\"eng-self\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('s-auth-min','default','alice','first_person','cognizer','bob','likes','str','tea','hm','v1','believes','pos',0.9,"
+        "'2026-06-03T00:00:00Z',0.5,'{}',0.0,'2026-06-03T00:00:00Z','user_input','[{\"engram_ref\":\"eng-min\"}]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,'2026-06-03T00:00:00Z','2026-06-03T00:00:00Z'),"
+        "('s-undated','default','dave','first_person','cognizer','bob','likes','str','tea','hu','v1','believes','pos',0.9,"
+        "'',0.5,'{}',0.0,'','user_input','[{\"engram_ref\":\"eng-undated\"}]','[\"dave\"]',1,'consolidated','approved',0,'','');"
+        // Independent witness arrives ONLY at T2 = 2026-06-10.
+        "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) VALUES"
+        "('default','bob','eng-self','2026-06-10T00:00:00Z'),"
+        "('default','default','eng-self','2026-06-10T00:00:00Z'),"
+        "('default','dave','eng-undated',''),"
+        "('default','bob','eng-min','2026-06-08T00:00:00Z');"
+        // Legacy presence & accessible_source backdated to T1=06-01 for both bob and tenant-named 'default'.
+        "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) VALUES"
+        "('lp-s-bob','default','bob','eng-self','2026-06-01T00:00:00Z','default','legacy'),"
+        "('lp-s-def','default','default','eng-self','2026-06-01T00:00:00Z','default','legacy');"
+        "INSERT INTO cognizer_frontier_facts(id,tenant_id,cognizer_id,statement_id,source_engram_id,fact_kind,asserted_at,metadata_json) VALUES"
+        "('ff-s-bob','default','bob',NULL,'eng-self','accessible_source','2026-06-01T00:00:00Z','{}'),"
+        "('ff-s-def','default','default',NULL,'eng-self','accessible_source','2026-06-01T00:00:00Z','{}'),"
+        "('ff-ud-acc','default','dave',NULL,'eng-undated','accessible_source','2026-06-01T00:00:00Z','{}'),"
+        "('ff-ud-told','default','dave','s-undated','eng-undated','explicit_told','2026-06-01T00:00:00Z','{}');");
+
+    // Neither bob nor 'default' sees eng-self before T2=06-10, even with T1 non-authoritative statement + T1 legacy presence/accessible_source!
+    for (const char* who : {"bob", "default"}) {
+        EXPECT_FALSE(frontier.visible_engrams_at("default", who, "2026-06-05T00:00:00Z").contains("eng-self")) << who;
+        EXPECT_TRUE(frontier.visible_engrams_at("default", who, "2026-06-10T00:00:00Z").contains("eng-self")) << who;
+    }
+
+    // Undated positive witness must fail historical as_of checks.
+    EXPECT_FALSE(frontier.visible_engrams_at("default", "dave", "2026-06-15T00:00:00Z").contains("eng-undated"));
+
+    // evaluate_explicit_told_grant returns min(non_statement=06-08, auth_stmt=06-03) = 06-03.
+    const auto g = starling::cognizer::evaluate_explicit_told_grant(
+        conn.raw(), "default", "bob", "s-auth-min", "eng-min");
+    EXPECT_TRUE(g.authorized);
+    ASSERT_TRUE(g.earliest_witness_ts.has_value());
+    EXPECT_EQ(*g.earliest_witness_ts, "2026-06-03T00:00:00Z");
+}
+
+TEST(KnowledgeFrontierVisible, GroupPrefixedMembersRejectedAndColonIdentityNoCollision) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    auto& conn = adapter->connection();
+    KnowledgeFrontier frontier(*adapter);
+
+    EXPECT_THROW(
+        frontier.record_group_membership("default", "group:nested", "team", "2026-06-01T00:00:00Z", conn),
+        std::invalid_argument);
+    conn.exec(
+        "INSERT INTO cognizer_group_membership(tenant_id,group_id,cognizer_id,joined_at,left_at,recorded_at) VALUES"
+        "('default','team','group:poison','2026-06-01T00:00:00Z',NULL,'2026-06-01T00:00:00Z'),"
+        "('default','team','alice','2026-06-01T00:00:00Z',NULL,'2026-06-01T00:00:00Z')");
+    const auto members = frontier.group_members_at("default", "team", "2026-06-02T00:00:00Z");
+    EXPECT_EQ(members.size(), 1u);
+    EXPECT_TRUE(members.contains("alice"));
+    EXPECT_FALSE(members.contains("group:poison"));
+
+    // Colon-split ("a:b"+"c" vs "a"+"b:c") and cross-tenant rows must never overwrite each other.
+    frontier.record_presence_from_statement("t1", {"a:b"}, "c", "2026-06-01T00:00:00Z", conn, "legacy");
+    frontier.record_presence_from_statement("t1", {"a"}, "b:c", "2026-06-02T00:00:00Z", conn, "authoritative");
+    frontier.record_presence_from_statement("t2", {"a:b"}, "c", "2026-06-03T00:00:00Z", conn, "authoritative");
+    frontier.record_explicit_told("t1", {"a:b"}, "s1", "c", "2026-06-01T00:00:00Z", conn);
+    frontier.record_explicit_told("t1", {"a"}, "s1", "b:c", "2026-06-02T00:00:00Z", conn);
+
+    auto scalar_text = [&](const char* sql) {
+        sqlite3_stmt* s = nullptr;
+        EXPECT_EQ(sqlite3_prepare_v2(conn.raw(), sql, -1, &s, nullptr), SQLITE_OK);
+        starling::persistence::StmtHandle h(s);
+        std::string out;
+        if (sqlite3_step(s) == SQLITE_ROW && sqlite3_column_text(s, 0) != nullptr) {
+            out = reinterpret_cast<const char*>(sqlite3_column_text(s, 0));
+        }
+        return out;
+    };
+    EXPECT_EQ(scalar_text("SELECT witness_provenance || '@' || observed_at FROM cognizer_presence_log "
+                          "WHERE tenant_id='t1' AND cognizer_id='a:b' AND engram_id='c'"),
+              "legacy@2026-06-01T00:00:00Z");
+    EXPECT_EQ(scalar_text("SELECT witness_provenance || '@' || observed_at FROM cognizer_presence_log "
+                          "WHERE tenant_id='t1' AND cognizer_id='a' AND engram_id='b:c'"),
+              "authoritative@2026-06-02T00:00:00Z");
+    EXPECT_EQ(scalar_text("SELECT witness_provenance || '@' || observed_at FROM cognizer_presence_log "
+                          "WHERE tenant_id='t2' AND cognizer_id='a:b' AND engram_id='c'"),
+              "authoritative@2026-06-03T00:00:00Z");
+    EXPECT_EQ(scalar_text("SELECT CAST(COUNT(*) AS TEXT) FROM cognizer_frontier_facts"), "2");
 }

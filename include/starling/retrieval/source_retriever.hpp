@@ -54,6 +54,18 @@ SourceTurnRetainStats retain_source_turns_stats(
     bool allow_observer_only = false,
     std::string required_holder = {});
 
+// Pre-expanded variant used by shared source event intake after group:* tokens
+// have been resolved and persisted once, guaranteeing no second group expansion.
+SourceTurnRetainStats retain_preexpanded_source_turns_stats(
+    persistence::SqliteAdapter& adapter,
+    const std::string& tenant_id,
+    const std::vector<std::string>& allowed_holders,
+    const std::string& turns_json,
+    const std::string& created_at,
+    bool preserve_invalid_time = false,
+    bool allow_observer_only = false,
+    std::string required_holder = {});
+
 std::string retain_source_turns(persistence::SqliteAdapter& adapter,
     const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
     const std::string& turns_json, const std::string& created_at,

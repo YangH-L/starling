@@ -26,12 +26,8 @@ bool allow_tom_inferred_write(
     }
     const auto window_start = persistence::shift_utc_timestamp(
         as_of_iso8601, -600, /*require_tz=*/false);
-    if (!window_start.has_value()) {
-        throw std::runtime_error(
-            std::string("rate_limiter: cannot shift window start: ") + std::string(as_of_iso8601));
-    }
-
-    const std::string& window_start_str = *window_start;
+    const std::string window_start_str =
+        window_start.value_or("0001-01-01T00:00:00Z");
     const std::string& as_of_str = *norm_as_of;
 
     sqlite3* db = conn.raw();

@@ -333,3 +333,13 @@ TEST(CommonGroundWriter, TerminalStateCannotBeAcknowledgedOrAudited) {
     EXPECT_EQ(icol(conn.raw(),
         "SELECT COUNT(*) FROM grounding_acts WHERE common_ground_id='missing-cg'"), 0);
 }
+
+TEST(CommonGroundWriter, Year1TimeoutSweepSkipsCleanlyWithoutCrash) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+    CommonGroundWriter writer(*adapter);
+    const std::string cg = assert_cg(writer, conn, "stmt-y1", {"alice", "bob"}, "0001-01-01T00:05:00Z");
+
+    EXPECT_EQ(writer.sweep_timeout_downgrade(conn, "0001-01-01T00:10:00Z"), 0);
+    EXPECT_EQ(scol(conn.raw(), "SELECT status FROM common_ground WHERE id='" + cg + "'"), "asserted_unack");
+}

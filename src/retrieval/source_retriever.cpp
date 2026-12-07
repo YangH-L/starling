@@ -1323,10 +1323,10 @@ std::string legacy_raw_source_unit_content_id(std::string_view session_id,
 namespace {
 
 std::string trim_ascii_copy(std::string_view value) {
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
         value.remove_prefix(1);
     }
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())) != 0) {
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
         value.remove_suffix(1);
     }
     return std::string(value);
@@ -1336,7 +1336,8 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
     const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
     const std::string& turns_json, const std::string& created_at,
     bool preserve_invalid_time, bool allow_observer_only,
-    const std::string& required_holder, bool* v3_mode_out) {
+    const std::string& required_holder, bool* v3_mode_out,
+    bool audience_already_expanded = false) {
     scope(tenant_id, allowed_holders);
     const std::set<std::string> allowed(allowed_holders.begin(), allowed_holders.end());
     if (!required_holder.empty()) {
@@ -1464,7 +1465,16 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
             // group:* 在此刻展开成当时的成员（§3.2b）：感知是当时的事实，
             // 后来入组者不应看到历史组内对话。
             if (who.starts_with("group:")) {
+                if (audience_already_expanded) {
+                    throw std::invalid_argument(
+                        "retain_preexpanded_source_turns_stats: unresolved group token in expanded audience");
+                }
                 for (const auto& member : frontier.group_members_at(tenant_id, who.substr(6), when)) {
+                    if (member.empty() || member.starts_with("group:") ||
+                        member.starts_with("__system_tenant__:")) {
+                        throw std::invalid_argument(
+                            "audience expands to invalid member identifier");
+                    }
                     members.insert(member);
                 }
             } else {
@@ -1623,7 +1633,17 @@ SourceTurnRetainStats retain_source_turns_stats(persistence::SqliteAdapter& adap
     std::string required_holder) {
     return retain_source_turns_impl(
         adapter, tenant_id, allowed_holders, turns_json, created_at,
-        preserve_invalid_time, allow_observer_only, required_holder, nullptr);
+        preserve_invalid_time, allow_observer_only, required_holder, nullptr, false);
+}
+
+SourceTurnRetainStats retain_preexpanded_source_turns_stats(persistence::SqliteAdapter& adapter,
+    const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
+    const std::string& turns_json, const std::string& created_at,
+    bool preserve_invalid_time, bool allow_observer_only,
+    std::string required_holder) {
+    return retain_source_turns_impl(
+        adapter, tenant_id, allowed_holders, turns_json, created_at,
+        preserve_invalid_time, allow_observer_only, required_holder, nullptr, true);
 }
 
 std::string retain_source_turns(persistence::SqliteAdapter& adapter,

@@ -223,4 +223,16 @@ TEST(RateLimiterTom, FractionalOffsetTimestampsHonourWindowBoundary) {
         "2026-05-26T12:05:00.501Z"));
 }
 
+TEST(RateLimiterTom, Year1TimestampClampsLowerBoundCleanly) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    insert_raw_statement(
+        conn, "stmt-y1", "tenant-1", "alice", "bob", "knows_emotion", "hash-y1",
+        "tom_inferred", "0001-01-01T00:01:00Z");
+
+    EXPECT_FALSE(allow_tom_inferred_write(
+        conn, "tenant-1", "alice", "bob", "knows_emotion", "hash-y1",
+        "0001-01-01T00:05:00Z"));
+}
+
 }  // namespace starling::tom::rate_limiter

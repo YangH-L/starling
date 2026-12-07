@@ -369,6 +369,9 @@ void bind_13_memory_ops(pybind11::module_& m) {
                   p.created_at_iso8601 = input["created_at_iso8601"].cast<std::string>();
                   const std::string raw = input["payload"].cast<py::bytes>();
                   p.payload.assign(raw.begin(), raw.end());
+                  if (input.contains("audience") && !input["audience"].is_none()) {
+                      p.audience = input["audience"].cast<std::vector<std::string>>();
+                  }
                   params.push_back(std::move(p));
               }
               const starling::memoryops::RememberPrompts prompts{
@@ -407,7 +410,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& tenant_id, const std::string& holder_id,
              const std::string& interlocutor, const std::string& adapter_name,
              const std::string& source_prefix, const std::string& created_at_iso8601,
-             const py::bytes& payload) {
+             const py::bytes& payload,
+             const std::optional<std::vector<std::string>>& audience) {
               starling::memoryops::RememberParams params;
               params.tenant_id          = tenant_id;
               params.holder_id          = holder_id;
@@ -415,6 +419,9 @@ void bind_13_memory_ops(pybind11::module_& m) {
               params.adapter_name       = adapter_name;
               params.source_prefix      = source_prefix;
               params.created_at_iso8601 = created_at_iso8601;
+              if (audience) {
+                  params.audience = *audience;
+              }
               {   // bytes → vector 须持 GIL
                   const std::string raw = payload;
                   params.payload.assign(raw.begin(), raw.end());
@@ -428,7 +435,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
           },
           py::arg("adapter"), py::arg("tenant_id"), py::arg("holder_id"),
           py::arg("interlocutor"), py::arg("adapter_name"), py::arg("source_prefix"),
-          py::arg("created_at_iso8601"), py::arg("payload"));
+          py::arg("created_at_iso8601"), py::arg("payload"),
+          py::arg("audience") = py::none());
 
     m.def("memory_extract_llm",
           [](starling::persistence::SqliteAdapter& adapter,

@@ -17,9 +17,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -30,6 +32,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <system_error>
 #include <utility>
 
@@ -833,15 +836,22 @@ void set_auto_snapshot(RegistryDb& reg, const std::string& world, const AutoSnap
     (void)reg.update_world_settings(world, overrides);
 }
 
+bool stat_file_strict(const std::string& path, struct stat& st_out) {
+    if (::stat(path.c_str(), &st_out) == 0) {
+        return true;
+    }
+    const int saved = errno;
+    if (saved == ENOENT) {
+        return false;
+    }
+    throw WorldStoreError("snapshot_failed", path + ": " + std::strerror(saved));
+}
+
 // ---- 世界统计与快照（W2） --------------------------------------------------
 
 std::string snapshot_world_time(const std::string& db_path, const std::string& tenant) {
-    std::error_code err;
-    const bool exists = fs::exists(db_path, err);
-    if (err) {
-        throw WorldStoreError("snapshot_failed", db_path + ": " + err.message());
-    }
-    if (!exists) { return {}; }
+    struct stat st{};
+    if (!stat_file_strict(db_path, st)) { return {}; }
     try {
         const auto handle = open_read_only(db_path);
         return world_time_on(handle.get(), tenant);
@@ -859,23 +869,12 @@ WorldStats world_stats(const std::string& db_path, const std::string& tenant) {
 WorldStats world_stats(const std::string& db_path, const std::string& tenant,
                        persistence::ReadOnlyFreeze freeze) {
     WorldStats stats;
-    std::error_code err;
-    const bool exists = fs::exists(db_path, err);
-    if (err) {
-        throw WorldStoreError("snapshot_failed", db_path + ": " + err.message());
-    }
-    if (!exists) { return stats; }
-    const auto main_size = fs::file_size(db_path, err);
-    if (err) {
-        throw WorldStoreError("snapshot_failed", db_path + ": " + err.message());
-    }
-    stats.db_bytes += static_cast<std::int64_t>(main_size);
-    std::error_code wal_err;
-    const auto wal_size = fs::file_size(db_path + "-wal", wal_err);   // 不存在时按 0 计
-    if (!wal_err) {
-        stats.db_bytes += static_cast<std::int64_t>(wal_size);
-    } else if (wal_err != std::errc::no_such_file_or_directory) {
-        throw WorldStoreError("snapshot_failed", db_path + "-wal: " + wal_err.message());
+    struct stat st{};
+    if (!stat_file_strict(db_path, st)) { return stats; }
+    stats.db_bytes += static_cast<std::int64_t>(st.st_size);
+    struct stat wal_st{};
+    if (stat_file_strict(db_path + "-wal", wal_st)) {
+        stats.db_bytes += static_cast<std::int64_t>(wal_st.st_size);
     }
     try {
         const auto handle = open_read_only(db_path, freeze);
@@ -896,12 +895,8 @@ WorldStats world_stats(const std::string& db_path, const std::string& tenant,
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 std::string world_digest(const std::string& db_path, const std::string& tenant,
                          persistence::ReadOnlyFreeze freeze) {
-    std::error_code err;
-    const bool exists = fs::exists(db_path, err);
-    if (err) {
-        throw WorldStoreError("snapshot_failed", db_path + ": " + err.message());
-    }
-    if (!exists) { return {}; }
+    struct stat st{};
+    if (!stat_file_strict(db_path, st)) { return {}; }
     try {
         return digest_of_file(db_path, tenant, freeze);
     } catch (const WorldStoreError&) {
@@ -919,12 +914,8 @@ void verify_world_tenant(const std::string& db_path, const std::string& tenant) 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 void verify_world_tenant(const std::string& db_path, const std::string& tenant,
                          persistence::ReadOnlyFreeze freeze) {
-    std::error_code err;
-    const bool exists = fs::exists(db_path, err);
-    if (err) {
-        throw WorldStoreError("snapshot_failed", db_path + ": " + err.message());
-    }
-    if (!exists) { return; }   // 新世界：库留到首次激活才建
+    struct stat st{};
+    if (!stat_file_strict(db_path, st)) { return; }   // 新世界：库留到首次激活才建
     try {
         const auto handle = open_read_only(db_path, freeze);
         std::vector<std::string> tables;

@@ -185,25 +185,6 @@ void insert_self_protection(persistence::Connection& conn,
         throw make_sqlite_error(conn.raw(), "commitment: insert protection step");
 }
 
-// True if a commitment row already exists for (tenant, stmt). Lets
-// create_from_statement stay idempotent: the row upsert + INSERT OR IGNORE
-// protection are already safe to repeat, but commitment.active_holding is a
-// fail-loud append on a time-independent idempotency_key, so re-materializing an
-// existing commitment (a re-delivered statement.written or a tick re-scan) must
-// NOT re-emit it — that collides and 500s the tick.
-bool commitment_exists(persistence::Connection& conn, std::string_view tenant_id,
-                       std::string_view stmt_id) {
-    const char* sql = "SELECT 1 FROM commitments WHERE tenant_id=? AND stmt_id=? LIMIT 1";
-    sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK) {
-        throw make_sqlite_error(conn.raw(), "commitment: exists prepare");
-    }
-    StmtHandle handle(raw);
-    bind_sv(handle.get(), 1, tenant_id);
-    bind_sv(handle.get(), 2, stmt_id);
-    return sqlite3_step(handle.get()) == SQLITE_ROW;
-}
-
 // Simple state-only UPDATE with updated_at, scoped to (tenant_id, stmt_id).
 void update_state(persistence::Connection& conn, std::string_view stmt_id,
                   std::string_view tenant_id, std::string_view state,
@@ -335,6 +316,32 @@ std::string active_commitment_at_sql(sqlite3* db,
         " END)";
 }
 
+std::string commitment_deadline_at_sql(sqlite3* db,
+                                         std::string_view c_alias,
+                                         std::string_view as_of_param) {
+    const std::string p = c_alias.empty() ? std::string() : (std::string(c_alias) + ".");
+    const std::string ao(as_of_param);
+    if (!table_exists(db, "commitment_transitions")) {
+        return "COALESCE(" + p + "deadline,'')";
+    }
+    return "CASE WHEN " + ao + " = '' THEN COALESCE(" + p + "deadline,'')"
+           " WHEN EXISTS (SELECT 1 FROM commitment_transitions _ct"
+           "              WHERE _ct.tenant_id=" + p + "tenant_id AND _ct.stmt_id=" + p + "stmt_id"
+           "                AND starling_ts_key(" + ao + ") IS NOT NULL"
+           "                AND starling_ts_key(_ct.transitioned_at) IS NOT NULL"
+           "                AND starling_ts_key(_ct.transitioned_at) <= starling_ts_key(" + ao + ")"
+           "                AND _ct.state IN ('ACTIVE','created')) THEN COALESCE(("
+           "   SELECT COALESCE(_ct.deadline,'') FROM commitment_transitions _ct"
+           "    WHERE _ct.tenant_id=" + p + "tenant_id AND _ct.stmt_id=" + p + "stmt_id"
+           "      AND starling_ts_key(" + ao + ") IS NOT NULL"
+           "      AND starling_ts_key(_ct.transitioned_at) IS NOT NULL"
+           "      AND starling_ts_key(_ct.transitioned_at) <= starling_ts_key(" + ao + ")"
+           "      AND _ct.state IN ('ACTIVE','created')"
+           "    ORDER BY starling_ts_key(_ct.transitioned_at) DESC, _ct.rowid DESC LIMIT 1"
+           " ),'')"
+           " ELSE COALESCE(" + p + "deadline,'') END";
+}
+
 // ── create_from_statement ────────────────────────────────────────────────────
 
 void CommitmentEngine::create_from_statement(persistence::Connection& conn,
@@ -342,13 +349,60 @@ void CommitmentEngine::create_from_statement(persistence::Connection& conn,
                                              std::string_view tenant_id,
                                              std::string_view deadline,
                                              std::string_view now_iso) {
-    const bool already = commitment_exists(conn, tenant_id, stmt_id);
+    bool already = false;
+    std::string old_state;
+    std::string old_deadline;
+    std::string old_created_at;
+    {
+        const char* sel =
+            "SELECT state, COALESCE(deadline,''), COALESCE(created_at,'') "
+            "FROM commitments WHERE tenant_id=?1 AND stmt_id=?2 LIMIT 1";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), sel, -1, &raw, nullptr) != SQLITE_OK) {
+            throw make_sqlite_error(conn.raw(), "commitment: select existing prepare");
+        }
+        StmtHandle sh(raw);
+        bind_sv(sh.get(), 1, tenant_id);
+        bind_sv(sh.get(), 2, stmt_id);
+        if (sqlite3_step(sh.get()) == SQLITE_ROW) {
+            already = true;
+            old_state = persistence::detail::column_text_exact(sh.get(), 0);
+            old_deadline = persistence::detail::column_text_exact(sh.get(), 1);
+            old_created_at = persistence::detail::column_text_exact(sh.get(), 2);
+        }
+    }
+    if (!already) {
+        upsert_active_commitment(conn, stmt_id, tenant_id, deadline, /*broken_count=*/0,
+                                 now_iso);
+        insert_self_protection(conn, tenant_id, stmt_id);
+        record_commitment_transition(conn, tenant_id, stmt_id, "", "ACTIVE", 0, deadline, now_iso);
+        emit_event(conn, "commitment.active_holding", stmt_id, stmt_id, tenant_id, "{}");
+        return;
+    }
+
+    const bool terminal = (old_state == "FULFILLED" || old_state == "WITHDRAWN");
+    if (!terminal && table_exists(conn.raw(), "commitment_transitions")) {
+        sqlite3_stmt* chk = nullptr;
+        bool has_any_tx = false;
+        if (sqlite3_prepare_v2(
+                conn.raw(),
+                "SELECT 1 FROM commitment_transitions WHERE tenant_id=?1 AND stmt_id=?2 LIMIT 1",
+                -1, &chk, nullptr) == SQLITE_OK) {
+            StmtHandle ch(chk);
+            bind_sv(ch.get(), 1, tenant_id);
+            bind_sv(ch.get(), 2, stmt_id);
+            has_any_tx = (sqlite3_step(ch.get()) == SQLITE_ROW);
+        }
+        if (!has_any_tx && !old_created_at.empty()) {
+            record_commitment_transition(
+                conn, tenant_id, stmt_id, "", old_state, 0, old_deadline, old_created_at);
+        }
+    }
     upsert_active_commitment(conn, stmt_id, tenant_id, deadline, /*broken_count=*/0,
                              now_iso);
     insert_self_protection(conn, tenant_id, stmt_id);
-    if (!already) {
-        record_commitment_transition(conn, tenant_id, stmt_id, "", "ACTIVE", 0, deadline, now_iso);
-        emit_event(conn, "commitment.active_holding", stmt_id, stmt_id, tenant_id, "{}");
+    if (!terminal && (old_state != "ACTIVE" || old_deadline != deadline)) {
+        record_commitment_transition(conn, tenant_id, stmt_id, old_state, "ACTIVE", 0, deadline, now_iso);
     }
 }
 
@@ -540,19 +594,22 @@ std::vector<CommitmentView> CommitmentEngine::pending(persistence::Connection& c
     const std::string state_filter = include_volatile
         ? "   AND s.consolidation_state IN ('volatile','consolidated','archived')"
         : "   AND s.consolidation_state IN ('consolidated','archived')";
+    const std::string time_spec_fired_clause =
+        "t.kind = 'time'"
+        " AND COALESCE(json_extract(t.spec_json,'$.at'),'') <> ''"
+        " AND starling_ts_key(t.created_at) IS NOT NULL"
+        " AND starling_ts_key(t.created_at) <= starling_ts_key(?4)"
+        " AND starling_ts_key(json_extract(t.spec_json,'$.at')) IS NOT NULL"
+        " AND starling_ts_key(json_extract(t.spec_json,'$.at')) <= starling_ts_key(?4)";
     const std::string trig_as_of_clause = has_fired_at
-        ? "AND (CASE WHEN t.fired_at IS NOT NULL AND t.fired_at <> '' THEN ("
-          "       starling_ts_key(t.fired_at) IS NOT NULL AND starling_ts_key(t.fired_at) <= starling_ts_key(?4)"
-          "     ) ELSE ("
-          "       starling_ts_key(t.created_at) IS NOT NULL AND starling_ts_key(t.created_at) <= starling_ts_key(?4)"
-          "       AND (t.kind <> 'time' OR COALESCE(json_extract(t.spec_json,'$.at'),'')=''"
-          "            OR (starling_ts_key(json_extract(t.spec_json,'$.at')) IS NOT NULL"
-          "                AND starling_ts_key(json_extract(t.spec_json,'$.at')) <= starling_ts_key(?4)))"
-          "     ) END)"
-        : "AND starling_ts_key(t.created_at) IS NOT NULL AND starling_ts_key(t.created_at) <= starling_ts_key(?4)"
-          " AND (t.kind <> 'time' OR COALESCE(json_extract(t.spec_json,'$.at'),'')=''"
-          "      OR (starling_ts_key(json_extract(t.spec_json,'$.at')) IS NOT NULL"
-          "          AND starling_ts_key(json_extract(t.spec_json,'$.at')) <= starling_ts_key(?4)))";
+        ? "AND ((t.fired_at IS NOT NULL AND t.fired_at <> ''"
+          "      AND starling_ts_key(t.fired_at) IS NOT NULL"
+          "      AND starling_ts_key(t.fired_at) <= starling_ts_key(?4))"
+          "     OR ((t.fired_at IS NULL OR t.fired_at = '') AND " + time_spec_fired_clause + "))"
+        : "AND (" + time_spec_fired_clause + ")";
+    const std::string deadline_expr = as_of_iso8601.empty()
+        ? "COALESCE(c.deadline,'')"
+        : commitment_deadline_at_sql(db, "c", "?4");
     const std::string sql = as_of_iso8601.empty()
         ? std::string(
             "SELECT c.stmt_id, c.state, COALESCE(c.deadline,''), s.subject_id, s.predicate, s.object_value,"
@@ -574,10 +631,10 @@ std::vector<CommitmentView> CommitmentEngine::pending(persistence::Connection& c
         : std::string(
             "SELECT c.stmt_id,"
             "       CASE WHEN c.state IN ('ACTIVE','created') THEN c.state ELSE 'ACTIVE' END,"
-            "       COALESCE(c.deadline,''), s.subject_id, s.predicate, s.object_value,"
+            "       ") + deadline_expr + ", s.subject_id, s.predicate, s.object_value,"
             "       EXISTS(SELECT 1 FROM commitment_triggers t"
             "              WHERE t.commitment_stmt_id=c.stmt_id AND t.tenant_id=c.tenant_id"
-            "                AND t.status='fired' ") + trig_as_of_clause + ") AS fired,"
+            "                AND t.status='fired' " + trig_as_of_clause + ") AS fired,"
             "       COALESCE(s.polarity, 'pos')"
             "  FROM commitments c JOIN statements s ON s.id=c.stmt_id AND s.tenant_id=c.tenant_id"
             " WHERE c.tenant_id=?1 AND s.holder_id=?2"
@@ -599,7 +656,7 @@ std::vector<CommitmentView> CommitmentEngine::pending(persistence::Connection& c
             "            AND (json_array_length(s.perceived_by_json)=0"
             "                 OR EXISTS (SELECT 1 FROM json_each(s.perceived_by_json) AS _pb"
             "                            WHERE _pb.value=?2))))"
-            " ORDER BY starling_ts_key(COALESCE(c.deadline,'')), c.deadline";
+            " ORDER BY starling_ts_key(" + deadline_expr + "), " + deadline_expr;
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
         throw make_sqlite_error(db, "CommitmentEngine::pending prepare");

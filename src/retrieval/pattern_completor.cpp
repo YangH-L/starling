@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 #include <algorithm>
+#include <cctype>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -106,6 +107,20 @@ std::vector<EdgeHit> expand(persistence::Connection& conn,
     return hits;
 }
 
+bool is_desire_or_preference_row(const StatementRow& row) {
+    auto lower = [](std::string_view sv) {
+        std::string out(sv);
+        for (char& ch : out) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        return out;
+    };
+    const std::string mod = lower(row.modality);
+    const std::string pred = lower(row.predicate);
+    return mod == "desires" || mod == "intends" || mod == "prefers" ||
+           pred == "desires" || pred == "intends" || pred == "prefers" || pred == "wants";
+}
+
 bool row_visible_to_viewer(persistence::Connection& conn,
                            const StatementRow& row,
                            std::string_view viewer_holder_id) {
@@ -176,7 +191,8 @@ bool row_visible_to_viewer(persistence::Connection& conn,
         if (w.authorized) {
             return true;
         }
-        if (w.has_witness_metadata || (w.saw_metadata && viewer_holder_id != row.holder_id)) {
+        if (w.has_witness_metadata ||
+            (w.saw_metadata && (viewer_holder_id != row.holder_id || is_desire_or_preference_row(row)))) {
             saw_meta = true;
         }
     }

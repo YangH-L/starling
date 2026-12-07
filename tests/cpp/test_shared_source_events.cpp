@@ -1069,4 +1069,230 @@ TEST(SharedSourceEvents, Schema40ArchivedV3EscapedNulTurnZeroDecodesAndBackfills
     }
 }
 
+TEST(SharedSourceEvents, GroupBackdatingIdempotencyV1ZeroFractionPreexpandedAndSessionNul) {
+    // 1. P1 #5: Unchanged group:* retry after backdating Cy into group returns idempotent with original [Ann, Bo],
+    //    while Cy is rejected by required_holder and changing to group:other raises EventConflict!
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        cognizer::KnowledgeFrontier frontier(*adapter);
+        frontier.record_group_membership(kTenant, "ann", "crew", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "bo", "crew", "2026-06-01T00:00:00Z", conn);
+
+        const std::string grp_turns = Json::array({
+            make_turn("ann", "crew check", "s-gb", 0, {"group:crew"},
+                      "2026-06-10T00:00:00Z", "source_time"),
+        }).dump();
+        const auto first = retain_shared_source_event(
+            *adapter, kTenant, "k-grp-back", {"ann", "bo", "cy"}, grp_turns,
+            "2026-06-10T00:00:00Z", kEpoch, false, "ann", true);
+        EXPECT_EQ(first.outcome, "accepted");
+        EXPECT_EQ(first.resolved_audience, (std::vector<std::string>{"ann", "bo"}));
+
+        // Backdate Cy joining crew BEFORE 2026-06-10.
+        frontier.record_group_membership(kTenant, "cy", "crew", "2026-06-01T00:00:00Z", conn);
+
+        const auto replay_ann = retain_shared_source_event(
+            *adapter, kTenant, "k-grp-back", {"ann", "bo", "cy"}, grp_turns,
+            "2026-06-10T00:00:00Z", kEpoch, false, "ann", true);
+        EXPECT_EQ(replay_ann.outcome, "idempotent");
+        EXPECT_EQ(replay_ann.resolved_audience, (std::vector<std::string>{"ann", "bo"}));
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-grp-back", {"ann", "bo", "cy"}, grp_turns,
+                         "2026-06-10T00:00:00Z", kEpoch, false, "cy", true),
+                     std::invalid_argument);
+        const std::string other_turns = Json::array({
+            make_turn("ann", "crew check", "s-gb", 0, {"group:other"},
+                      "2026-06-10T00:00:00Z", "source_time"),
+        }).dump();
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-grp-back", {"ann", "bo", "cy"}, other_turns,
+                         "2026-06-10T00:00:00Z", kEpoch, false, "ann", true),
+                     EventConflict);
+
+        // Simulated v1 committed-audience fallback (receipt_version=1, request_sha256='', committed audience [ann, bo]).
+        conn.exec(
+            "UPDATE shared_source_events "
+            "   SET receipt_version=1, request_sha256='', resolved_audience_json='' "
+            " WHERE event_key='k-grp-back'");
+        const auto v1_replay = retain_shared_source_event(
+            *adapter, kTenant, "k-grp-back", {"ann", "bo", "cy"}, grp_turns,
+            "2026-06-10T00:00:00Z", kEpoch, false, "ann", false);
+        EXPECT_EQ(v1_replay.outcome, "idempotent");
+        EXPECT_EQ(v1_replay.resolved_audience, (std::vector<std::string>{"ann", "bo"}));
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-grp-back", {"ann", "bo", "cy"}, grp_turns,
+                         "2026-06-10T00:00:00Z", kEpoch, false, "cy", false),
+                     std::invalid_argument);
+    }
+
+    // 2. P1 #6: Actio exact v1 probe — whole-second created_at & epoch_iso, turn observed_at ending in .000000Z,
+    //    retried with .0Z -> must be idempotent (never EventConflict).
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        const Json norm_turns = Json::array({
+            make_turn("ann", "zero fraction probe", "s-zf", 0, {"ann"},
+                      "2026-06-15T01:02:03.000000Z", "source_time"),
+        });
+        const Json sha_doc = {
+            {"allow_observer_only", false},
+            {"created_at", "2026-06-15T01:02:03.000000Z"},
+            {"epoch_iso", "2026-01-01T00:00:00.000000Z"},
+            {"turns", norm_turns},
+        };
+        persistence::Stmt ins(
+            conn.raw(),
+            "INSERT INTO shared_source_events("
+            "tenant_id,event_key,payload_sha256,engram_refs_json,unit_content_ids_json,"
+            "documents,turns,audience_rows,seq,created_at,resolved_audience_json,receipt_version,request_sha256"
+            ") VALUES('default','k-v1-zero',?1,'[]','[]',1,1,1,1,"
+            "'2026-06-15T01:02:03Z','[\"ann\"]',1,'')");
+        ins.bind("v2:" + crypto::sha256_hex(sha_doc.dump()));
+        ins.step_done();
+
+        const Json retry_turns = Json::array({
+            make_turn("ann", "zero fraction probe", "s-zf", 0, {"ann"},
+                      "2026-06-15T01:02:03.0Z", "source_time"),
+        });
+        const auto replay = retain_shared_source_event(
+            *adapter, kTenant, "k-v1-zero", {"ann"}, retry_turns.dump(),
+            "2026-06-15T01:02:03Z", "2026-01-01T00:00:00Z", false, "ann", false);
+        EXPECT_EQ(replay.outcome, "idempotent");
+        EXPECT_EQ(replay.resolved_audience, (std::vector<std::string>{"ann"}));
+    }
+
+    // 3. P1 #7: Pre-expanded source turns entry point rejects any residual group:* token instead of expanding twice.
+    {
+        auto adapter = make_adapter();
+        const std::string pre_bad = Json::array({
+            make_turn("ann", "residual group", "s-pre", 0, {"ann", "group:crew"},
+                      "2026-06-10T00:00:00Z", "source_time"),
+        }).dump();
+        EXPECT_THROW((void)retrieval::retain_preexpanded_source_turns_stats(
+                         *adapter, kTenant, {"ann", "bo"}, pre_bad,
+                         "2026-06-10T00:00:00Z", false, false, "ann"),
+                     std::invalid_argument);
+    }
+
+    // 4. P2 #3: Archived v3 decode preserves session_id with embedded NUL ("room\0annex") on schema-40 + backfill.
+    {
+        const TempDir tmp;
+        const std::string db_path = (tmp.path() / "s40_sess_nul.db").string();
+        const std::string nul_sess("room\0annex", 10);
+        const std::string payload =
+            "@starling/source-turn-v3 {\"speaker\":\"ann\",\"text\":\"hello\","
+            "\"audience\":[\"ann\"],\"session_id\":\"room\\u0000annex\","
+            "\"turn_index\":0,\"provenance\":\"source_time\",\"turn_id\":null,"
+            "\"observed_at\":\"2026-05-20T14:30:00\"}";
+        const std::string exp_cid = retrieval::legacy_raw_source_unit_content_id(
+            nul_sess, 0, "ann", "hello", {"ann"}, "2026-05-20T14:30:00", "source_time");
+
+        {
+            auto rw = persistence::SqliteAdapter::open(db_path);
+            auto& conn = rw->connection();
+            persistence::Stmt eng_ins(
+                conn.raw(),
+                "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+                "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+                "declared_transformations_json,byte_preserving,content_hash,retention_mode,payload_inline,created_at) "
+                "VALUES('eng-sn','default','user_provided','store','standard','internal',"
+                "'sn-1','source_turns','1','1',0,'[]',1,'h-sn','audit_retain',?1,'2026-05-20T14:35:00Z')");
+            sqlite3_bind_blob(eng_ins.raw(), 1, payload.data(), static_cast<int>(payload.size()), SQLITE_TRANSIENT);
+            eng_ins.step_done();
+            persistence::Stmt meta_ins(
+                conn.raw(),
+                "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+                "audience_json,turn_index,observed_at,provenance,content_id) "
+                "VALUES('default','eng-sn','c0','ann',?1,'[\"ann\"]',0,'2026-05-20T14:30:00','source_time','')");
+            sqlite3_bind_text(meta_ins.raw(), 1, nul_sess.data(), static_cast<int>(nul_sess.size()), SQLITE_TRANSIENT);
+            meta_ins.step_done();
+            cognizer::KnowledgeFrontier(*rw).record_presence_from_statement(
+                kTenant, {"ann"}, "eng-sn", "2026-05-20T14:30:00Z", conn);
+            conn.exec(
+                "DROP TABLE shared_source_events;"
+                "DROP TABLE holder_read_cutoffs;"
+                "DROP TABLE commitment_transitions;"
+                "DROP TABLE source_unit_backfill_unresolved;"
+                "DROP TABLE zvec_vectors;"
+                "ALTER TABLE statements DROP COLUMN audience_authoritative;"
+                "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;"
+                "ALTER TABLE commitment_triggers DROP COLUMN fired_at;"
+                "DROP INDEX IF EXISTS idx_source_unit_meta_content_id;"
+                "ALTER TABLE source_unit_meta DROP COLUMN content_id;"
+                "ALTER TABLE events DROP COLUMN audience_json;"
+                "DELETE FROM migration_data_state WHERE name='backfill_source_content_ids_v1';"
+                "DELETE FROM schema_migrations WHERE version >= 41;");
+            rw->close();
+        }
+        {
+            auto ro = persistence::SqliteAdapter::open_read_only(
+                db_path, persistence::ReadOnlyFreeze::Frozen);
+            cognizer::KnowledgeFrontier frontier(*ro);
+            const auto res = resolve_source_units(
+                *ro, frontier, kTenant, "ann", {exp_cid}, "2026-05-21T00:00:00Z");
+            ASSERT_TRUE(res.at(exp_cid).has_value());
+            EXPECT_EQ(res.at(exp_cid)->engram_ref, "eng-sn");
+            EXPECT_EQ(res.at(exp_cid)->text, "hello");
+            ro->close();
+        }
+        {
+            auto rw = persistence::SqliteAdapter::open(db_path);
+            EXPECT_EQ(text_cell(rw->connection(),
+                                "SELECT content_id FROM source_unit_meta WHERE engram_ref=?1", "eng-sn"),
+                      exp_cid);
+            EXPECT_EQ(count_rows(rw->connection(), "SELECT COUNT(*) FROM source_unit_backfill_unresolved"), 0);
+            rw->close();
+        }
+    }
+}
+
+TEST(SharedSourceEvents, FullAndPrefixIdsSelectIdenticalRepresentativeAndSpaceTimestampAliasMatches) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+
+    // P2 #9 + #10: space-separated imported timestamp ("2026-06-01 00:00:00Z") alias fallback AND
+    // deterministic representative selection matching between full canonical ID and unique 12-char prefix.
+    const std::string space_ts = "2026-06-01 00:00:00Z";
+    const std::string norm_cid = retrieval::source_unit_content_id(
+        "s-space", 0, "ann", "imported line", {"ann"}, "2026-06-01T00:00:00Z", "source_time");
+    const std::string pfx12 = norm_cid.substr(0, 12);
+
+    const std::string p_z =
+        "@starling/source-turn-v3 {\"speaker\":\"ann\",\"text\":\"imported line\","
+        "\"audience\":[\"ann\"],\"session_id\":\"s-space\",\"turn_index\":0,"
+        "\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-06-01 00:00:00Z\"}";
+    const std::string p_a = p_z;
+
+    for (const char* eid : {"eng-z-tie", "eng-a-tie"}) {
+        persistence::Stmt eng(
+            conn.raw(),
+            "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+            "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+            "declared_transformations_json,byte_preserving,content_hash,retention_mode,payload_inline,created_at) "
+            "VALUES(?1,'default','user_provided','store','standard','internal',?1,'source_turns','1','1',0,'[]',1,?1,'audit_retain',?2,'2026-06-01T00:00:00Z')");
+        eng.bind(eid, p_z);
+        eng.step_done();
+        persistence::Stmt meta(
+            conn.raw(),
+            "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+            "audience_json,turn_index,observed_at,provenance,content_id) "
+            "VALUES('default',?1,'c0','ann','s-space','[\"ann\"]',0,?2,'source_time','')");
+        meta.bind(eid, space_ts);
+        meta.step_done();
+        frontier.record_presence_from_statement("default", {"ann"}, eid, "2026-06-01T00:00:00Z", conn);
+    }
+
+    const auto full_res = resolve_source_units(
+        *adapter, frontier, kTenant, "ann", {norm_cid}, "2026-06-02T00:00:00Z");
+    const auto pfx_res = resolve_source_units(
+        *adapter, frontier, kTenant, "ann", {pfx12}, "2026-06-02T00:00:00Z");
+    ASSERT_TRUE(full_res.at(norm_cid).has_value());
+    ASSERT_TRUE(pfx_res.at(pfx12).has_value());
+    EXPECT_EQ(full_res.at(norm_cid)->engram_ref, pfx_res.at(pfx12)->engram_ref);
+    EXPECT_EQ(full_res.at(norm_cid)->engram_ref, "eng-a-tie");
+    (void)p_a;
+}
+
 }  // namespace starling::memoryops

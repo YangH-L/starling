@@ -76,7 +76,8 @@ void CommonGroundContainer::rebuild(
         std::unordered_map<std::string, std::unordered_set<std::string>> vis_cache;
         const char* sel_sql =
             "SELECT statement_id, status, parties_json FROM common_ground "
-            "WHERE tenant_id=? AND status IN ('grounded','asserted_unack','suspected_diverge')";
+            "WHERE tenant_id=? AND status IN ('grounded','asserted_unack','suspected_diverge') "
+            "  AND (superseded_by IS NULL OR superseded_by = '')";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db, sel_sql, -1, &raw, nullptr) != SQLITE_OK)
             throw make_sqlite_error(db, "CommonGroundContainer::rebuild: prepare SELECT");
@@ -204,32 +205,149 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
     bind_sv(raw, 1, tenant_id);
     bind_sv(raw, 2, cg_ref);
     if (sqlite3_step(raw) != SQLITE_ROW) return v;
+    const auto scoped_parties = schema::common_ground_parties_from_ref(cg_ref);
     const unsigned char* cj = sqlite3_column_text(raw, 0);
     std::string content = cj ? reinterpret_cast<const char*>(cj) : "{}";
     v.version = sqlite3_column_int(raw, 1);
     v.found = true;
     auto j = nlohmann::json::parse(content, nullptr, false);
 
-    auto render = [&](const std::string& sid) -> std::string {
+    std::unordered_map<std::string, std::unordered_set<std::string>> vis_cache;
+    auto cg_row_allows = [&](std::string_view sid, std::string_view expected_status,
+                             std::vector<std::vector<std::string>>& fallback_party_sets,
+                             bool* saw_matching_cg_row) -> bool {
+        *saw_matching_cg_row = false;
+        fallback_party_sets.clear();
+        if (!persistence::detail::table_exists(db, "common_ground")) {
+            return true;
+        }
+        const char* cg_q =
+            "SELECT status, COALESCE(parties_json, '[]'), COALESCE(superseded_by, '') "
+            "FROM common_ground WHERE tenant_id = ?1 AND statement_id = ?2";
+        sqlite3_stmt* cg_raw = nullptr;
+        if (sqlite3_prepare_v2(db, cg_q, -1, &cg_raw, nullptr) != SQLITE_OK) {
+            return false;
+        }
+        StmtHandle cg_h(cg_raw);
+        bind_sv(cg_h.get(), 1, tenant_id);
+        bind_sv(cg_h.get(), 2, sid);
+        bool any_row_for_scope = false;
+        bool active_match = false;
+        while (sqlite3_step(cg_h.get()) == SQLITE_ROW) {
+            const std::string st = persistence::detail::column_text_exact(cg_h.get(), 0);
+            const std::string pjson = persistence::detail::column_text_exact(cg_h.get(), 1);
+            const std::string sup = persistence::detail::column_text_exact(cg_h.get(), 2);
+            const auto row_parties = schema::parse_common_ground_parties_json(pjson);
+            if (scoped_parties) {
+                if (!row_parties || *row_parties != *scoped_parties) {
+                    continue;
+                }
+            }
+            any_row_for_scope = true;
+            if (st == expected_status && sup.empty()) {
+                active_match = true;
+                if (row_parties && row_parties->size() >= 2) {
+                    fallback_party_sets.push_back(*row_parties);
+                }
+            }
+        }
+        *saw_matching_cg_row = any_row_for_scope;
+        return !any_row_for_scope || active_match;
+    };
+
+    auto any_evidence_erased = [&](std::string_view evidence_json) -> bool {
+        const auto parsed = nlohmann::json::parse(
+            evidence_json.empty() ? "[]" : evidence_json, nullptr, /*allow_exceptions=*/false);
+        if (!parsed.is_array() || !persistence::detail::table_exists(db, "engrams")) {
+            return false;
+        }
+        sqlite3_stmt* er_raw = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT 1 FROM engrams WHERE tenant_id = ?1 AND id = ?2 "
+                "AND erased_at IS NOT NULL LIMIT 1",
+                -1, &er_raw, nullptr) != SQLITE_OK) {
+            return false;
+        }
+        StmtHandle er_h(er_raw);
+        for (const auto& item : parsed) {
+            if (!item.is_object()) continue;
+            std::string eng;
+            if (const auto it = item.find("engram_ref"); it != item.end() && it->is_string()) {
+                eng = it->get_ref<const std::string&>();
+            } else if (const auto it2 = item.find("engram_id"); it2 != item.end() && it2->is_string()) {
+                eng = it2->get_ref<const std::string&>();
+            }
+            if (eng.empty()) continue;
+            sqlite3_reset(er_h.get());
+            sqlite3_clear_bindings(er_h.get());
+            bind_sv(er_h.get(), 1, tenant_id);
+            bind_sv(er_h.get(), 2, eng);
+            if (sqlite3_step(er_h.get()) == SQLITE_ROW) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto render_if_eligible = [&](const std::string& sid, std::string_view expected_status)
+        -> std::optional<std::string> {
+        if (sid.empty()) return std::nullopt;
+        std::vector<std::vector<std::string>> row_party_sets;
+        bool saw_cg_row = false;
+        if (!cg_row_allows(sid, expected_status, row_party_sets, &saw_cg_row)) {
+            return std::nullopt;
+        }
+        if (scoped_parties) {
+            if (!tom::common_ground::statement_is_eligible_for_parties(
+                    adapter_, tenant_id, sid, *scoped_parties, "", /*include_volatile=*/true,
+                    &vis_cache)) {
+                return std::nullopt;
+            }
+        }
         const char* q =
-            "SELECT subject_id, predicate, object_value FROM statements"
-            " WHERE id=?1 AND tenant_id=?2 LIMIT 1";
+            "SELECT subject_id, predicate, object_value, consolidation_state, review_status, "
+            "       COALESCE(evidence_json, '[]') "
+            "FROM statements WHERE id=?1 AND tenant_id=?2 LIMIT 1";
         sqlite3_stmt* sr = nullptr;
-        if (sqlite3_prepare_v2(db, q, -1, &sr, nullptr) != SQLITE_OK) return sid;
+        if (sqlite3_prepare_v2(db, q, -1, &sr, nullptr) != SQLITE_OK) return std::nullopt;
         StmtHandle sh{sr};
         bind_sv(sr, 1, sid);
         bind_sv(sr, 2, tenant_id);
-        if (sqlite3_step(sr) != SQLITE_ROW) return sid;
+        if (sqlite3_step(sr) != SQLITE_ROW) return std::nullopt;
         auto t = [sr](int i) {
-            const unsigned char* c = sqlite3_column_text(sr, i);
-            return c ? std::string(reinterpret_cast<const char*>(c)) : std::string();
+            return persistence::detail::column_text_exact(sr, i);
         };
+        const std::string cstate = t(3);
+        const std::string rstatus = t(4);
+        const std::string ev_json = t(5);
+        if ((cstate != "volatile" && cstate != "consolidated" && cstate != "archived") ||
+            rstatus == "rejected" || rstatus == "pending_review" ||
+            any_evidence_erased(ev_json)) {
+            return std::nullopt;
+        }
+        if (!scoped_parties && !row_party_sets.empty()) {
+            bool any_eligible = false;
+            for (const auto& rp : row_party_sets) {
+                if (tom::common_ground::statement_is_eligible_for_parties(
+                        adapter_, tenant_id, sid, rp, "", /*include_volatile=*/true, &vis_cache)) {
+                    any_eligible = true;
+                    break;
+                }
+            }
+            if (!any_eligible) return std::nullopt;
+        }
         return t(0) + " " + t(1) + " " + t(2);
     };
     auto fill = [&](const char* key, std::vector<std::string>& out) {
-        if (j.is_object() && j.contains(key) && j[key].is_array())
-            for (const auto& e : j[key])
-                if (e.is_string()) out.push_back(render(e.get<std::string>()));
+        if (j.is_object() && j.contains(key) && j[key].is_array()) {
+            for (const auto& e : j[key]) {
+                if (!e.is_string()) continue;
+                if (auto rendered = render_if_eligible(e.get<std::string>(), key)) {
+                    out.push_back(std::move(*rendered));
+                }
+            }
+        }
     };
     fill("grounded", v.grounded);
     fill("asserted_unack", v.asserted_unack);

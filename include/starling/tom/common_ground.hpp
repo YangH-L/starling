@@ -8,6 +8,8 @@
 #include <unordered_set>
 #include <vector>
 
+struct sqlite3;
+
 namespace starling::tom {
 
 // CommonGroundEntry mirrors one row from the common_ground table (migration
@@ -39,6 +41,27 @@ bool statement_is_eligible_for_parties(
     bool include_volatile = true,
     std::unordered_map<std::string, std::unordered_set<std::string>>* visible_cache = nullptr);
 
+struct CommonGroundHistoricalState {
+    std::string status;
+    bool superseded = false;
+};
+
+// Reconstructs a `common_ground` row's status and supersession state as of
+// `as_of_iso8601` by replaying `grounding_acts <= as_of`, while preserving legacy
+// grounded rows when no acts occurred at or before `as_of` (even if later acts
+// mutated the live `common_ground` columns after `as_of`).
+CommonGroundHistoricalState resolve_state_as_of(
+    sqlite3* db,
+    std::string_view tenant_id,
+    std::string_view cg_id,
+    std::string_view cur_status,
+    std::string_view created_at,
+    std::string_view grounded_at,
+    std::string_view expired_at,
+    std::string_view superseded_by,
+    std::string_view updated_at,
+    std::string_view as_of_iso8601);
+
 // Returns all active common-ground entries (grounded/asserted_unack/
 // suspected_diverge) shared between self_id and target_id for the given tenant,
 // as of as_of_iso8601. P2.j: real read (populated by CommonGroundSubscriber).
@@ -47,7 +70,8 @@ std::vector<CommonGroundEntry> query(
     std::string_view self_id,
     std::string_view target_id,
     std::string_view tenant_id,
-    std::string_view as_of_iso8601);
+    std::string_view as_of_iso8601,
+    bool include_volatile = true);
 
 }  // namespace common_ground
 

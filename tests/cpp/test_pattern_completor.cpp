@@ -459,3 +459,54 @@ TEST(PatternCompletor, ExcludesMisattributedAndUncorroboratedEngramTargets) {
     ASSERT_EQ(res.rows.size(), 1u);
     EXPECT_EQ(res.rows[0].row.id, "seed");
 }
+
+TEST(PatternCompletor, LegacyDesireAndPreferenceWithBareEngramLackingRecipientMetaAreExcluded) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    StubEmbeddingAdapter emb(8);
+    SqliteBlobVectorIndex idx;
+
+    // Seed: authoritative statement owned by bob.
+    seed_stmt(db, "seed", "espresso", "bob", "first_person", "default", "consolidated", "approved",
+              R"(["bob"])", 1);
+    embed_existing(*adapter, emb, idx, conn);
+
+    // Bare engram surviving WITHOUT any source_unit_meta / events / source_documents / episodic_events.
+    char* err = nullptr;
+    ASSERT_EQ(sqlite3_exec(
+        db,
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-bare-desire','default','user_provided','store','standard','public','src-bd',"
+        "'facade','1','1',0,'[]',1,'hbd','keep','2026-05-31T09:00:00Z');",
+        nullptr, nullptr, &err), SQLITE_OK) << (err ? err : "");
+
+    // Legacy misattributed desires & prefers rows claiming holder='bob' with audience_authoritative=0
+    // citing the bare engram (no recipient metadata): excluded BOTH as seed and as graph walk target!
+    seed_stmt(db, "desire-walk", "espresso", "bob", "first_person", "default", "consolidated", "approved",
+              R"(["bob"])", 0, R"([{"engram_ref":"eng-bare-desire"}])");
+    seed_stmt(db, "prefer-seed", "espresso", "bob", "first_person", "default", "consolidated", "approved",
+              R"(["bob"])", 0, R"([{"engram_ref":"eng-bare-desire"}])");
+    ASSERT_EQ(sqlite3_exec(
+        db,
+        "UPDATE statements SET modality='desires' WHERE id='desire-walk';"
+        "UPDATE statements SET predicate='prefers' WHERE id='prefer-seed';",
+        nullptr, nullptr, &err), SQLITE_OK) << (err ? err : "");
+    idx.insert(conn, "prefer-seed", "default", emb.embed("bob knows espresso").vector);
+    seed_edge(db, "e-desire-walk", "seed", "desire-walk", 1.0);
+
+    SemanticRetriever sr(*adapter, emb, idx);
+    PatternCompletor pc(*adapter, sr);
+    PatternCompletionParams p;
+    p.tenant_id = "default";
+    p.holder_id = "bob";
+    p.holder_perspective = "first_person";
+    p.cue_text = "bob knows espresso";
+    p.result_k = 10;
+
+    const auto res = pc.complete(conn, p);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0].row.id, "seed");
+}

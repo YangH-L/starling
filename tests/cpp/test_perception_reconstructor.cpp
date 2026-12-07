@@ -612,3 +612,25 @@ TEST(PerceptionReconstructor, SubsecondEventsInSameSecondPreserveChronologicalOr
     ASSERT_TRUE(sally.has_value());
     EXPECT_EQ(sally->state_value, "box");
 }
+
+TEST(PerceptionReconstructor, EqualInstantEventsRespectSeqOrderAndTieBreakQueries) {
+    auto a = open_migrated();
+    const char* T = "t-eq-seq";
+    // Insert seq=20 BEFORE seq=10 with identical observed_at: reconstructor and store must pick seq=20 as latest.
+    seed_event(*a, T, "ev-20", "Sally", "move", "ball", "box",    R"(["Sally"])", 20, "2026-06-01T00:00:00Z");
+    seed_event(*a, T, "ev-10", "Sally", "put",  "ball", "basket", R"(["Sally"])", 10, "2026-06-01T00:00:00Z");
+
+    PerceptionReconstructor recon(a->connection());
+    recon.reconstruct(T);
+
+    PerceptionStateStore ps(a->connection());
+    const char* AS_OF = "2026-06-02T00:00:00Z";
+    EXPECT_EQ(ps.latest_actual(T, "ball", "location", AS_OF), "box");
+    const auto sally = ps.last_known(T, "Sally", "ball", "location", AS_OF);
+    ASSERT_TRUE(sally.has_value());
+    EXPECT_EQ(sally->state_value, "box");
+    const auto timeline = ps.perceived_for_theme(T, "Sally", "ball", AS_OF);
+    ASSERT_EQ(timeline.size(), 2u);
+    EXPECT_EQ(timeline[0].source_event_id, "ev-10");
+    EXPECT_EQ(timeline[1].source_event_id, "ev-20");
+}

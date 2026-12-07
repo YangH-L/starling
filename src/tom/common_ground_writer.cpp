@@ -389,9 +389,17 @@ void CommonGroundWriter::acknowledge_manual(persistence::Connection& conn,
 int CommonGroundWriter::sweep_timeout_downgrade(persistence::Connection& conn,
                                                   std::string_view now_iso) {
     // Compute cutoff = now - 24h while preserving offsets & subsecond fractions.
-    const std::string cutoff_iso =
-        persistence::shift_utc_timestamp(now_iso, -86400, /*require_tz=*/false)
-            .value_or(std::string(now_iso));
+    // A valid year-1 underflow means the cutoff precedes all representable timestamps.
+    const auto norm_now = persistence::normalize_utc_timestamp(now_iso, /*require_tz=*/false);
+    std::string cutoff_iso;
+    if (!norm_now.has_value()) {
+        cutoff_iso = std::string(now_iso);
+    } else if (const auto shifted = persistence::shift_utc_timestamp(
+                   *norm_now, -86400, /*require_tz=*/false)) {
+        cutoff_iso = *shifted;
+    } else {
+        return 0;
+    }
 
     sqlite3* db = conn.raw();
     const char* sql =

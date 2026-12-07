@@ -110,7 +110,7 @@ void PerceptionReconstructor::reconstruct_impl(
         "FROM statements s JOIN episodic_events e "
         "ON e.statement_id=s.id AND e.tenant_id=s.tenant_id "
         "WHERE s.tenant_id=? AND s.modality='occurred' "
-        "ORDER BY starling_ts_key(s.observed_at), s.observed_at, e.seq";
+        "ORDER BY COALESCE(starling_ts_key(s.observed_at), s.observed_at), e.seq";
     std::vector<ScanEvent> events;
     {
         sqlite3_stmt* raw = nullptr;

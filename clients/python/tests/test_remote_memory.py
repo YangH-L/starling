@@ -593,4 +593,23 @@ def test_0042_holder_cutoff_and_resolved_audience_wire_args(svc):
     service.call_results["commitments"] = []
     mem.commitments(use_holder_cutoff=True)
     assert service.bodies("/call")[-1]["args"]["use_holder_cutoff"] is True
+
+    # P3 #1: SharedSourceResult preserves 8-arg positional construction alongside 9-arg.
+    from starling_client.types import SharedSourceResult
+    legacy_res = SharedSourceResult("accepted", ("e1",), ("c1",), 1, 1, 2, 1, "2026-06-20T00:00:00Z")
+    assert legacy_res.resolved_audience == ()
+    full_res = SharedSourceResult("accepted", ("e1",), ("c1",), 1, 1, 2, 1, "2026-06-20T00:00:00Z", ("alice",))
+    assert full_res.resolved_audience == ("alice",)
+
+    # P3 #3: Non-bool cutoff flags ("false") raise TypeError client-side.
+    for fn in (
+        lambda: mem.retain_source_turns("k1", [], ["bob"], advance_holder_cutoff="false"),
+        lambda: mem.resolve_source_units(["a" * 64], use_holder_cutoff="false"),
+        lambda: mem.plan_query("q", use_holder_cutoff="false"),
+        lambda: mem.working_set("alice", use_holder_cutoff="false"),
+        lambda: mem.nested_beliefs("alice", use_holder_cutoff="false"),
+        lambda: mem.commitments(use_holder_cutoff="false"),
+    ):
+        with pytest.raises(TypeError):
+            fn()
     mem.close()

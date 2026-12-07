@@ -71,12 +71,12 @@ class SharedSourceResult:
     outcome: str
     engram_refs: tuple[str, ...] = ()
     unit_content_ids: tuple[str, ...] = ()
-    resolved_audience: tuple[str, ...] = ()
     documents: int = 0
     turns: int = 0
     audience_rows: int = 0
     seq: int = 0
     created_at: str = ""
+    resolved_audience: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

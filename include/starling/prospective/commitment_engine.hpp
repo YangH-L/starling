@@ -25,6 +25,12 @@ std::string active_commitment_at_sql(sqlite3* db,
                                      std::string_view c_alias,
                                      std::string_view as_of_param);
 
+// Shared SQL expression resolving the active deadline of `c_alias` as of `as_of_param`
+// from commitment_transitions when available, falling back to `c_alias.deadline`.
+std::string commitment_deadline_at_sql(sqlite3* db,
+                                         std::string_view c_alias,
+                                         std::string_view as_of_param);
+
 class CommitmentEngine {
 public:
     explicit CommitmentEngine(persistence::SqliteAdapter& a) : adapter_(a) {}

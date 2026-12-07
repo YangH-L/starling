@@ -25,6 +25,7 @@
 #include "starling/extractor/episodic_extractor.hpp"
 #include "starling/governance/tick_load_shedding.hpp"
 #include "starling/governance/write_gate.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/stmt.hpp"
 #include "starling/persistence/timestamp_util.hpp"
 #include "starling/projection/projection_maintainer.hpp"
@@ -56,6 +57,26 @@ RememberOutcome source_missing_outcome(const RememberParams& params) {
     return out;
 }
 
+void validate_remember_params(const RememberParams& params) {
+    if (params.tenant_id.empty() ||
+        persistence::detail::has_disallowed_control_bytes(params.tenant_id)) {
+        throw std::invalid_argument("remember_prepare: tenant_id must be nonempty and valid");
+    }
+    if (params.holder_id.empty() ||
+        params.holder_id.starts_with("__system_tenant__:") ||
+        persistence::detail::has_disallowed_control_bytes(params.holder_id)) {
+        throw std::invalid_argument("remember_prepare: holder_id must be nonempty and valid");
+    }
+    if (persistence::detail::has_disallowed_control_bytes(params.interlocutor)) {
+        throw std::invalid_argument("remember_prepare: interlocutor contains disallowed control bytes");
+    }
+    for (const auto& member : params.audience) {
+        if (persistence::detail::has_disallowed_control_bytes(member)) {
+            throw std::invalid_argument("remember_prepare: audience member contains disallowed control bytes");
+        }
+    }
+}
+
 }  // namespace
 
 std::string engram_source_item_id(std::string_view source_prefix,
@@ -67,6 +88,7 @@ std::string engram_source_item_id(std::string_view source_prefix,
 
 RememberPrepared remember_prepare(persistence::SqliteAdapter& adapter,
                                   const RememberParams& params) {
+    validate_remember_params(params);
     governance::require_write_admission(adapter);   // 门前抛 = 零 DB 写
     evidence::EngramInput engram_input;
     engram_input.tenant_id              = params.tenant_id;
@@ -140,6 +162,7 @@ RememberOutcome remember_commit(persistence::SqliteAdapter& adapter,
                                 const RememberPrepared& prepared,
                                 const extractor::ExtractionLlmResult& llm_result,
                                 const extractor::ValidationPolicy& policy) {
+    validate_remember_params(params);
     RememberOutcome result;
     result.holder_id = params.holder_id;
     result.outcome    = prepared.outcome;
@@ -249,6 +272,7 @@ RememberOutcome remember_commit_all(
         const RememberPrepared& prepared,
         const RememberLlmBundle& extracted,
         const extractor::ValidationPolicy& policy) {
+    validate_remember_params(params);
     RememberOutcome out;
     out.holder_id = params.holder_id;
     out.outcome = prepared.outcome;
@@ -1007,14 +1031,17 @@ ClearTenantOutcome clear_tenant(persistence::SqliteAdapter& adapter,
     {
         persistence::TransactionGuard transaction(conn);
         if (index != nullptr) {
-            persistence::Stmt select_ids(
-                conn.raw(), "SELECT stmt_id FROM statement_vectors WHERE tenant_id=?1");
+            const bool has_zvec_vectors =
+                persistence::detail::table_exists(conn.raw(), "zvec_vectors");
+            const char* id_sql = has_zvec_vectors
+                ? "SELECT stmt_id FROM statement_vectors WHERE tenant_id=?1 "
+                  "UNION SELECT stmt_id FROM zvec_vectors WHERE tenant_id=?1"
+                : "SELECT stmt_id FROM statement_vectors WHERE tenant_id=?1";
+            persistence::Stmt select_ids(conn.raw(), id_sql);
             select_ids.bind(tenant_id);
             while (select_ids.step_row()) {
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                const auto* stmt_id = reinterpret_cast<const char*>(
-                    sqlite3_column_text(select_ids.raw(), 0));
-                if (stmt_id != nullptr) { vector_ids.emplace_back(stmt_id); }
+                const std::string sid = persistence::detail::column_text_exact(select_ids.raw(), 0);
+                if (!sid.empty()) { vector_ids.push_back(sid); }
             }
         }
         for (const auto& step : kSteps) {
@@ -1036,6 +1063,12 @@ ClearTenantOutcome clear_tenant(persistence::SqliteAdapter& adapter,
             } catch (const std::exception&) {
                 ++out.vector_remove_failed;
             }
+        }
+        if (!vector_ids.empty() && persistence::detail::table_exists(conn.raw(), "zvec_vectors")) {
+            persistence::Stmt cleanup_tombstones(
+                conn.raw(), "DELETE FROM zvec_vectors WHERE tenant_id=?1 AND deleted=1");
+            cleanup_tombstones.bind(tenant_id);
+            cleanup_tombstones.step_done();
         }
     }
     return out;

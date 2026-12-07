@@ -471,6 +471,7 @@ enum class LeftBrainSort : std::uint8_t {
     kEventKey,
     kEngramClause,
     kPresence,
+    kHolderCutoff,
 };
 
 Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant,
@@ -489,6 +490,7 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
         std::string clause_id;
         std::string cognizer_id;
         std::string observed_at;
+        std::string holder_id;
         const int columns = sqlite3_column_count(stmt.raw());
         for (int col = 0; col < columns; ++col) {
             const char* raw_name = sqlite3_column_name(stmt.raw(), col);
@@ -501,6 +503,8 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
                 cognizer_id = column_text(stmt.raw(), col);
             } else if (name == "observed_at") {
                 observed_at = column_text(stmt.raw(), col);
+            } else if (name == "holder_id") {
+                holder_id = column_text(stmt.raw(), col);
             }
             if (in_set(excluded_columns(), name)) {
                 continue;
@@ -516,6 +520,19 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
                     value.get<std::int64_t>() == 1) {
                     continue;
                 }
+                if (name == "request_sha256" && value.is_string() &&
+                    value.get_ref<const std::string&>().empty()) {
+                    continue;
+                }
+            }
+            if (table == "cognizer_presence_log" && name == "witness_provenance" &&
+                value.is_string() &&
+                (value.get_ref<const std::string&>() == "legacy" ||
+                 value.get_ref<const std::string&>() == "authoritative")) {
+                continue;
+            }
+            if (table == "source_unit_meta" && name == "content_id") {
+                continue;
             }
             if ((name == "engram_ref" || name == "engram_id") && value.is_string()) {
                 engram_ref_hash = refs.ref_for(value.get_ref<const std::string&>());
@@ -537,6 +554,9 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
             case LeftBrainSort::kPresence:
                 keys = {std::move(cognizer_id), std::move(engram_ref_hash),
                         std::move(observed_at)};
+                break;
+            case LeftBrainSort::kHolderCutoff:
+                keys = {std::move(holder_id), {}, {}};
                 break;
         }
         append(rows, std::move(keys), std::move(entry));
@@ -651,11 +671,12 @@ std::string digest(persistence::Connection& conn, std::string_view tenant) {
         }
     }
 
-    // ⑤ 兼容门控: 仅当 shared_source_events 与 source_unit_meta 均为空时维持 3 键格式,
-    // 保证全部 per_holder / 历史世界摘要逐字节零变化(不以 cognizer_presence_log 门控)。
+    // ⑤ 兼容门控: 仅当 shared_source_events、source_unit_meta 与 holder_read_cutoffs 均为空时
+    // 维持 3 键格式, 保证全部 per_holder / 历史世界摘要逐字节零变化(不以 cognizer_presence_log 门控)。
     const bool has_shared_events = has_tenant_rows(conn, "shared_source_events", tenant);
     const bool has_source_units = has_tenant_rows(conn, "source_unit_meta", tenant);
-    if (!has_shared_events && !has_source_units) {
+    const bool has_cutoffs = has_tenant_rows(conn, "holder_read_cutoffs", tenant);
+    if (!has_shared_events && !has_source_units && !has_cutoffs) {
         const Json library = {
             {"events", finish(event_rows)},
             {"statements", finish(statement_rows)},
@@ -664,7 +685,7 @@ std::string digest(persistence::Connection& conn, std::string_view tenant) {
         return crypto::sha256_hex(library.dump());
     }
 
-    const Json library = {
+    Json library = {
         {"events", finish(event_rows)},
         {"shared_source_events",
          read_left_brain_rows(conn, tenant, "shared_source_events",
@@ -691,6 +712,12 @@ std::string digest(persistence::Connection& conn, std::string_view tenant) {
         {"statements", finish(statement_rows)},
         {"statement_vectors", finish(vector_rows)},
     };
+    if (has_cutoffs) {
+        set_field(library, "holder_read_cutoffs",
+                  read_left_brain_rows(conn, tenant, "holder_read_cutoffs",
+                                       "SELECT * FROM holder_read_cutoffs WHERE tenant_id=?1",
+                                       LeftBrainSort::kHolderCutoff, refs));
+    }
     return crypto::sha256_hex(library.dump());
 }
 

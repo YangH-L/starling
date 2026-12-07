@@ -2,6 +2,7 @@
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/prospective/commitment_engine.hpp"
 #include "starling/tom/mentalizing.hpp"
 
 #include <gtest/gtest.h>
@@ -9,6 +10,7 @@
 
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -468,6 +470,41 @@ TEST(MentalizingVisible, MaxUnwrapRedactsTargetUuidAtDepthOneAndSupportsHolderCu
     EXPECT_EQ(who_committed_visible(
         *adapter, frontier, "alice", "cutoff", kTenant, "2026-06-12T00:00:00Z",
         true, /*use_holder_cutoff=*/true).size(), 1u);
+}
+
+TEST(MentalizingVisible, HistoricalDeadlineTransitionsAndMalformedAsOfThrowRegardlessOfCutoff) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    seed_commitment(conn, "c-dl", "alice", "ship deadline audit", "[]",
+                    "consolidated", "approved", "NULL", "NULL", "ACTIVE", "2026-06-10T00:00:00Z");
+    conn.exec("DELETE FROM commitments WHERE stmt_id='c-dl'");
+    prospective::CommitmentEngine ce(*adapter);
+    ce.create_from_statement(conn, "c-dl", kTenant, "2026-06-10T00:00:00Z", "2026-06-10T09:00:00Z");
+    ce.on_deadline_expired(conn, "c-dl", kTenant, "2026-06-11T00:00:00Z");
+    ce.create_from_statement(conn, "c-dl", kTenant, "2026-06-25T00:00:00Z", "2026-06-12T00:00:00Z");
+
+    const auto at_d1 = who_committed_visible(
+        *adapter, frontier, "alice", "deadline audit", kTenant, "2026-06-10T12:00:00Z");
+    ASSERT_EQ(at_d1.size(), 1u);
+    EXPECT_EQ(at_d1[0].deadline, "2026-06-10T00:00:00Z");
+
+    const auto at_d3 = who_committed_visible(
+        *adapter, frontier, "alice", "deadline audit", kTenant, "2026-06-13T00:00:00Z");
+    ASSERT_EQ(at_d3.size(), 1u);
+    EXPECT_EQ(at_d3[0].deadline, "2026-06-25T00:00:00Z");
+
+    // P2 #19: Malformed as_of throws std::invalid_argument even when use_holder_cutoff=true.
+    conn.exec("INSERT INTO holder_read_cutoffs(tenant_id,holder_id,cutoff_ts) "
+              "VALUES('t1','alice','2026-06-30T00:00:00Z')");
+    for (bool use_cutoff : {false, true}) {
+        EXPECT_THROW((void)what_does_X_think_Y_believes(
+                         *adapter, "alice", "bob", kTenant, "not-a-time", 4, false, use_cutoff),
+                     std::invalid_argument);
+        EXPECT_THROW((void)who_committed_visible(
+                         *adapter, frontier, "alice", "", kTenant, "not-a-time", true, use_cutoff),
+                     std::invalid_argument);
+    }
 }
 
 }  // namespace starling::tom::mentalizing

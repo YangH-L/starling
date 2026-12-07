@@ -2,6 +2,7 @@
 // 仅 STARLING_VECTOR_ZVEC=ON 编译/链接(见 tests/cpp/CMakeLists.txt)。验证 zvec
 // 后端的 insert/search_topk/remove 与 SQLite 后端 scope 过滤 + 召回一致。
 #include "starling/vector/zvec_vector_index.hpp"
+#include "starling/memory/memory_ops.hpp"
 #include "starling/vector/vector_index.hpp"
 
 #include "starling/persistence/migration_runner.hpp"
@@ -391,5 +392,68 @@ TEST(ZvecVectorIndex, LowCapFallbackFindsValidRowBeyondCapAndSupportsRemove) {
     zvp.reset();
     std::filesystem::remove_all(coll);
 }
+
+TEST(ZvecVectorIndex, LowCapFallbackUnionsStatementVectorsSuppressesTombstonesAndClearTenantCleansAll) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    const std::string coll = temp_coll("union_clear");
+    std::filesystem::remove_all(coll);
+    auto zvp = std::make_unique<ZvecVectorIndex>(coll, 4);
+    zvp->set_max_fetch_k_for_test(4);
+
+    const std::vector<float> exact{1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> sv_vec{0.9f, 0.1f, 0.0f, 0.0f};
+    const std::vector<float> zv_vec{0.6f, 0.8f, 0.0f, 0.0f};
+    for (int i = 0; i < 6; ++i) {
+        const std::string id = "tom-u-" + std::to_string(i);
+        seed_stmt(conn, id.c_str(), "alice", "consolidated");
+        ASSERT_EQ(sqlite3_exec(conn.raw(),
+            ("UPDATE statements SET provenance='tom_inferred', object_kind='statement' "
+             "WHERE id='" + id + "'").c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+        zvp->insert(conn, id, "default", exact);
+    }
+
+    // Legacy row only in statement_vectors (with non-zero score) + removed tombstone row also in statement_vectors.
+    SqliteBlobVectorIndex blob_idx;
+    seed_stmt(conn, "sv-legacy", "alice", "consolidated");
+    blob_idx.insert(conn, "sv-legacy", "default", sv_vec);
+
+    seed_stmt(conn, "sv-tombstoned", "alice", "consolidated");
+    blob_idx.insert(conn, "sv-tombstoned", "default", exact);
+    zvp->insert(conn, "sv-tombstoned", "default", exact);
+    zvp->remove(conn, "sv-tombstoned", "default");
+
+    seed_stmt(conn, "zv-only", "alice", "consolidated");
+    zvp->insert(conn, "zv-only", "default", zv_vec);
+
+    SearchScope scope;
+    scope.tenant_id = "default";
+    scope.holder_id = "alice";
+    scope.visible_only = true;
+    scope.exclude_tom_inferred = true;
+    scope.exclude_statement_objects = true;
+
+    const auto hits = zvp->search_topk(conn, exact, 5, scope);
+    const auto ids = id_set(hits);
+    EXPECT_TRUE(ids.contains("sv-legacy"));
+    EXPECT_TRUE(ids.contains("zv-only"));
+    EXPECT_FALSE(ids.contains("sv-tombstoned")) << "deleted=1 tombstone must suppress statement_vectors fallback";
+
+    // clear_tenant removes UNION of statement_vectors + zvec_vectors and leaves ZERO rows (including tombstones!) in zvec_vectors.
+    const auto outcome = memoryops::clear_tenant(*a, "default", zvp.get());
+    EXPECT_GE(outcome.vectors_removed, 7);
+    sqlite3_stmt* cnt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(
+        conn.raw(), "SELECT COUNT(*) FROM zvec_vectors WHERE tenant_id='default'", -1, &cnt, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(cnt), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_column_int(cnt, 0), 0);
+    sqlite3_finalize(cnt);
+    EXPECT_TRUE(zvp->search_topk(conn, exact, 5, scope).empty());
+
+    zvp.reset();
+    std::filesystem::remove_all(coll);
+}
+
+}  // namespace starling::vector
 
 }  // namespace starling::vector

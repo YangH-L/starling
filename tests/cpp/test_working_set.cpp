@@ -4,6 +4,7 @@
 
 #include "starling/hippocampus/working_set.hpp"
 
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/embedding/embedding_adapter.hpp"
 #include "starling/neocortex/common_ground_container.hpp"
 #include "starling/neocortex/persona_container.hpp"
@@ -523,6 +524,62 @@ TEST(WorkingSet, NegativeCommitmentTransitionsGroundingActsIncludeVolatileAndHol
     EXPECT_EQ(build_working_set(*adapter, retriever, p).render().find("volatile_espresso"), std::string::npos);
     p.include_volatile = true;
     EXPECT_NE(build_working_set(*adapter, retriever, p).render().find("volatile_espresso"), std::string::npos);
+}
+
+TEST(WorkingSet, NonStrictFiltersMaterializedCgAndStrictIgnoresFutureRepairAndMissingContainer) {
+    auto adapter = persistence::SqliteAdapter::open(":memory:");
+    persistence::MigrationRunner(adapter->connection().raw()).migrate_to_latest();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    embedding::StubEmbeddingAdapter embedder(8);
+    vector::SqliteBlobVectorIndex index;
+    retrieval::SemanticRetriever retriever(*adapter, embedder, index);
+
+    conn.exec(
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-ws-cg','default','user_provided','store','standard','public','ws-cg','facade','1','1',0,'[]',1,'hwscg','keep','2026-06-01T00:00:00Z');"
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "salience,affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,"
+        "audience_authoritative,consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+        "('s-ws-leg','default','alice','first_person','cognizer','port','opens','str','legacy_dock','h1','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.8,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('s-ws-nt','default','alice','first_person','cognizer','port','closes','str','stale_cg_secret','h2','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.8,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[{\"engram_ref\":\"eng-ws-cg\"}]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+        "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,grounded_at,created_at,updated_at) VALUES"
+        "('cg-ws-leg','default','s-ws-leg','suspected_diverge','[\"alice\",\"bob\"]','2026-06-01T00:00:00Z','2026-06-01T00:00:00Z','2026-06-05T00:00:00Z'),"
+        "('cg-ws-nt','default','s-ws-nt','grounded','[\"alice\",\"bob\"]','2026-06-01T00:00:00Z','2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+        "INSERT INTO grounding_acts(id,tenant_id,common_ground_id,statement_id,act,actor_cognizer_id,occurred_at) VALUES"
+        "('ga-ws-fut','default','cg-ws-leg','s-ws-leg','repair','bob','2026-06-05T00:00:00Z');");
+
+    // Strict historical mode at day 3 ignores day-5 repair act!
+    WorkingSetParams strict_p;
+    strict_p.tenant_id = "default";
+    strict_p.agent_id = "bob";
+    strict_p.interlocutor = "alice";
+    strict_p.goal = "port";
+    strict_p.as_of = "2026-06-03T00:00:00Z";
+    strict_p.strict_holder_scope = true;
+    EXPECT_NE(build_working_set(*adapter, retriever, strict_p).render().find("legacy_dock"), std::string::npos);
+
+    // Non-strict mode: missing container for unknown::alice must NOT throw;
+    // materialized container must filter explicit_not_told entries without needing rebuild!
+    WorkingSetParams missing_p = strict_p;
+    missing_p.strict_holder_scope = false;
+    missing_p.agent_id = "none";
+    missing_p.interlocutor = "none";
+    EXPECT_NO_THROW((void)build_working_set(*adapter, retriever, missing_p));
+
+    neocortex::CommonGroundContainer cg(*adapter);
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+    frontier.record_explicit_negation("default", "bob", "s-ws-nt", "eng-ws-cg", "2026-06-03T00:00:00Z", conn);
+
+    WorkingSetParams non_strict_p = strict_p;
+    non_strict_p.strict_holder_scope = false;
+    non_strict_p.as_of = "2026-06-03T00:00:00Z";
+    const std::string rendered = build_working_set(*adapter, retriever, non_strict_p).render();
+    EXPECT_EQ(rendered.find("stale_cg_secret"), std::string::npos) << rendered;
 }
 
 }  // namespace starling::hippocampus

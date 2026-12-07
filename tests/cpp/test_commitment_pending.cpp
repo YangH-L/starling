@@ -87,3 +87,43 @@ TEST(CommitmentPending, NegativePolarityAndFiredAtAndTransitionHistory) {
 
     EXPECT_TRUE(ce.pending(conn, "default", "alice", "bob", "2026-06-06T00:00:00Z").empty());
 }
+
+TEST(CommitmentPending, ReactivationHistoricalDeadlineAndPre42NullFiredNonTimeTrigger) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    seed_commit_stmt(db, "c-react", "ship release");
+    seed_commit_stmt(db, "c-nontime", "wait on event");
+    CommitmentEngine ce(*adapter);
+
+    // P2 #6: Day 1 create(d1) -> Day 3 break -> Day 4 re-create(d2) -> Day 5 active with d2;
+    // historical deadline queries see d1 on Day 2 and d2 on Day 4+.
+    ce.create_from_statement(conn, "c-react", "default", "2026-06-10T00:00:00Z", "2026-06-01T00:00:00Z");
+    ce.on_deadline_expired(conn, "c-react", "default", "2026-06-03T00:00:00Z");
+    EXPECT_TRUE(ce.pending(conn, "default", "alice", "bob", "2026-06-03T12:00:00Z").empty());
+
+    ce.create_from_statement(conn, "c-react", "default", "2026-06-20T00:00:00Z", "2026-06-04T00:00:00Z");
+    const auto d2 = ce.pending(conn, "default", "alice", "bob", "2026-06-02T00:00:00Z");
+    ASSERT_EQ(d2.size(), 1u);
+    EXPECT_EQ(d2[0].deadline, "2026-06-10T00:00:00Z");
+    const auto d5 = ce.pending(conn, "default", "alice", "bob", "2026-06-05T00:00:00Z");
+    ASSERT_EQ(d5.size(), 1u);
+    EXPECT_EQ(d5[0].state, "ACTIVE");
+    EXPECT_EQ(d5[0].deadline, "2026-06-20T00:00:00Z");
+
+    // P2 #7: Pre-42 fired non-time trigger with fired_at IS NULL must NOT backdate to created_at on pending(as_of).
+    ce.create_from_statement(conn, "c-nontime", "default", "2026-06-25T00:00:00Z", "2026-06-01T00:00:00Z");
+    sqlite3_exec(db,
+        "INSERT INTO commitment_triggers(id,commitment_stmt_id,tenant_id,kind,spec_json,status,fired_at,created_at) "
+        "VALUES('tr-pre42-event','c-nontime','default','event','{}','fired',NULL,'2026-06-01T00:00:00Z')",
+        nullptr, nullptr, nullptr);
+    const auto rows = ce.pending(conn, "default", "alice", "bob", "2026-06-05T00:00:00Z");
+    bool saw_nontime = false;
+    for (const auto& r : rows) {
+        if (r.stmt_id == "c-nontime") {
+            saw_nontime = true;
+            EXPECT_FALSE(r.fired);
+        }
+    }
+    EXPECT_TRUE(saw_nontime);
+}
