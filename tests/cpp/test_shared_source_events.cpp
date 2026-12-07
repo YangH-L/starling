@@ -252,11 +252,11 @@ TEST(SharedSourceEvents, V4ObserverOnlyRoundTrip) {
                  std::runtime_error);
     EXPECT_THROW((void)retain_shared_source_event(*adapter, kTenant, "v3-reject-empty", {"bob"},
                                                   narrator_turn.dump(), "", kEpoch, false),
-                 std::runtime_error);
+                 std::invalid_argument);
     EXPECT_THROW((void)retain_shared_source_event(*adapter, kTenant, "v3-reject-outside",
                                                   {"alice", "bob"}, bystander_turn.dump(), "",
                                                   kEpoch, false),
-                 std::runtime_error);
+                 std::invalid_argument);
 
     // v4 observer-only allows both and round-trips through claim_source_units.
     const std::string v4_payload =

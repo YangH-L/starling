@@ -149,7 +149,8 @@ def build_commands_router(require_token) -> APIRouter:
                     detail="invalid_intent")
             payload = await to_thread.run_sync(partial(
                 eng.plan_query, body.query, intent=body.intent,
-                target=body.target, k=body.k))
+                target=body.target, k=body.k,
+                include_volatile=False, strict=False))
             await _broadcast(request, "recall", {"n": len(payload["results"])})
             return payload
         hits = await to_thread.run_sync(partial(
@@ -192,7 +193,7 @@ def build_commands_router(require_token) -> APIRouter:
                           eng=Depends(_engine)):
         return await to_thread.run_sync(partial(
             eng.working_set, interlocutor, goal=goal, token_budget=token_budget,
-            holder=holder))
+            holder=holder, include_volatile=False, strict_holder_scope=False))
 
     @router.post("/forget")
     async def forget(body: ForgetBody, request: Request, eng=Depends(_writable_engine)):

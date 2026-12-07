@@ -171,3 +171,48 @@ def test_recall_perspective_case_insensitive(client):
         "/api/recall", json={"query": "auth", "k": 5, "perspective": "FIRST_PERSON"}
     ).json()["results"]
     assert any(h["subject"] == "Bob" for h in hits)
+
+
+def test_recall_with_intent_degrades_gracefully_without_500(tmp_path, monkeypatch):
+    """R77: dashboard POST /api/recall (intent path) uses strict=False, include_volatile=False
+    so an unavailable query embedder degrades in the receipt instead of raising HTTP 500."""
+    import starling
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    cfg, eng = _engine_with_llm(str(tmp_path / "degraded.db"))
+    eng._core.set_embedder(starling.make_openai_embedder(
+        model="stub", dim=8, timeout_ms=10, base_url="unsupported-starling-test://invalid"))
+    c = TestClient(create_app(cfg, engine=eng))
+    r = c.post("/api/recall", json={"query": "auth", "intent": "FACT_LOOKUP", "k": 5})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["results"] == []
+    assert any(d["path"] == "semantic_index" for d in body["receipt"]["degraded_paths"])
+
+
+def test_working_set_preserves_pre_m5_dashboard_route_defaults(tmp_path):
+    """R77: dashboard GET /api/working_set passes include_volatile=False,
+    strict_holder_scope=False rather than M5 strict/volatile defaults."""
+    cfg = DashboardConfig(db_path=str(tmp_path / "ws_r77.db"), token="")
+    eng = DashboardEngine(cfg)
+    fake = _core.FakeLLMAdapter()
+    fake.set_default_response(
+        '[{"holder":"self","holder_perspective":"FIRST_PERSON",'
+        '"subject":"Alice","predicate":"prefers","object":"espresso",'
+        '"modality":"BELIEVES","polarity":"POS","nesting_depth":0}]',
+        True, "")
+    eng.llm = fake
+    eng.remember("Alice prefers espresso", interlocutor="Alice")
+    eng.embed_pending("2026-06-01T00:01:00Z")  # stays volatile (no tick consolidation)
+
+    # Engine direct defaults surface volatile + strict interlocutor block (## About Alice).
+    direct = eng.working_set("Alice", holder="self", goal="Alice prefers espresso")
+    assert "## About Alice" in direct["render"]
+    assert "espresso" in direct["render"]
+
+    # Dashboard route preserves pre-M5 behavior (include_volatile=False, strict_holder_scope=False).
+    c = TestClient(create_app(cfg, engine=eng))
+    r = c.get("/api/working_set", params={"interlocutor": "Alice", "goal": "Alice prefers espresso"})
+    assert r.status_code == 200
+    route_render = r.json()["render"]
+    assert "## About Alice" not in route_render
+    assert "espresso" not in route_render

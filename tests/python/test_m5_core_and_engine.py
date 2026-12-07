@@ -139,7 +139,7 @@ def test_engine_shared_source_without_extraction(tmp_path, monkeypatch):
         ]
         with pytest.raises(ValueError, match="allowed_holders"):
             eng.retain_source_turns("obs-scope", turns, ["alice"], allow_observer_only=False)
-        with pytest.raises(RuntimeError, match="speaker must be listed in audience"):
+        with pytest.raises(ValueError, match="speaker must be listed in audience"):
             eng.retain_source_turns("obs-bad", obs_turns, ["alice"], allow_observer_only=False)
         obs_ok = eng.retain_source_turns("obs-ok", obs_turns, ["alice"], allow_observer_only=True)
         assert obs_ok["outcome"] == "accepted"

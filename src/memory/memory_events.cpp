@@ -848,8 +848,14 @@ SharedSourceEventOutcome retain_shared_source_event(
     }
 
     // Validates strict v3/v4 contract (including speaker rules) before comparing or writing.
-    (void)extractor::claim_source_turn_payload(
-        canonical_turns.dump(), /*preserve_invalid_time=*/false, allow_observer_only);
+    // Re-wrap ContractError (runtime_error) as invalid_argument so every retain_shared_source_event
+    // input/contract rejection surfaces consistently as ValueError in Python.
+    try {
+        (void)extractor::claim_source_turn_payload(
+            canonical_turns.dump(), /*preserve_invalid_time=*/false, allow_observer_only);
+    } catch (const std::runtime_error& err) {
+        throw std::invalid_argument(err.what());
+    }
 
     const nlohmann::json sha_doc = {
         {"allow_observer_only", allow_observer_only},
