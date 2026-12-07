@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,6 +28,21 @@ namespace starling::persistence {
 // timestamp is empty or unparseable.
 [[nodiscard]] std::optional<int> try_compare_timestamps(std::string_view lhs,
                                                         std::string_view rhs);
+
+// Normalizes an ISO-8601 timestamp to UTC and shifts it by delta_seconds
+// while preserving full 9-digit subsecond precision (trimmed canonically).
+[[nodiscard]] std::optional<std::string> shift_utc_timestamp(std::string_view raw,
+                                                             std::int64_t delta_seconds,
+                                                             bool require_tz = false);
+
+// Resolves effective as_of cutoff for (tenant_id, holder_id): when
+// use_holder_cutoff is true and holder_read_cutoffs has a row for the holder,
+// returns max(defaulted_as_of, cutoff_ts) under exact starling_ts_key order.
+[[nodiscard]] std::string apply_holder_read_cutoff(sqlite3* db,
+                                                   std::string_view tenant_id,
+                                                   std::string_view holder_id,
+                                                   std::string_view as_of_iso8601,
+                                                   bool use_holder_cutoff);
 
 // Registers Starling deterministic SQLite scalar functions (starling_ts_key)
 // on an open sqlite3 handle. Safe to call repeatedly.

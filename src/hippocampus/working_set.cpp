@@ -19,51 +19,14 @@
 #include "starling/prospective/commitment_engine.hpp"
 #include "starling/retrieval/context_pack.hpp"
 #include "starling/schema/common_ground_scope.hpp"
+#include "starling/tom/common_ground.hpp"
+
+#include <unordered_map>
+#include <unordered_set>
 
 namespace starling::hippocampus {
 
 namespace {
-
-bool any_evidence_erased(sqlite3* db,
-                         std::string_view tenant_id,
-                         std::string_view evidence_json) {
-    if (evidence_json.empty()) return false;
-    const auto refs = nlohmann::json::parse(evidence_json, nullptr, false);
-    if (!refs.is_array()) return false;
-    sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(
-            db,
-            "SELECT 1 FROM engrams WHERE tenant_id = ?1 AND id = ?2 AND erased_at IS NOT NULL LIMIT 1",
-            -1, &raw, nullptr) != SQLITE_OK) {
-        return false;
-    }
-    persistence::StmtHandle h(raw);
-    for (const auto& item : refs) {
-        if (!item.is_object()) continue;
-        std::string engram_id;
-        if (const auto it = item.find("engram_ref"); it != item.end() && it->is_string()) {
-            engram_id = it->get_ref<const std::string&>();
-        } else if (const auto it2 = item.find("engram_id"); it2 != item.end() && it2->is_string()) {
-            engram_id = it2->get_ref<const std::string&>();
-        }
-        if (engram_id.empty()) continue;
-        sqlite3_reset(h.get());
-        sqlite3_clear_bindings(h.get());
-        persistence::detail::bind_sv(h.get(), 1, tenant_id);
-        persistence::detail::bind_sv(h.get(), 2, engram_id);
-        if (sqlite3_step(h.get()) == SQLITE_ROW) return true;
-    }
-    return false;
-}
-
-bool json_array_contains(const std::string& json_arr, std::string_view target) {
-    const auto parsed = nlohmann::json::parse(json_arr, nullptr, false);
-    if (!parsed.is_array()) return false;
-    for (const auto& item : parsed) {
-        if (item.is_string() && item.get_ref<const std::string&>() == target) return true;
-    }
-    return false;
-}
 
 // UTF-8 码点工具:估算与截断都按码点(与原 Python 实现的 len()/切片语义
 // 对齐),截断绝不切断多字节序列。
@@ -155,7 +118,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
     std::map<std::string, std::string> sections;
     std::string effective_as_of;
     if (!p.as_of.empty()) {
-        const auto norm = extractor::normalize_explicit_utc_time(p.as_of);
+        const auto norm = persistence::normalize_utc_timestamp(p.as_of, /*require_tz=*/true);
         if (!norm) {
             throw std::invalid_argument("build_working_set: invalid as_of timestamp");
         }
@@ -163,6 +126,8 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
     } else {
         effective_as_of = persistence::detail::iso8601_utc(std::chrono::system_clock::now());
     }
+    effective_as_of = persistence::apply_holder_read_cutoff(
+        adapter.connection().raw(), p.tenant_id, p.agent_id, effective_as_of, p.use_holder_cutoff);
 
     // persona: strict_holder_scope skips cross-holder PersonaContainer and
     // builds an interlocutor profile strictly from holder_id=p.agent_id rows.
@@ -176,6 +141,7 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                 "SELECT predicate, object_value, polarity FROM statements "
                 "WHERE tenant_id = ?1 AND holder_id = ?2 AND subject_id = ?3 "
                 "  AND object_kind <> 'statement' "
+                "  AND LOWER(modality) <> 'commits' "
                 "  AND provenance <> 'tom_inferred' ") +
                 state_clause +
                 "  AND review_status = 'approved' "
@@ -235,11 +201,158 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                 {p.agent_id, p.interlocutor});
             if (p.strict_holder_scope) {
                 sqlite3* db = adapter.connection().raw();
-                std::string content_json;
-                {
+                std::vector<std::string> canonical_parties{p.agent_id, p.interlocutor};
+                std::sort(canonical_parties.begin(), canonical_parties.end());
+
+                // P2 #6: Reconstruct common_ground membership at effective_as_of from
+                // grounding_acts (falling back to common_ground timestamps if no acts exist,
+                // or containers fallback only when no common_ground rows exist for this pair).
+                std::vector<std::string> candidate_stmt_ids;
+                bool has_pair_cg_rows = false;
+                if (persistence::detail::table_exists(db, "common_ground")) {
+                    const char* cg_rows_sql =
+                        "SELECT id, statement_id, status, parties_json, "
+                        "       COALESCE(created_at,''), COALESCE(grounded_at,''), "
+                        "       COALESCE(expired_at,''), COALESCE(superseded_by,''), "
+                        "       COALESCE(updated_at,'') "
+                        "FROM common_ground WHERE tenant_id = ?1";
+                    sqlite3_stmt* cg_raw = nullptr;
+                    if (sqlite3_prepare_v2(db, cg_rows_sql, -1, &cg_raw, nullptr) != SQLITE_OK) {
+                        throw persistence::detail::make_sqlite_error(
+                            db, "build_working_set: strict common_ground prepare");
+                    }
+                    persistence::StmtHandle cg_h(cg_raw);
+                    persistence::detail::bind_sv(cg_h.get(), 1, p.tenant_id);
+
+                    const bool has_acts_table =
+                        persistence::detail::table_exists(db, "grounding_acts");
+                    sqlite3_stmt* acts_raw = nullptr;
+                    std::optional<persistence::StmtHandle> acts_h;
+                    sqlite3_stmt* any_acts_raw = nullptr;
+                    std::optional<persistence::StmtHandle> any_acts_h;
+                    if (has_acts_table) {
+                        if (sqlite3_prepare_v2(
+                                db,
+                                "SELECT act FROM grounding_acts "
+                                "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
+                                "  AND starling_ts_key(?3) IS NOT NULL "
+                                "  AND starling_ts_key(occurred_at) IS NOT NULL "
+                                "  AND starling_ts_key(occurred_at) <= starling_ts_key(?3) "
+                                "ORDER BY starling_ts_key(occurred_at) ASC, rowid ASC",
+                                -1, &acts_raw, nullptr) != SQLITE_OK) {
+                            throw persistence::detail::make_sqlite_error(
+                                db, "build_working_set: strict grounding_acts prepare");
+                        }
+                        acts_h.emplace(acts_raw);
+                        if (sqlite3_prepare_v2(
+                                db,
+                                "SELECT 1 FROM grounding_acts "
+                                "WHERE tenant_id = ?1 AND common_ground_id = ?2 LIMIT 1",
+                                -1, &any_acts_raw, nullptr) != SQLITE_OK) {
+                            throw persistence::detail::make_sqlite_error(
+                                db, "build_working_set: strict grounding_acts exists prepare");
+                        }
+                        any_acts_h.emplace(any_acts_raw);
+                    }
+
+                    auto ts_le = [&](std::string_view ts) -> bool {
+                        if (ts.empty()) return true;
+                        const auto cmp = persistence::try_compare_timestamps(ts, effective_as_of);
+                        return cmp.has_value() && *cmp <= 0;
+                    };
+                    auto ts_gt = [&](std::string_view ts) -> bool {
+                        if (ts.empty()) return true;
+                        const auto cmp = persistence::try_compare_timestamps(ts, effective_as_of);
+                        return cmp.has_value() && *cmp > 0;
+                    };
+
+                    while (sqlite3_step(cg_h.get()) == SQLITE_ROW) {
+                        const auto col_s = [&](int idx) {
+                            return persistence::detail::column_text_exact(cg_h.get(), idx);
+                        };
+                        const auto parsed_parties =
+                            schema::parse_common_ground_parties_json(col_s(3));
+                        if (!parsed_parties || *parsed_parties != canonical_parties) {
+                            continue;
+                        }
+                        has_pair_cg_rows = true;
+                        const std::string cg_id = col_s(0);
+                        const std::string stmt_id = col_s(1);
+                        const std::string cur_status = col_s(2);
+                        const std::string created_at = col_s(4);
+                        const std::string grounded_at = col_s(5);
+                        const std::string expired_at = col_s(6);
+                        const std::string superseded_by = col_s(7);
+                        const std::string updated_at = col_s(8);
+
+                        bool grounded_then = false;
+                        if (has_acts_table && acts_h.has_value() && any_acts_h.has_value()) {
+                            sqlite3_reset(acts_h->get());
+                            sqlite3_clear_bindings(acts_h->get());
+                            persistence::detail::bind_sv(acts_h->get(), 1, p.tenant_id);
+                            persistence::detail::bind_sv(acts_h->get(), 2, cg_id);
+                            persistence::detail::bind_sv(acts_h->get(), 3, effective_as_of);
+                            bool saw_act = false;
+                            std::string hist_status;
+                            bool hist_superseded = false;
+                            while (sqlite3_step(acts_h->get()) == SQLITE_ROW) {
+                                saw_act = true;
+                                const std::string act =
+                                    persistence::detail::column_text_exact(acts_h->get(), 0);
+                                if (act == "assert") {
+                                    hist_status = "asserted_unack";
+                                } else if (act == "acknowledge") {
+                                    hist_status = "grounded";
+                                } else if (act == "repair" || act == "unground") {
+                                    hist_status = "suspected_diverge";
+                                } else if (act == "withdraw") {
+                                    hist_status = "recanted";
+                                } else if (act == "expire") {
+                                    hist_status = "expired";
+                                } else if (act == "supersede") {
+                                    hist_superseded = true;
+                                }
+                            }
+                            if (saw_act) {
+                                grounded_then = (hist_status == "grounded" && !hist_superseded);
+                            } else {
+                                sqlite3_reset(any_acts_h->get());
+                                sqlite3_clear_bindings(any_acts_h->get());
+                                persistence::detail::bind_sv(any_acts_h->get(), 1, p.tenant_id);
+                                persistence::detail::bind_sv(any_acts_h->get(), 2, cg_id);
+                                const bool any_acts =
+                                    (sqlite3_step(any_acts_h->get()) == SQLITE_ROW);
+                                if (!any_acts) {
+                                    grounded_then = (cur_status == "grounded") &&
+                                                    ts_le(created_at) &&
+                                                    ts_le(grounded_at) &&
+                                                    ts_gt(expired_at) &&
+                                                    (superseded_by.empty() || ts_gt(updated_at));
+                                }
+                            }
+                        } else {
+                            grounded_then = (cur_status == "grounded") &&
+                                            ts_le(created_at) &&
+                                            ts_le(grounded_at) &&
+                                            ts_gt(expired_at) &&
+                                            (superseded_by.empty() || ts_gt(updated_at));
+                        }
+                        if (grounded_then && !stmt_id.empty()) {
+                            candidate_stmt_ids.push_back(stmt_id);
+                        }
+                    }
+                }
+
+                if (!has_pair_cg_rows) {
+                    std::string content_json;
                     const char* cg_sql =
                         "SELECT content_json FROM containers "
-                        "WHERE tenant_id = ?1 AND holder_id = ?2 AND kind = 'common_ground' LIMIT 1";
+                        "WHERE tenant_id = ?1 AND holder_id = ?2 AND kind = 'common_ground' "
+                        "  AND (created_at IS NULL OR created_at = '' "
+                        "       OR (starling_ts_key(?3) IS NOT NULL "
+                        "           AND starling_ts_key(created_at) IS NOT NULL "
+                        "           AND starling_ts_key(created_at) <= starling_ts_key(?3))) "
+                        "LIMIT 1";
                     sqlite3_stmt* raw = nullptr;
                     if (sqlite3_prepare_v2(db, cg_sql, -1, &raw, nullptr) != SQLITE_OK) {
                         throw persistence::detail::make_sqlite_error(
@@ -248,64 +361,57 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                     persistence::StmtHandle h(raw);
                     persistence::detail::bind_sv(h.get(), 1, p.tenant_id);
                     persistence::detail::bind_sv(h.get(), 2, ref);
+                    persistence::detail::bind_sv(h.get(), 3, effective_as_of);
                     if (sqlite3_step(h.get()) == SQLITE_ROW) {
-                        const auto* txt = reinterpret_cast<const char*>(
-                            sqlite3_column_text(h.get(), 0));
-                        content_json = txt != nullptr ? txt : "";
+                        content_json = persistence::detail::column_text_exact(h.get(), 0);
+                    }
+                    if (!content_json.empty()) {
+                        const auto j = nlohmann::json::parse(content_json, nullptr, false);
+                        if (j.is_object() && j.contains("grounded") && j["grounded"].is_array()) {
+                            for (const auto& entry : j["grounded"]) {
+                                if (entry.is_string() &&
+                                    !entry.get_ref<const std::string&>().empty()) {
+                                    candidate_stmt_ids.push_back(entry.get<std::string>());
+                                }
+                            }
+                        }
                     }
                 }
-                if (!content_json.empty()) {
-                    const auto j = nlohmann::json::parse(content_json, nullptr, false);
-                    if (j.is_object() && j.contains("grounded") && j["grounded"].is_array()) {
-                        const char* st_sql =
-                            "SELECT subject_id, predicate, object_value, COALESCE(perceived_by_json,'[]'), "
-                            "       polarity, COALESCE(evidence_json,'[]') "
-                            "FROM statements "
-                            "WHERE id = ?1 AND tenant_id = ?2 "
-                            "  AND consolidation_state <> 'forgotten' "
-                            "  AND review_status NOT IN ('rejected','pending_review') "
-                            "  AND starling_ts_key(?3) IS NOT NULL "
-                            "  AND (observed_at IS NULL OR observed_at = '' "
-                            "       OR (starling_ts_key(observed_at) IS NOT NULL AND starling_ts_key(observed_at) <= starling_ts_key(?3))) "
-                            "  AND (valid_from IS NULL OR valid_from = '' "
-                            "       OR (starling_ts_key(valid_from) IS NOT NULL AND starling_ts_key(valid_from) <= starling_ts_key(?3))) "
-                            "  AND (valid_to IS NULL OR valid_to = '' "
-                            "       OR (starling_ts_key(valid_to) IS NOT NULL AND starling_ts_key(valid_to) > starling_ts_key(?3))) "
-                            "LIMIT 1";
-                        sqlite3_stmt* sraw = nullptr;
-                        if (sqlite3_prepare_v2(db, st_sql, -1, &sraw, nullptr) != SQLITE_OK) {
-                            throw persistence::detail::make_sqlite_error(
-                                db, "build_working_set: strict common_ground stmt prepare");
+
+                if (!candidate_stmt_ids.empty()) {
+                    const char* st_sql =
+                        "SELECT subject_id, predicate, object_value, COALESCE(polarity, 'pos') "
+                        "FROM statements WHERE id = ?1 AND tenant_id = ?2 LIMIT 1";
+                    sqlite3_stmt* sraw = nullptr;
+                    if (sqlite3_prepare_v2(db, st_sql, -1, &sraw, nullptr) != SQLITE_OK) {
+                        throw persistence::detail::make_sqlite_error(
+                            db, "build_working_set: strict common_ground stmt prepare");
+                    }
+                    persistence::StmtHandle sh(sraw);
+                    std::unordered_map<std::string, std::unordered_set<std::string>> vis_cache;
+                    std::unordered_set<std::string> seen_sids;
+                    std::string s;
+                    for (const auto& sid : candidate_stmt_ids) {
+                        if (!seen_sids.insert(sid).second) continue;
+                        if (!tom::common_ground::statement_is_eligible_for_parties(
+                                adapter, p.tenant_id, sid, canonical_parties,
+                                effective_as_of, p.include_volatile, &vis_cache)) {
+                            continue;
                         }
-                        persistence::StmtHandle sh(sraw);
-                        std::string s;
-                        for (const auto& entry : j["grounded"]) {
-                            if (!entry.is_string()) continue;
-                            const std::string& sid = entry.get_ref<const std::string&>();
-                            sqlite3_reset(sh.get());
-                            sqlite3_clear_bindings(sh.get());
-                            persistence::detail::bind_sv(sh.get(), 1, sid);
-                            persistence::detail::bind_sv(sh.get(), 2, p.tenant_id);
-                            persistence::detail::bind_sv(sh.get(), 3, effective_as_of);
-                            if (sqlite3_step(sh.get()) != SQLITE_ROW) continue;
-                            auto col_str = [&](int col) {
-                                return persistence::detail::column_text_exact(sh.get(), col);
-                            };
-                            const std::string perceived = col_str(3);
-                            if (!json_array_contains(perceived, p.agent_id) ||
-                                !json_array_contains(perceived, p.interlocutor)) {
-                                continue;
-                            }
-                            if (any_evidence_erased(db, p.tenant_id, col_str(5))) {
-                                continue;
-                            }
-                            if (!s.empty()) s += "\n";
-                            s += "- " + retrieval::format_statement_proposition(
-                                            col_str(0), col_str(1), col_str(2), col_str(4));
-                        }
-                        if (!s.empty()) {
-                            sections["common_ground"] = std::move(s);
-                        }
+                        sqlite3_reset(sh.get());
+                        sqlite3_clear_bindings(sh.get());
+                        persistence::detail::bind_sv(sh.get(), 1, sid);
+                        persistence::detail::bind_sv(sh.get(), 2, p.tenant_id);
+                        if (sqlite3_step(sh.get()) != SQLITE_ROW) continue;
+                        auto col_str = [&](int col) {
+                            return persistence::detail::column_text_exact(sh.get(), col);
+                        };
+                        if (!s.empty()) s += "\n";
+                        s += "- " + retrieval::format_statement_proposition(
+                                        col_str(0), col_str(1), col_str(2), col_str(3));
+                    }
+                    if (!s.empty()) {
+                        sections["common_ground"] = std::move(s);
                     }
                 }
             } else {
@@ -364,14 +470,16 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
     // pending_commitments ← 前瞻环;fired → ⚠ DUE(B3 提醒闭环)。
     {
         const auto pend = prospective::CommitmentEngine(adapter).pending(
-            adapter.connection(), p.tenant_id, p.agent_id, p.interlocutor, effective_as_of);
+            adapter.connection(), p.tenant_id, p.agent_id, p.interlocutor,
+            effective_as_of, p.include_volatile);
         if (!pend.empty()) {
             std::string s;
             for (const auto& c : pend) {
                 if (!s.empty()) s += "\n";
                 s += "- ";
                 if (c.fired) s += "⚠ DUE: ";
-                s += c.subject_id + " " + c.predicate + " " + c.object_value;
+                s += retrieval::format_statement_proposition(
+                    c.subject_id, c.predicate, c.object_value, c.polarity);
                 if (!c.deadline.empty()) s += " (by " + c.deadline + ")";
             }
             sections["pending_commitments"] = std::move(s);

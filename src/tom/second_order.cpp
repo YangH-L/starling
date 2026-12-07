@@ -14,6 +14,7 @@
 #include "starling/extractor/extracted_statement.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/schema/canonicalize.hpp"
 #include "starling/tom/depth_estimator.hpp"
 #include "starling/tom/limiting.hpp"
@@ -168,7 +169,8 @@ bool already_modeled(sqlite3* db, std::string_view tenant,
 
 Outcome write_nested(persistence::Connection& conn, std::string_view tenant,
                      std::string_view self_id, std::string_view subject_partner,
-                     std::string_view object_stmt_id, const SourceRow& src) {
+                     std::string_view object_stmt_id, const SourceRow& src,
+                     bool mirror_authoritative = true) {
     Outcome out;
     const schema::CanonicalResult cr = schema::canonicalize_object(
         schema::CanonicalInput{std::string(object_stmt_id)});
@@ -218,7 +220,7 @@ Outcome write_nested(persistence::Connection& conn, std::string_view tenant,
         cr.sha256_hex;
     bus::StatementWriter writer(conn);
     const auto res = writer.write(st, first_engram(src.evidence_json), span_key,
-                                  std::nullopt);
+                                  std::nullopt, mirror_authoritative);
     if (const auto* acc = std::get_if<bus::StatementWriteAccepted>(&res)) {
         out.persisted = true;
         out.persisted_count = 1;
@@ -321,6 +323,8 @@ Outcome maybe_persist_second_order(persistence::Connection& conn,
                 out.reason = "skip_not_perceived";
                 return out;
             }
+            SourceRow witnessed_src = src;
+            bool w_authorized = false;
             const std::string eng = first_engram(src.evidence_json);
             if (!eng.empty() || has_explicit_engram_ref(src.evidence_json)) {
                 const auto w = cognizer::check_non_statement_witness(db, tenant_id, self_id, eng);
@@ -328,9 +332,20 @@ Outcome maybe_persist_second_order(persistence::Connection& conn,
                     out.reason = "skip_unwitnessed_interlocutor";
                     return out;
                 }
+                w_authorized = w.authorized;
+                if (w.authorized && w.earliest_witness_ts.has_value() &&
+                    !w.earliest_witness_ts->empty()) {
+                    const auto cmp = persistence::try_compare_timestamps(
+                        *w.earliest_witness_ts, witnessed_src.observed_at);
+                    if (cmp.has_value() && *cmp > 0) {
+                        const auto norm = persistence::normalize_utc_timestamp(
+                            *w.earliest_witness_ts, /*require_tz=*/false);
+                        witnessed_src.observed_at = norm.value_or(*w.earliest_witness_ts);
+                    }
+                }
             }
             return write_nested(conn, tenant_id, self_id, src.holder,
-                                source_stmt_id, src);
+                                source_stmt_id, witnessed_src, w_authorized);
         }
 
         // Empty perceived_by: preserve legacy fallback ONLY for bare SQL test fixtures;

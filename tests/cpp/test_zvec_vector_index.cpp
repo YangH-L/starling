@@ -353,4 +353,43 @@ TEST(ZvecVectorIndex, OverFetchFindsEligibleBeyondCrowdedExcludedRows) {
     std::filesystem::remove_all(coll);
 }
 
+TEST(ZvecVectorIndex, LowCapFallbackFindsValidRowBeyondCapAndSupportsRemove) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    const std::string coll = temp_coll("cap_fallback");
+    std::filesystem::remove_all(coll);
+    auto zvp = std::make_unique<ZvecVectorIndex>(coll, 4);
+    zvp->set_max_fetch_k_for_test(4);
+
+    const std::vector<float> exact{1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> eligible{0.7f, 0.7f, 0.0f, 0.0f};
+    for (int i = 0; i < 10; ++i) {
+        const std::string id = "tom-cap-" + std::to_string(i);
+        seed_stmt(conn, id.c_str(), "alice", "consolidated");
+        ASSERT_EQ(sqlite3_exec(conn.raw(),
+            ("UPDATE statements SET provenance='tom_inferred', object_kind='statement' "
+             "WHERE id='" + id + "'").c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+        zvp->insert(conn, id, "default", exact);
+    }
+    seed_stmt(conn, "real-cap-hit", "alice", "consolidated");
+    zvp->insert(conn, "real-cap-hit", "default", eligible);
+
+    SearchScope scope;
+    scope.tenant_id = "default";
+    scope.holder_id = "alice";
+    scope.visible_only = true;
+    scope.exclude_tom_inferred = true;
+    scope.exclude_statement_objects = true;
+
+    const auto hits = zvp->search_topk(conn, exact, 1, scope);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].stmt_id, "real-cap-hit");
+
+    zvp->remove(conn, "real-cap-hit", "default");
+    EXPECT_TRUE(zvp->search_topk(conn, exact, 1, scope).empty());
+
+    zvp.reset();
+    std::filesystem::remove_all(coll);
+}
+
 }  // namespace starling::vector

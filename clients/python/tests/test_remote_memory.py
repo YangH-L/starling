@@ -139,24 +139,29 @@ def test_signatures_match_the_spec():
     assert _sig(RemoteMemory.retain_source_turns) == [
         ("key", POS, None), ("turns", POS, None), ("allowed_holders", POS, None),
         ("created_at", KW, None), ("epoch", KW, "2026-01-01T00:00:00Z"),
-        ("allow_observer_only", KW, False),
+        ("allow_observer_only", KW, False), ("advance_holder_cutoff", KW, False),
     ]
-    assert _sig(RemoteMemory.resolve_source_units) == [("content_ids", POS, None), ("as_of", KW, None)]
+    assert _sig(RemoteMemory.resolve_source_units) == [
+        ("content_ids", POS, None), ("as_of", KW, None), ("use_holder_cutoff", KW, False),
+    ]
     assert _sig(RemoteMemory.plan_query) == [
         ("query", POS, None), ("intent", KW, "FACT_LOOKUP"), ("perspective", KW, None),
         ("target", KW, None), ("subject", KW, None), ("predicate", KW, None),
         ("k", KW, 10), ("as_of", KW, None), ("include_volatile", KW, True), ("strict", KW, True),
+        ("use_holder_cutoff", KW, False),
     ]
     assert _sig(RemoteMemory.working_set) == [
         ("interlocutor", POS, None), ("goal", KW, None), ("token_budget", KW, 2000),
         ("recall_k", KW, 5), ("as_of", KW, None), ("include_volatile", KW, True),
+        ("use_holder_cutoff", KW, False),
     ]
     assert _sig(RemoteMemory.nested_beliefs) == [
         ("about", POS, None), ("as_of", KW, None), ("max_unwrap", KW, 4),
-        ("include_volatile", KW, True),
+        ("include_volatile", KW, True), ("use_holder_cutoff", KW, False),
     ]
     assert _sig(RemoteMemory.commitments) == [
         ("about", POS, ""), ("as_of", KW, None), ("include_volatile", KW, True),
+        ("use_holder_cutoff", KW, False),
     ]
     assert _sig(RemoteMemory.abandon_event) == [("key", POS, None)]
     assert _sig(RemoteMemory.content_ids) == [("statement_ids", POS, None)]   # 与 Memory.content_ids 同名（A9）
@@ -539,3 +544,53 @@ def test_working_set_forwards_nanosecond_as_of_cutoff(svc):
     sent = service.bodies("/call")[-1]["args"]
     assert sent["interlocutor"] == "alice"
     assert sent["as_of"] == "2026-06-01T02:00:00.123456789Z"
+
+
+def test_0042_holder_cutoff_and_resolved_audience_wire_args(svc):
+    """Contract 0042: RemoteMemory forwards advance_holder_cutoff/use_holder_cutoff and parses resolved_audience."""
+    service, client = svc
+    mem = client.open("w1", holder="bob")
+
+    service.call_results["retain_source_turns"] = {
+        "outcome": "accepted",
+        "engram_refs": ["e1"],
+        "unit_content_ids": ["a" * 64],
+        "resolved_audience": ["alice", "bob"],
+        "documents": 1,
+        "turns": 1,
+        "audience_rows": 2,
+        "seq": 1,
+        "created_at": "2026-06-20T00:00:00Z",
+    }
+    ret = mem.retain_source_turns(
+        "k1",
+        [{"speaker": "alice", "text": "hi", "session_id": "s1", "turn_index": 0, "audience": ["group:crew"]}],
+        ["alice", "bob"],
+        advance_holder_cutoff=True,
+    )
+    assert ret.resolved_audience == ("alice", "bob")
+    assert service.bodies("/call")[-1]["args"]["advance_holder_cutoff"] is True
+
+    service.call_results["resolve_source_units"] = {"units": {}}
+    assert mem.resolve_source_units(["a" * 64], use_holder_cutoff=True) == {}
+    assert service.bodies("/call")[-1]["args"]["use_holder_cutoff"] is True
+
+    service.call_results["resolve_source_units"] = {"units": None}
+    assert mem.resolve_source_units(["a" * 64]) == {}
+
+    service.call_results["plan_query"] = {"entries": [], "source_entries": [], "receipt": {}, "context_pack": "", "abstained": True}
+    mem.plan_query("q", use_holder_cutoff=True)
+    assert service.bodies("/call")[-1]["args"]["use_holder_cutoff"] is True
+
+    service.call_results["working_set"] = {"render": "", "blocks": [], "truncated": []}
+    mem.working_set("alice", use_holder_cutoff=True)
+    assert service.bodies("/call")[-1]["args"]["use_holder_cutoff"] is True
+
+    service.call_results["nested_beliefs"] = []
+    mem.nested_beliefs("alice", use_holder_cutoff=True)
+    assert service.bodies("/call")[-1]["args"]["use_holder_cutoff"] is True
+
+    service.call_results["commitments"] = []
+    mem.commitments(use_holder_cutoff=True)
+    assert service.bodies("/call")[-1]["args"]["use_holder_cutoff"] is True
+    mem.close()

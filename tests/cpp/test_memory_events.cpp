@@ -563,6 +563,13 @@ std::unique_ptr<persistence::SqliteAdapter> make_adapter_at_0038() {
     exec_script(conn, "DROP TABLE events");
     exec_script(conn, kEvents0038Ddl);
     exec_script(conn, "DROP TABLE IF EXISTS shared_source_events");
+    exec_script(conn, "DROP TABLE IF EXISTS holder_read_cutoffs");
+    exec_script(conn, "DROP TABLE IF EXISTS commitment_transitions");
+    exec_script(conn, "DROP TABLE IF EXISTS source_unit_backfill_unresolved");
+    exec_script(conn, "DROP TABLE IF EXISTS zvec_vectors");
+    exec_script(conn, "ALTER TABLE statements DROP COLUMN audience_authoritative");
+    exec_script(conn, "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance");
+    exec_script(conn, "ALTER TABLE commitment_triggers DROP COLUMN fired_at");
     exec_script(conn, "DROP INDEX IF EXISTS idx_source_unit_meta_content_id");
     exec_script(conn, "ALTER TABLE source_unit_meta DROP COLUMN content_id");
     exec_script(conn, "DELETE FROM schema_migrations WHERE version >= 39");
@@ -908,7 +915,9 @@ TEST(MemoryEventsHolder, RetryCompletesFromOwnEngramNotOtherHolders) {
     CountingLLMAdapter llm(extractor::LLMResponse{.raw_xml = kPreferenceJson, .ok = true});
     const std::string text = "B：我爱喝茶";
 
-    const auto holder_a = remember_event(*adapter, llm, holder_params("A"), RememberPrompts{},
+    auto shared_a_params = holder_params("A");
+    shared_a_params.audience = {"A", "B"};
+    const auto holder_a = remember_event(*adapter, llm, shared_a_params, RememberPrompts{},
                                          "ep1#3", text, kEpoch, policy);           // seq 0
     ASSERT_EQ(holder_a.outcome, "accepted");
     ASSERT_EQ(holders_of_statements(conn, holder_a.statement_ids),
@@ -1638,6 +1647,35 @@ TEST(MemoryEvents0040, TwoLibrariesWritingTheSameEventsHaveTheSameDigest) {
     ASSERT_NE(incarnation_of(first->connection(), "k1"), incarnation_of(second->connection(), "k1"));
     ASSERT_NE(incarnation_of(first->connection(), "k2"), incarnation_of(second->connection(), "k2"));
     EXPECT_EQ(library_of(*first), library_of(*second));
+}
+
+TEST(MemoryEvents, RejectsNulAndInteriorControlBytesWhileTrimmingEdges) {
+    auto adapter = make_adapter();
+    extractor::FakeLLMAdapter llm;
+    llm.set_default_response(extractor::LLMResponse{.raw_xml = kCannedJson, .ok = true});
+
+    auto bad_holder = event_params();
+    bad_holder.holder_id = std::string("alice\0evil", 10);
+    EXPECT_THROW((void)remember_event(*adapter, llm, bad_holder, RememberPrompts{}, "k-nul", "hi", kEpoch),
+                 std::invalid_argument);
+
+    auto bad_del = event_params();
+    bad_del.holder_id = "alice\x7f";
+    EXPECT_THROW((void)remember_event(*adapter, llm, bad_del, RememberPrompts{}, "k-del", "hi", kEpoch),
+                 std::invalid_argument);
+
+    auto bad_aud = event_params();
+    bad_aud.audience = {"alice", "bob\n"};
+    EXPECT_THROW((void)remember_event(*adapter, llm, bad_aud, RememberPrompts{}, "k-aud-lf", "hi", kEpoch),
+                 std::invalid_argument);
+
+    auto padded = event_params();
+    padded.holder_id = " alice ";
+    padded.interlocutor = " bob ";
+    padded.audience = {" alice ", "bob\t"};
+    const auto ok = remember_event(*adapter, llm, padded, RememberPrompts{}, "k-trim", "hi", kEpoch);
+    EXPECT_EQ(ok.outcome, "accepted");
+    EXPECT_EQ(holder_of(adapter->connection(), "k-trim"), "alice");
 }
 
 }  // namespace starling::memoryops

@@ -149,6 +149,8 @@ TEST_F(ToMEngineTest, CommonGroundReturnsGroundedEntries) {
                 "consolidated", "approved", "", "",
                 "[\"alice\",\"system_self\"]");
     sqlite3* db = adapter_->connection().raw();
+    ASSERT_EQ(sqlite3_exec(db, "UPDATE statements SET audience_authoritative=1 WHERE id='stmt-x'",
+                           nullptr, nullptr, nullptr), SQLITE_OK);
     const char* insert_sql =
         "INSERT INTO common_ground"
         "(id, tenant_id, statement_id, status, parties_json, created_at, updated_at)"

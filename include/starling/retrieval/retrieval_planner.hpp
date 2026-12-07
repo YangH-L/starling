@@ -68,6 +68,7 @@ struct PlannerQuery {
     bool include_volatile = false;
     bool filter_source_by_tau = false;
     bool strict_semantic = false;
+    bool use_holder_cutoff = false;
 };
 
 struct PlannerEntryOut {

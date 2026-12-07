@@ -108,8 +108,8 @@ class OpenBody(_Body):
     @field_validator("session_id", "world", "holder")
     @classmethod
     def _check_nul_bytes(cls, value: str, info) -> str:
-        if "\x00" in value:
-            raise ValueError(f"{info.field_name} must not contain NUL bytes")
+        if _has_control_bytes(value):
+            raise ValueError(f"{info.field_name} must not contain control bytes")
         return value
 
     @field_validator("holder")
@@ -147,9 +147,13 @@ class _RecallArgs(_Body):
         return self
 
 
+def _has_control_bytes(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
 def _validate_nonempty_str(value: str, name: str) -> str:
-    if "\x00" in value or not value.strip():
-        raise ValueError(f"{name} must not be empty or contain NUL bytes")
+    if _has_control_bytes(value) or not value.strip():
+        raise ValueError(f"{name} must not be empty or contain control bytes")
     return value
 
 
@@ -173,13 +177,34 @@ class _RememberEventArgs(_Body):
     epoch: str = "2026-01-01T00:00:00Z"
     audience: list[str] | None = None
 
+    @field_validator("key")
+    @classmethod
+    def _check_key_control(cls, value: str) -> str:
+        if _has_control_bytes(value):
+            raise ValueError("key must not contain control bytes")
+        return value
+
+    @field_validator("interlocutor")
+    @classmethod
+    def _check_interlocutor_control(cls, value: str) -> str:
+        if _has_control_bytes(value):
+            raise ValueError("interlocutor must not contain control bytes")
+        return value
+
     @field_validator("audience")
     @classmethod
     def _check_audience(cls, value: list[str] | None) -> list[str] | None:
         if value is None:
             return None
-        cleaned = [item.strip() for item in value]
-        if not cleaned or any(not item or "\x00" in item for item in cleaned):
+        cleaned = []
+        for item in value:
+            if _has_control_bytes(item):
+                raise ValueError("audience entries must not contain control bytes")
+            stripped = item.strip()
+            if not stripped:
+                raise ValueError("audience must be a non-empty list of non-empty strings")
+            cleaned.append(stripped)
+        if not cleaned:
             raise ValueError("audience must be a non-empty list of non-empty strings")
         return cleaned
 
@@ -191,6 +216,7 @@ class _RetainSourceTurnsArgs(_Body):
     created_at: str | None = None
     epoch: str = "2026-01-01T00:00:00Z"
     allow_observer_only: bool = False
+    advance_holder_cutoff: bool = False
 
     @field_validator("key", "epoch")
     @classmethod
@@ -205,7 +231,7 @@ class _RetainSourceTurnsArgs(_Body):
     @field_validator("allowed_holders")
     @classmethod
     def _check_allowed_holders(cls, value: list[str]) -> list[str]:
-        if not value or any("\x00" in item or not item.strip() for item in value):
+        if not value or any(_has_control_bytes(item) or not item.strip() for item in value):
             raise ValueError("allowed_holders must be a non-empty list of non-empty strings")
         return value
 
@@ -216,14 +242,21 @@ class _RetainSourceTurnsArgs(_Body):
             aud = turn.get("audience")
             if not isinstance(aud, list) or not aud:
                 raise ValueError("each turn must carry a non-empty audience list")
-            if any(not isinstance(member, str) or "\x00" in member or not member.strip() for member in aud):
+            if any(not isinstance(member, str) or _has_control_bytes(member) or not member.strip() for member in aud):
                 raise ValueError("turn audience entries must be non-empty strings")
+            speaker = turn.get("speaker")
+            if isinstance(speaker, str) and _has_control_bytes(speaker):
+                raise ValueError("turn speaker must not contain control bytes")
+            session_id = turn.get("session_id")
+            if isinstance(session_id, str) and _has_control_bytes(session_id):
+                raise ValueError("turn session_id must not contain control bytes")
         return value
 
 
 class _ResolveSourceUnitsArgs(_Body):
     content_ids: list[str]
     as_of: str | None = None
+    use_holder_cutoff: bool = False
 
     @field_validator("as_of")
     @classmethod
@@ -242,6 +275,7 @@ class _PlanQueryArgs(_Body):
     as_of: str | None = None
     include_volatile: bool = True
     strict: bool = True
+    use_holder_cutoff: bool = False
 
     @field_validator("as_of")
     @classmethod
@@ -256,6 +290,7 @@ class _WorkingSetArgs(_Body):
     recall_k: int = Field(default=5, ge=0)
     include_volatile: bool = True
     as_of: str | None = None
+    use_holder_cutoff: bool = False
 
     @field_validator("as_of")
     @classmethod
@@ -268,6 +303,7 @@ class _NestedBeliefsArgs(_Body):
     as_of: str | None = None
     max_unwrap: int = Field(default=4, ge=1)
     include_volatile: bool = True
+    use_holder_cutoff: bool = False
 
     @field_validator("as_of")
     @classmethod
@@ -279,6 +315,7 @@ class _CommitmentsArgs(_Body):
     about: str = ""
     as_of: str | None = None
     include_volatile: bool = True
+    use_holder_cutoff: bool = False
 
     @field_validator("as_of")
     @classmethod
@@ -389,11 +426,17 @@ def _retain_source_turns(engine, holder: str, args: _RetainSourceTurnsArgs):
         epoch=args.epoch,
         allow_observer_only=args.allow_observer_only,
         required_holder=holder,
+        advance_holder_cutoff=args.advance_holder_cutoff,
     )
 
 
 def _resolve_source_units(engine, holder: str, args: _ResolveSourceUnitsArgs):
-    return engine.resolve_source_units(args.content_ids, holder=holder, as_of=args.as_of)
+    return engine.resolve_source_units(
+        args.content_ids,
+        holder=holder,
+        as_of=args.as_of,
+        use_holder_cutoff=args.use_holder_cutoff,
+    )
 
 
 def _plan_query(engine, holder: str, args: _PlanQueryArgs):
@@ -412,6 +455,7 @@ def _plan_query(engine, holder: str, args: _PlanQueryArgs):
         include_volatile=args.include_volatile,
         strict=args.strict,
         filter_source_by_tau=True,
+        use_holder_cutoff=args.use_holder_cutoff,
     )
 
 
@@ -425,6 +469,7 @@ def _working_set(engine, holder: str, args: _WorkingSetArgs):
         include_volatile=args.include_volatile,
         strict_holder_scope=True,
         as_of=args.as_of,
+        use_holder_cutoff=args.use_holder_cutoff,
     )
 
 
@@ -435,6 +480,7 @@ def _nested_beliefs(engine, holder: str, args: _NestedBeliefsArgs):
         as_of=args.as_of,
         max_unwrap=args.max_unwrap,
         include_volatile=args.include_volatile,
+        use_holder_cutoff=args.use_holder_cutoff,
     )
 
 
@@ -444,6 +490,7 @@ def _commitments(engine, holder: str, args: _CommitmentsArgs):
         about=args.about,
         as_of=args.as_of,
         include_volatile=args.include_volatile,
+        use_holder_cutoff=args.use_holder_cutoff,
     )
 
 

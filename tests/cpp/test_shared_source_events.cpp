@@ -616,12 +616,19 @@ TEST(SharedSourceEvents, Schema40CompatibilityMigrationBackfillAndActioFractiona
         p.source_prefix = "mem-";
         ASSERT_EQ(remember_event(*adapter, llm, p, RememberPrompts{}, "s40-ev", "hi", kEpoch).outcome,
                   "accepted");
-        // Strip migration 0041 back down to authentic schema-40 shape.
+        // Strip migrations 0041+0042 back down to authentic schema-40 shape.
+        conn.exec("DROP TABLE IF EXISTS holder_read_cutoffs;");
+        conn.exec("DROP TABLE IF EXISTS commitment_transitions;");
+        conn.exec("DROP TABLE IF EXISTS source_unit_backfill_unresolved;");
+        conn.exec("DROP TABLE IF EXISTS zvec_vectors;");
+        conn.exec("ALTER TABLE statements DROP COLUMN audience_authoritative;");
+        conn.exec("ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;");
+        conn.exec("ALTER TABLE commitment_triggers DROP COLUMN fired_at;");
         conn.exec("DROP TABLE shared_source_events;");
         conn.exec("DROP INDEX IF EXISTS idx_source_unit_meta_content_id;");
         conn.exec("ALTER TABLE source_unit_meta DROP COLUMN content_id;");
         conn.exec("ALTER TABLE events DROP COLUMN audience_json;");
-        conn.exec("DELETE FROM schema_migrations WHERE version=41;");
+        conn.exec("DELETE FROM schema_migrations WHERE version>=41;");
         adapter->close();
     }
 
@@ -789,6 +796,277 @@ TEST(SharedSourceEvents, NanosecondRetentionConflictAndSubMillisecondEarliestPre
                     "9999-12-31T23:59:59.5Z")
                     .at(nano_cid)
                     .has_value());
+}
+
+TEST(SharedSourceEvents, Contract0042LegacyV1RetryStrictV2AndHolderCutoffs) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+
+    // 1. Control byte rejection on new v2 writes.
+    EXPECT_THROW((void)retain_shared_source_event(
+                     *adapter, kTenant, "k-ctrl-lf", {"alice", "bob\n"},
+                     Json::array({make_turn("alice", "bad", "s0", 0, {"alice", "bob\n"},
+                                            "2026-06-01T00:00:00Z", "source_time")})
+                         .dump(),
+                     "2026-06-01T00:00:00Z", kEpoch),
+                 std::invalid_argument);
+    EXPECT_THROW((void)retain_shared_source_event(
+                     *adapter, kTenant, "k-ctrl-del", {"alice"},
+                     Json::array({make_turn("alice", "bad", "s0", 0, {"alice"},
+                                            "2026-06-01T00:00:00Z", "source_time")})
+                         .dump(),
+                     "2026-06-01T00:00:00Z", kEpoch, false, std::string("alice\x7f")),
+                 std::invalid_argument);
+    EXPECT_THROW((void)retain_shared_source_event(
+                     *adapter, kTenant, "k-ctrl-nul", {"alice"},
+                     Json::array({make_turn("alice", "bad", "s0", 0, {"alice"},
+                                            "2026-06-01T00:00:00Z", "source_time")})
+                         .dump(),
+                     "2026-06-01T00:00:00Z", kEpoch, false, std::string("alice\0x", 7)),
+                 std::invalid_argument);
+
+    // 2. Group expansion + advance_holder_cutoff + use_holder_cutoff + monotonic cutoffs.
+    frontier.record_group_membership(kTenant, "alice", "team", "2026-06-01T00:00:00Z", conn);
+    frontier.record_group_membership(kTenant, "bob", "team", "2026-06-01T00:00:00Z", conn);
+    const std::string grp_turns = Json::array({
+        make_turn("alice", "group turn at june 10", "s-grp", 0, {"group:team"},
+                  "2026-06-10T00:00:00Z", "source_time"),
+    }).dump();
+    const auto grp_res = retain_shared_source_event(
+        *adapter, kTenant, "k-0042-grp", {"alice", "bob"}, grp_turns,
+        "2026-06-05T00:00:00Z", kEpoch, false, "alice", /*advance_holder_cutoff=*/true);
+    EXPECT_EQ(grp_res.outcome, "accepted");
+    EXPECT_EQ(grp_res.resolved_audience, (std::vector<std::string>{"alice", "bob"}));
+    EXPECT_EQ(text_cell(conn, "SELECT CAST(receipt_version AS TEXT) FROM shared_source_events WHERE event_key=?1", "k-0042-grp"), "2");
+    EXPECT_EQ(text_cell(conn, "SELECT resolved_audience_json FROM shared_source_events WHERE event_key=?1", "k-0042-grp"),
+              R"(["alice","bob"])");
+    EXPECT_EQ(text_cell(conn, "SELECT cutoff_ts FROM holder_read_cutoffs WHERE tenant_id='default' AND holder_id=?1", "alice"),
+              "2026-06-10T00:00:00Z");
+    EXPECT_EQ(text_cell(conn, "SELECT cutoff_ts FROM holder_read_cutoffs WHERE tenant_id='default' AND holder_id=?1", "bob"),
+              "2026-06-10T00:00:00Z");
+
+    // Earlier as_of=2026-06-01 hides the turn by default (use_holder_cutoff=false),
+    // while use_holder_cutoff=true clamps effective_as_of up to cutoff_ts (2026-06-10).
+    const std::string& grp_cid = grp_res.unit_content_ids.at(0);
+    EXPECT_FALSE(resolve_source_units(
+                     *adapter, frontier, kTenant, "bob", {grp_cid},
+                     "2026-06-01T00:00:00Z", /*use_holder_cutoff=*/false)
+                     .at(grp_cid)
+                     .has_value());
+    EXPECT_TRUE(resolve_source_units(
+                    *adapter, frontier, kTenant, "bob", {grp_cid},
+                    "2026-06-01T00:00:00Z", /*use_holder_cutoff=*/true)
+                    .at(grp_cid)
+                    .has_value());
+
+    // Monotonicity: earlier turn does NOT regress alice's cutoff; advance_holder_cutoff=false leaves cutoffs alone.
+    const std::string early_turns = Json::array({
+        make_turn("alice", "earlier alice turn", "s-early", 0, {"alice"},
+                  "2026-06-03T00:00:00Z", "source_time"),
+    }).dump();
+    (void)retain_shared_source_event(
+        *adapter, kTenant, "k-0042-early", {"alice"}, early_turns,
+        "2026-06-03T00:00:00Z", kEpoch, false, "alice", /*advance_holder_cutoff=*/true);
+    EXPECT_EQ(text_cell(conn, "SELECT cutoff_ts FROM holder_read_cutoffs WHERE tenant_id='default' AND holder_id=?1", "alice"),
+              "2026-06-10T00:00:00Z");
+
+    // 3. Simulated legacy receipt_version=1 (60d6c19c timezone-less observed_at + empty resolved_audience_json).
+    const Json raw_legacy_turn = Json::array({
+        make_turn("alice", "legacy pre-0042 turn", "s-leg-r1", 0, {"alice", "bob"},
+                  "2026-05-20T14:30:00", "source_time"),
+    });
+    const Json legacy_sha_doc = {
+        {"allow_observer_only", false},
+        {"created_at", "2026-05-20T14:35:00Z"},
+        {"epoch_iso", kEpoch},
+        {"turns", raw_legacy_turn},
+    };
+    const std::string legacy_sha = crypto::sha256_hex(legacy_sha_doc.dump());
+    {
+        conn.exec(
+            "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+            "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+            "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) "
+            "VALUES('eng-leg-v1','default','user_provided','store','standard','internal',"
+            "'src-leg-v1','source_turns','1','1',0,'[]',1,'h-leg-v1','audit_retain','2026-05-20T14:35:00Z');"
+            "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+            "audience_json,turn_index,observed_at,provenance,content_id) "
+            "VALUES('default','eng-leg-v1','c0','alice','s-leg-r1','[\"alice\",\"bob\"]',0,"
+            "'2026-05-20T14:30:00','source_time','c-leg-id-1');");
+        persistence::Stmt ins(
+            conn.raw(),
+            "INSERT INTO shared_source_events("
+            "tenant_id,event_key,payload_sha256,engram_refs_json,unit_content_ids_json,"
+            "documents,turns,audience_rows,seq,created_at,resolved_audience_json,receipt_version"
+            ") VALUES('default','k-leg-v1',?1,'[\"eng-leg-v1\"]','[\"c-leg-id-1\"]',1,1,2,99,"
+            "'2026-05-20T14:35:00Z','[]',1)");
+        ins.bind(legacy_sha);
+        ins.step_done();
+    }
+    const auto leg_replay = retain_shared_source_event(
+        *adapter, kTenant, "k-leg-v1", {"alice", "bob", "carol"},
+        raw_legacy_turn.dump(), "2026-05-20T14:35:00Z", kEpoch, false, "alice", false);
+    EXPECT_EQ(leg_replay.outcome, "idempotent");
+    EXPECT_EQ(leg_replay.resolved_audience, (std::vector<std::string>{"alice", "bob"}));
+    EXPECT_THROW((void)retain_shared_source_event(
+                     *adapter, kTenant, "k-leg-v1", {"alice", "bob", "carol"},
+                     raw_legacy_turn.dump(), "2026-05-20T14:35:00Z", kEpoch, false, "carol", false),
+                 std::invalid_argument);
+
+    // 4. Simulated Actio R1 receipt_version=1 with 6-digit microsecond-truncated UTC fingerprint ("v2:"+sha)
+    //    matched when replaying full-precision input (.5Z or 9-digit).
+    const Json r1_norm_turn = Json::array({
+        make_turn("carol", "actio r1 retry turn", "s-r1", 0, {"carol"},
+                  "2026-06-15T01:02:03.500000Z", "source_time"),
+    });
+    const Json r1_sha_doc = {
+        {"allow_observer_only", false},
+        {"created_at", "2026-06-15T01:02:03.500000Z"},
+        {"epoch_iso", kEpoch},
+        {"turns", r1_norm_turn},
+    };
+    const std::string r1_sha = "v2:" + crypto::sha256_hex(r1_sha_doc.dump());
+    {
+        persistence::Stmt ins(
+            conn.raw(),
+            "INSERT INTO shared_source_events("
+            "tenant_id,event_key,payload_sha256,engram_refs_json,unit_content_ids_json,"
+            "documents,turns,audience_rows,seq,created_at,resolved_audience_json,receipt_version"
+            ") VALUES('default','k-actio-r1',?1,'[]','[]',1,1,1,100,"
+            "'2026-06-15T01:02:03.5Z','[\"carol\"]',1)");
+        ins.bind(r1_sha);
+        ins.step_done();
+    }
+    const Json r1_retry_turn = Json::array({
+        make_turn("carol", "actio r1 retry turn", "s-r1", 0, {"carol"},
+                  "2026-06-15T01:02:03.5Z", "source_time"),
+    });
+    const auto r1_replay = retain_shared_source_event(
+        *adapter, kTenant, "k-actio-r1", {"carol"},
+        r1_retry_turn.dump(), "2026-06-15T01:02:03.5Z", kEpoch, false, "carol",
+        /*advance_holder_cutoff=*/true);
+    EXPECT_EQ(r1_replay.outcome, "idempotent");
+    EXPECT_EQ(r1_replay.resolved_audience, (std::vector<std::string>{"carol"}));
+    EXPECT_EQ(text_cell(conn, "SELECT cutoff_ts FROM holder_read_cutoffs WHERE tenant_id='default' AND holder_id=?1", "carol"),
+              "2026-06-15T01:02:03.5Z");
+}
+
+TEST(SharedSourceEvents, DuplicateOffsetAndUtcCanonicalSharesPrefixAndIgnoresCorruptOtherRow) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+
+    const std::string t1 = Json::array({
+        make_turn("alice", "shared prefix line", "s-pfx", 0, {"alice"},
+                  "2026-06-01T02:00:00+02:00", "source_time"),
+    }).dump();
+    const std::string t2 = Json::array({
+        make_turn("alice", "shared prefix line", "s-pfx", 0, {"alice"},
+                  "2026-06-01T00:00:00Z", "source_time"),
+    }).dump();
+    const auto r1 = retain_shared_source_event(
+        *adapter, kTenant, "k-pfx-1", {"alice"}, t1, "2026-06-01T03:00:00Z", kEpoch);
+    const auto r2 = retain_shared_source_event(
+        *adapter, kTenant, "k-pfx-2", {"alice"}, t2, "2026-06-01T03:00:01Z", kEpoch);
+    ASSERT_EQ(r1.unit_content_ids.size(), 1u);
+    ASSERT_EQ(r2.unit_content_ids.size(), 1u);
+    EXPECT_EQ(r1.unit_content_ids[0], r2.unit_content_ids[0]);
+
+    // Unrelated garbled engram + source_unit_meta row must not break indexed prefix/exact lookup.
+    conn.exec(
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,payload_inline,created_at) "
+        "VALUES('eng-garbled','default','user_provided','store','standard','internal',"
+        "'garb','source_turns','1','1',0,'[]',1,'h-garb','audit_retain',X'6e6f74206a736f6e','2026-06-01T00:00:00Z');"
+        "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+        "audience_json,turn_index,observed_at,provenance,content_id) "
+        "VALUES('default','eng-garbled','c0','mallory','s-g','[\"mallory\"]',0,"
+        "'2026-06-01T00:00:00Z','source_time','not-hex');");
+
+    const std::string pfx12 = r1.unit_content_ids[0].substr(0, 12);
+    const auto resolved = resolve_source_units(
+        *adapter, frontier, kTenant, "alice", {pfx12}, "2026-06-02T00:00:00Z");
+    ASSERT_TRUE(resolved.at(pfx12).has_value());
+    EXPECT_EQ(resolved.at(pfx12)->content_id, r1.unit_content_ids[0]);
+    EXPECT_EQ(resolved.at(pfx12)->text, "shared prefix line");
+}
+
+TEST(SharedSourceEvents, Schema40ArchivedV3EscapedNulTurnZeroDecodesAndBackfillsBothTurns) {
+    const TempDir tmp;
+    const std::string db_path = (tmp.path() / "s40_nul.db").string();
+    const std::string payload =
+        "@starling/source-turn-v3 {\"speaker\":\"alice\",\"text\":\"zero\\u0000nul\",\"audience\":[\"alice\",\"bob\"],\"session_id\":\"s-nul\",\"turn_index\":0,\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-05-20T14:30:00\"}\n"
+        "@starling/source-turn-v3 {\"speaker\":\"bob\",\"text\":\"clean second turn\",\"audience\":[\"alice\",\"bob\"],\"session_id\":\"s-nul\",\"turn_index\":1,\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-05-20T14:31:00\"}";
+    const std::string nul_text("zero\0nul", 8);
+    const std::string exp_c0 = retrieval::legacy_raw_source_unit_content_id(
+        "s-nul", 0, "alice", nul_text, {"alice", "bob"}, "2026-05-20T14:30:00", "source_time");
+    const std::string exp_c1 = retrieval::legacy_raw_source_unit_content_id(
+        "s-nul", 1, "bob", "clean second turn", {"alice", "bob"}, "2026-05-20T14:31:00", "source_time");
+
+    {
+        auto rw = persistence::SqliteAdapter::open(db_path);
+        auto& conn = rw->connection();
+        persistence::Stmt eng_ins(
+            conn.raw(),
+            "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+            "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+            "declared_transformations_json,byte_preserving,content_hash,retention_mode,payload_inline,created_at) "
+            "VALUES('eng-s40-nul','default','user_provided','store','standard','internal',"
+            "'s40-nul','source_turns','1','1',0,'[]',1,'h-s40-nul','audit_retain',?1,'2026-05-20T14:35:00Z')");
+        sqlite3_bind_blob(eng_ins.raw(), 1, payload.data(), static_cast<int>(payload.size()), SQLITE_TRANSIENT);
+        eng_ins.step_done();
+        conn.exec(
+            "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+            "audience_json,turn_index,observed_at,provenance,content_id) VALUES"
+            "('default','eng-s40-nul','c0','alice','s-nul','[\"alice\",\"bob\"]',0,'2026-05-20T14:30:00','source_time',''),"
+            "('default','eng-s40-nul','c1','bob','s-nul','[\"alice\",\"bob\"]',1,'2026-05-20T14:31:00','source_time','');");
+        cognizer::KnowledgeFrontier frontier(*rw);
+        frontier.record_presence_from_statement(
+            kTenant, {"alice", "bob"}, "eng-s40-nul", "2026-05-20T14:30:00Z", conn);
+
+        // Strip DB back to schema 40 shape.
+        conn.exec(
+            "DROP TABLE shared_source_events;"
+            "DROP TABLE holder_read_cutoffs;"
+            "DROP TABLE commitment_transitions;"
+            "DROP TABLE source_unit_backfill_unresolved;"
+            "DROP TABLE zvec_vectors;"
+            "ALTER TABLE statements DROP COLUMN audience_authoritative;"
+            "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;"
+            "ALTER TABLE commitment_triggers DROP COLUMN fired_at;"
+            "DROP INDEX IF EXISTS idx_source_unit_meta_content_id;"
+            "ALTER TABLE source_unit_meta DROP COLUMN content_id;"
+            "ALTER TABLE events DROP COLUMN audience_json;"
+            "DELETE FROM migration_data_state WHERE name='backfill_source_content_ids_v1';"
+            "DELETE FROM schema_migrations WHERE version >= 41;");
+        rw->close();
+    }
+
+    // 1. Read-only on schema 40 decodes BOTH turn 0 (with escaped \u0000) and turn 1 cleanly.
+    {
+        auto ro = persistence::SqliteAdapter::open_read_only(
+            db_path, persistence::ReadOnlyFreeze::Frozen);
+        cognizer::KnowledgeFrontier frontier(*ro);
+        const auto res = resolve_source_units(
+            *ro, frontier, kTenant, "bob", {exp_c0, exp_c1}, "2026-05-21T00:00:00Z");
+        ASSERT_TRUE(res.at(exp_c0).has_value());
+        EXPECT_EQ(res.at(exp_c0)->text, nul_text);
+        ASSERT_TRUE(res.at(exp_c1).has_value());
+        EXPECT_EQ(res.at(exp_c1)->text, "clean second turn");
+        ro->close();
+    }
+
+    // 2. Migrated read-write mode backfills both content_ids with zero unresolved rows.
+    {
+        auto rw = persistence::SqliteAdapter::open(db_path);
+        auto& conn = rw->connection();
+        EXPECT_EQ(text_cell(conn, "SELECT content_id FROM source_unit_meta WHERE engram_ref='eng-s40-nul' AND clause_id=?1", "c0"), exp_c0);
+        EXPECT_EQ(text_cell(conn, "SELECT content_id FROM source_unit_meta WHERE engram_ref='eng-s40-nul' AND clause_id=?1", "c1"), exp_c1);
+        EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM source_unit_backfill_unresolved"), 0);
+        rw->close();
+    }
 }
 
 }  // namespace starling::memoryops

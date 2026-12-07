@@ -21,11 +21,13 @@ struct SemanticRetrieverParams {
     bool exclude_tom_inferred = false;
     bool exclude_statement_objects = false;
     std::string as_of_iso8601;
+    std::string viewer_id;
 };
 struct SemanticScored { StatementRow row; double score; };
 struct SemanticResult {
     RetrievalReceipt receipt;
     std::vector<SemanticScored> rows;   // cosine 降序
+    int raw_hits = 0;                   // raw rows from index before post-filtering
     bool degraded = false;              // 无 embedder/向量 → true
 };
 

@@ -181,3 +181,125 @@ TEST(MigrationRunner, BackfillsMultiClauseLegacyV3TimezoneLessObservedAtAndMarks
         "SELECT COUNT(*) FROM migration_data_state WHERE name='backfill_source_content_ids_v1'"), 1);
     sqlite3_close(db);
 }
+
+TEST(MigrationRunner, ReconcilesOrdinaryHolderBackdatedGrantsLegacyPresenceAndSubsecondPositions) {
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(open_memory(db));
+    starling::persistence::MigrationRunner(db).migrate_to_latest();
+
+    auto exec_ok = [&](const char* sql) {
+        char* err = nullptr;
+        ASSERT_EQ(sqlite3_exec(db, sql, nullptr, nullptr, &err), SQLITE_OK)
+            << (err ? err : "");
+    };
+    exec_ok(
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-ord','default','user_provided','store','standard','public','so1','facade','1','1',0,'[]',1,'ho1','keep','2026-06-01T00:00:00Z'),"
+        "('eng-unauth','default','user_provided','store','standard','public','so2','facade','1','1',0,'[]',1,'ho2','keep','2026-06-01T00:00:00Z')");
+    // Ordinary holder 'bob' has an uncorroborated legacy presence row (statement_inferred) at T1 and
+    // an authoritative source_documents witness only at T2 = 2026-06-12.
+    exec_ok(
+        "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) VALUES"
+        "('default','alice','eng-ord','2026-06-01T00:00:00Z'),"
+        "('default','bob','eng-ord','2026-06-12T00:00:00Z'),"
+        "('default','alice','eng-unauth','2026-06-01T00:00:00Z')");
+    exec_ok(
+        "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) VALUES"
+        "('p-legacy-bob','default','bob','eng-unauth','2026-06-01T00:00:00Z','default','statement_inferred')");
+    exec_ok(
+        "INSERT INTO cognizer_frontier_facts(id,tenant_id,cognizer_id,statement_id,source_engram_id,"
+        "fact_kind,asserted_at,metadata_json) VALUES"
+        "('g-bob-early','default','bob',NULL,'eng-ord','accessible_source','2026-06-01T00:00:00Z','{}'),"
+        "('g-bob-unauth','default','bob','s-unauth','eng-unauth','explicit_told','2026-06-01T00:00:00Z','{}')");
+    // P2 #14: Subsecond inverted perception_state positions: .5Z currently has lower position than Z!
+    exec_ok(
+        "INSERT INTO perception_state(tenant_id,cognizer_id,theme_id,state_dim,state_value,"
+        "observed_at,position,source_event_id) VALUES"
+        "('default','alice','ball','location','box','2026-06-01T00:00:00.5Z',1,'e-half'),"
+        "('default','alice','ball','location','basket','2026-06-01T00:00:00Z',2,'e-whole')");
+
+    starling::persistence::MigrationRunner(db).migrate_to_latest();
+
+    auto text_one = [&](const char* sql) {
+        sqlite3_stmt* s = nullptr;
+        EXPECT_EQ(sqlite3_prepare_v2(db, sql, -1, &s, nullptr), SQLITE_OK);
+        std::string out;
+        if (sqlite3_step(s) == SQLITE_ROW) {
+            const auto* p = sqlite3_column_text(s, 0);
+            if (p != nullptr) out = reinterpret_cast<const char*>(p);
+        }
+        sqlite3_finalize(s);
+        return out;
+    };
+    auto int_one = [&](const char* sql) {
+        sqlite3_stmt* s = nullptr;
+        EXPECT_EQ(sqlite3_prepare_v2(db, sql, -1, &s, nullptr), SQLITE_OK);
+        int v = -1;
+        if (sqlite3_step(s) == SQLITE_ROW) v = sqlite3_column_int(s, 0);
+        sqlite3_finalize(s);
+        return v;
+    };
+
+    // P1 #1 + #3: ordinary holder 'bob' grant clamped to T2=06-12; uncorroborated grant & legacy presence removed.
+    EXPECT_EQ(text_one("SELECT asserted_at FROM cognizer_frontier_facts WHERE id='g-bob-early'"),
+              "2026-06-12T00:00:00Z");
+    EXPECT_EQ(count_rows(db, "SELECT COUNT(*) FROM cognizer_frontier_facts WHERE id='g-bob-unauth'"), 0);
+    EXPECT_EQ(count_rows(db, "SELECT COUNT(*) FROM cognizer_presence_log WHERE id='p-legacy-bob'"), 0);
+    // P2 #14: .5Z ordered AFTER whole-second Z.
+    EXPECT_LT(int_one("SELECT position FROM perception_state WHERE source_event_id='e-whole'"),
+              int_one("SELECT position FROM perception_state WHERE source_event_id='e-half'"));
+    sqlite3_close(db);
+}
+
+TEST(MigrationRunner, UnresolvedBackfillRecordedAndBlocksCompletionUntilRepaired) {
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(open_memory(db));
+    starling::persistence::MigrationRunner(db).migrate_to_latest();
+
+    char* err = nullptr;
+    ASSERT_EQ(sqlite3_exec(
+        db,
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,payload_inline,created_at) "
+        "VALUES('eng-bad-bf','default','user_provided','store','standard','internal','bad-bf','facade','1','1',0,'[]',1,'hbf','audit_retain',X'7b6e6f74','2026-05-20T14:35:00Z');"
+        "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+        "audience_json,turn_index,observed_at,provenance,content_id) "
+        "VALUES('default','eng-bad-bf','c0','alice','s-bf','[\"alice\"]',0,'2026-05-20T14:30:00Z','source_time','');"
+        "DELETE FROM migration_data_state WHERE name='backfill_source_content_ids_v1';",
+        nullptr, nullptr, &err), SQLITE_OK) << (err ? err : "");
+
+    // Wait: plain text "not" or invalid UTF-8 / truncated v3 forces failure: let's inject a valid v3 prefix with corrupt JSON!
+    ASSERT_EQ(sqlite3_exec(
+        db,
+        "UPDATE engrams SET payload_inline=CAST('@starling/source-turn-v3 {corrupt' AS BLOB) "
+        "WHERE id='eng-bad-bf'",
+        nullptr, nullptr, &err), SQLITE_OK) << (err ? err : "");
+
+    starling::persistence::MigrationRunner(db).migrate_to_latest();
+    EXPECT_EQ(count_rows(db,
+        "SELECT COUNT(*) FROM source_unit_backfill_unresolved WHERE engram_ref='eng-bad-bf' AND clause_id='c0'"), 1);
+    EXPECT_EQ(count_rows(db,
+        "SELECT COUNT(*) FROM migration_data_state WHERE name='backfill_source_content_ids_v1'"), 0);
+
+    // Repair payload_inline -> re-running clears unresolved table and marks completion.
+    const std::string good_payload =
+        "@starling/source-turn-v3 {\"speaker\":\"alice\",\"text\":\"repaired turn\","
+        "\"audience\":[\"alice\"],\"session_id\":\"s-bf\",\"turn_index\":0,"
+        "\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-05-20T14:30:00Z\"}";
+    {
+        sqlite3_stmt* s = nullptr;
+        ASSERT_EQ(sqlite3_prepare_v2(db, "UPDATE engrams SET payload_inline=?1 WHERE id='eng-bad-bf'",
+                                     -1, &s, nullptr), SQLITE_OK);
+        sqlite3_bind_blob(s, 1, good_payload.data(), static_cast<int>(good_payload.size()), SQLITE_TRANSIENT);
+        ASSERT_EQ(sqlite3_step(s), SQLITE_DONE);
+        sqlite3_finalize(s);
+    }
+    starling::persistence::MigrationRunner(db).migrate_to_latest();
+    EXPECT_EQ(count_rows(db, "SELECT COUNT(*) FROM source_unit_backfill_unresolved"), 0);
+    EXPECT_EQ(count_rows(db,
+        "SELECT COUNT(*) FROM migration_data_state WHERE name='backfill_source_content_ids_v1'"), 1);
+    sqlite3_close(db);
+}

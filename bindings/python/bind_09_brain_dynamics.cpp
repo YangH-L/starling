@@ -182,7 +182,8 @@ void bind_09_brain_dynamics(pybind11::module_& m) {
         .def_readwrite("recall_k",            &starling::hippocampus::WorkingSetParams::recall_k)
         .def_readwrite("include_volatile",    &starling::hippocampus::WorkingSetParams::include_volatile)
         .def_readwrite("strict_holder_scope", &starling::hippocampus::WorkingSetParams::strict_holder_scope)
-        .def_readwrite("as_of",               &starling::hippocampus::WorkingSetParams::as_of);
+        .def_readwrite("as_of",               &starling::hippocampus::WorkingSetParams::as_of)
+        .def_readwrite("use_holder_cutoff",   &starling::hippocampus::WorkingSetParams::use_holder_cutoff);
 
     py::class_<starling::hippocampus::ContextBlock>(m, "ContextBlock")
         .def_readonly("blocks",    &starling::hippocampus::ContextBlock::blocks)
@@ -209,7 +210,7 @@ void bind_09_brain_dynamics(pybind11::module_& m) {
              const std::string& interlocutor, const std::string& goal,
              int token_budget, int recall_k,
              bool include_volatile, bool strict_holder_scope,
-             const std::string& as_of) {
+             const std::string& as_of, bool use_holder_cutoff) {
               starling::hippocampus::WorkingSetParams p;
               p.tenant_id           = tenant_id;
               p.agent_id            = agent_id;
@@ -220,6 +221,7 @@ void bind_09_brain_dynamics(pybind11::module_& m) {
               p.include_volatile    = include_volatile;
               p.strict_holder_scope = strict_holder_scope;
               p.as_of               = as_of;
+              p.use_holder_cutoff   = use_holder_cutoff;
               return starling::hippocampus::build_working_set(adapter, retriever, p);
           },
           py::arg("adapter"), py::arg("retriever"),
@@ -229,6 +231,7 @@ void bind_09_brain_dynamics(pybind11::module_& m) {
           py::arg("include_volatile") = false,
           py::arg("strict_holder_scope") = false,
           py::arg("as_of") = std::string(),
+          py::arg("use_holder_cutoff") = false,
           py::call_guard<py::gil_scoped_release>());
 
     // ── P3.a3: reconsolidate.requested 显式触发(再巩固触发器 #4) ──

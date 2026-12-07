@@ -3,6 +3,7 @@
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
+#include "starling/vector/vector_math.hpp"
 #include "starling/vector/zvec_primary_key.hpp"
 
 #include <zvec/db/collection.h>
@@ -70,7 +71,7 @@ ZvecVectorIndex::ZvecVectorIndex(const std::string& store_path, int dimension)
 
 ZvecVectorIndex::~ZvecVectorIndex() = default;
 
-void ZvecVectorIndex::insert(persistence::Connection& /*conn*/,
+void ZvecVectorIndex::insert(persistence::Connection& conn,
                              std::string_view stmt_id, std::string_view tenant_id,
                              const std::vector<float>& vec) {
     if (static_cast<int>(vec.size()) != dim_)
@@ -95,6 +96,23 @@ void ZvecVectorIndex::insert(persistence::Connection& /*conn*/,
     if (!cleanup.has_value())
         throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " +
                                  cleanup.error().message());
+
+    if (persistence::detail::table_exists(conn.raw(), "zvec_vectors")) {
+        const char* sql =
+            "INSERT INTO zvec_vectors(tenant_id, stmt_id, vector_blob) "
+            "VALUES(?1, ?2, ?3) "
+            "ON CONFLICT(tenant_id, stmt_id) DO UPDATE SET vector_blob=excluded.vector_blob";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::insert zvec_vectors prepare");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        bind_sv(h.get(), 2, stmt_id);
+        const std::string blob = to_blob(vec);
+        sqlite3_bind_blob(h.get(), 3, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(h.get()) != SQLITE_DONE)
+            throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::insert zvec_vectors step");
+    }
 }
 
 std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn,
@@ -115,9 +133,9 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
                               query.size() * sizeof(float));
 
     // P2 #7 + P2 #6: 当被排除的候选占满初始 over-fetch 窗口时,加倍 fetch_k 重试,
-    // 若到达 max_fetch_k_ 上限仍未凑足 k 个且库中仍有候选,则退回 SQLite 合格全集完成精排。
-    int fetch_k = std::max(k * kOverFetch, 16);
+    // 若到达 max_fetch_k_ 上限仍未凑足 k 个且库中仍有候选,则退回 authoritative zvec_vectors 合格全集完成精排。
     const int cap = std::max(1, max_fetch_k_);
+    int fetch_k = std::min(cap, std::max(k * kOverFetch, 16));
     constexpr std::size_t kSqlBatch = 500;
 
     std::vector<ScoredId> out;
@@ -200,6 +218,50 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
         fetch_k = std::min(cap, fetch_k * 2);
     }
     if (hit_fetch_cap && static_cast<int>(out.size()) < k) {
+        if (persistence::detail::table_exists(conn.raw(), "zvec_vectors")) {
+            bool has_zvec_rows = false;
+            {
+                sqlite3_stmt* chk_raw = nullptr;
+                if (sqlite3_prepare_v2(
+                        conn.raw(),
+                        "SELECT 1 FROM zvec_vectors WHERE tenant_id = ?1 LIMIT 1",
+                        -1, &chk_raw, nullptr) == SQLITE_OK) {
+                    StmtHandle ch(chk_raw);
+                    bind_sv(ch.get(), 1, scope.tenant_id);
+                    has_zvec_rows = (sqlite3_step(ch.get()) == SQLITE_ROW);
+                }
+            }
+            if (has_zvec_rows) {
+                const std::string exact_sql =
+                    "SELECT zv.stmt_id, zv.vector_blob "
+                    "FROM zvec_vectors zv "
+                    "JOIN statements s ON s.id = zv.stmt_id AND s.tenant_id = zv.tenant_id "
+                    "WHERE zv.tenant_id = :scope_tenant" +
+                    search_scope_sql_where("s");
+                sqlite3_stmt* eraw = nullptr;
+                if (sqlite3_prepare_v2(conn.raw(), exact_sql.c_str(), -1, &eraw, nullptr) != SQLITE_OK)
+                    throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::search_topk exact prepare");
+                StmtHandle eh(eraw);
+                const int tidx = sqlite3_bind_parameter_index(eh.get(), ":scope_tenant");
+                bind_sv(eh.get(), tidx, scope.tenant_id);
+                bind_search_scope_where(eh.get(), scope);
+                std::vector<ScoredId> exact;
+                while (sqlite3_step(eh.get()) == SQLITE_ROW) {
+                    std::string sid = column_text_exact(eh.get(), 0);
+                    const void* bp = sqlite3_column_blob(eh.get(), 1);
+                    const int bb = sqlite3_column_bytes(eh.get(), 1);
+                    if (bp == nullptr || bb <= 0) continue;
+                    std::string blob(static_cast<const char*>(bp), static_cast<std::size_t>(bb));
+                    exact.push_back({std::move(sid), cosine(query, from_blob(blob))});
+                }
+                std::sort(exact.begin(), exact.end(),
+                          [](const ScoredId& a, const ScoredId& b) { return a.score > b.score; });
+                if (static_cast<int>(exact.size()) > k) {
+                    exact.resize(static_cast<std::size_t>(k));
+                }
+                return exact;
+            }
+        }
         auto exact = SqliteBlobVectorIndex().search_topk(conn, query, k, scope);
         if (!exact.empty()) {
             return exact;
@@ -208,7 +270,7 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
     return out;
 }
 
-void ZvecVectorIndex::remove(persistence::Connection& /*conn*/,
+void ZvecVectorIndex::remove(persistence::Connection& conn,
                              std::string_view stmt_id,
                              std::string_view tenant_id) {
     // Delete both the v1 tenant key and the pre-v1 global alias during rolling
@@ -218,6 +280,17 @@ void ZvecVectorIndex::remove(persistence::Connection& /*conn*/,
     auto r = coll_->Delete(pks);
     if (!r.has_value())
         throw std::runtime_error("ZvecVectorIndex::remove: " + r.error().message());
+    if (persistence::detail::table_exists(conn.raw(), "zvec_vectors")) {
+        const char* sql = "DELETE FROM zvec_vectors WHERE tenant_id = ?1 AND stmt_id = ?2";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::remove zvec_vectors prepare");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        bind_sv(h.get(), 2, stmt_id);
+        if (sqlite3_step(h.get()) != SQLITE_DONE)
+            throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::remove zvec_vectors step");
+    }
 }
 
 }  // namespace starling::vector

@@ -57,13 +57,14 @@ void bind_search_scope_where(sqlite3_stmt* stmt, const SearchScope& scope) {
     const std::string holder = scope.holder_id.value_or("");
     const std::string persp = scope.holder_perspective.value_or("");
     const std::string as_of = scope.as_of_iso8601.value_or("");
+    const std::string viewer = scope.viewer_id.value_or(holder);
     bind_named_sv(":scope_holder", holder);
     bind_named_sv(":scope_persp", persp);
     bind_named_int(":scope_visible_only", scope.visible_only ? 1 : 0);
     bind_named_int(":scope_include_volatile", scope.include_volatile ? 1 : 0);
     bind_named_int(":scope_exclude_tom", scope.exclude_tom_inferred ? 1 : 0);
     bind_named_int(":scope_exclude_stmt_obj", scope.exclude_statement_objects ? 1 : 0);
-    bind_named_sv(":scope_viewer", holder);
+    bind_named_sv(":scope_viewer", viewer);
     bind_named_sv(":scope_as_of", as_of);
 }
 

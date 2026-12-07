@@ -669,13 +669,20 @@ def test_actio_fractional_offset_timestamps_and_schema40_read_only(tmp_path):
     finally:
         eng.close()
 
-    # Strip migration 0041 from SQLite file to simulate authentic schema-40 read-only seed (P1 #8).
+    # Strip migrations 0041+0042 from SQLite file to simulate authentic schema-40 read-only seed (P1 #8).
     with sqlite3.connect(db_path) as conn:
         conn.execute("DROP TABLE shared_source_events")
+        conn.execute("DROP TABLE IF EXISTS holder_read_cutoffs")
+        conn.execute("DROP TABLE IF EXISTS commitment_transitions")
+        conn.execute("DROP TABLE IF EXISTS source_unit_backfill_unresolved")
+        conn.execute("DROP TABLE IF EXISTS zvec_vectors")
+        conn.execute("ALTER TABLE statements DROP COLUMN audience_authoritative")
+        conn.execute("ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance")
+        conn.execute("ALTER TABLE commitment_triggers DROP COLUMN fired_at")
         conn.execute("DROP INDEX IF EXISTS idx_source_unit_meta_content_id")
         conn.execute("ALTER TABLE source_unit_meta DROP COLUMN content_id")
         conn.execute("ALTER TABLE events DROP COLUMN audience_json")
-        conn.execute("DELETE FROM schema_migrations WHERE version=41")
+        conn.execute("DELETE FROM schema_migrations WHERE version>=41")
         conn.commit()
 
     eng_s40 = DashboardEngine(_ctx(tmp_path, name="w-ts", source_lane=lane, read_only=True), {})
@@ -963,5 +970,95 @@ def test_source_vector_model_mismatch_raises_recall_degraded(tmp_path):
 
         with pytest.raises(starling.RecallDegradedError):
             eng.plan_query("vector model", holder="alice", strict=True, filter_source_by_tau=True)
+    finally:
+        eng.close()
+
+
+def test_0042_holder_cutoff_and_resolved_audience_across_all_engine_reads(tmp_path):
+    """Contract 0042: DashboardEngine supports advance_holder_cutoff, resolved_audience, and use_holder_cutoff across all 5 M5 reads."""
+    lane = {
+        "enabled": True,
+        "tau_source": 0.1,
+        "model": "stub",
+        "dim": 8,
+        "k_source": 10,
+        "chunk_byte_budget": 16000,
+    }
+    eng = DashboardEngine(_ctx(tmp_path, name="w-cut-eng", source_lane=lane), {})
+    fake = _core.FakeLLMAdapter()
+    eng.llm = fake
+    try:
+        eng._core.frontier.record_group_membership(
+            eng.tenant, "alice", "squad", "2026-06-01T00:00:00Z", eng._core.conn
+        )
+        eng._core.frontier.record_group_membership(
+            eng.tenant, "bob", "squad", "2026-06-01T00:00:00Z", eng._core.conn
+        )
+        ret = eng.retain_source_turns(
+            "cut-key",
+            [{
+                "speaker": "alice",
+                "text": "Cutoff group lighthouse signal",
+                "session_id": "s-cut",
+                "turn_index": 0,
+                "audience": ["group:squad"],
+                "provenance": "source_time",
+                "turn_id": None,
+                "observed_at": "2026-06-20T00:00:00Z",
+            }],
+            ["alice", "bob"],
+            required_holder="alice",
+            advance_holder_cutoff=True,
+        )
+        assert ret["outcome"] == "accepted"
+        assert ret["resolved_audience"] == ["alice", "bob"]
+
+        # Seed future statement + nested belief + commitment at 2026-06-18 (earlier than cutoff 06-20, later than query 06-05).
+        fake.set_default_response(_COMMIT_JSON, True, "")
+        with sqlite3.connect(eng._db_path) as conn:
+            conn.execute(
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,"
+                "object_kind,object_value,canonical_object_hash,canonical_object_hash_version,"
+                "modality,polarity,confidence,observed_at,salience,affect_json,activation,"
+                "last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+                "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES "
+                "('s-cut-leaf','w-cut-eng','alice','first_person','cognizer','bob','likes','str',"
+                "'cutoff espresso','h-cl','v1','BELIEVES','pos',0.9,'2026-06-18T00:00:00Z',0.8,'{}',0.0,"
+                "'2026-06-18T00:00:00Z','user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,"
+                "'2026-06-18T00:00:00Z','2026-06-18T00:00:00Z'),"
+                "('s-cut-nest','w-cut-eng','bob','first_person','cognizer','alice','believes','statement',"
+                "'s-cut-leaf','h-cn','v1','believes','pos',0.85,'2026-06-18T00:00:00Z',0.7,'{}',0.0,"
+                "'2026-06-18T00:00:00Z','tom_inferred','[]','[\"bob\"]',1,'consolidated','approved',1,"
+                "'2026-06-18T00:00:00Z','2026-06-18T00:00:00Z'),"
+                "('s-cut-cm','w-cut-eng','alice','first_person','cognizer','bob','promises','str',"
+                "'deliver cutoff milestone','h-cc','v1','COMMITS','pos',0.9,'2026-06-18T00:00:00Z',0.9,'{}',0.0,"
+                "'2026-06-18T00:00:00Z','user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,"
+                "'2026-06-18T00:00:00Z','2026-06-18T00:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO commitments(tenant_id,stmt_id,state,broken_count,deadline,created_at,updated_at) VALUES "
+                "('w-cut-eng','s-cut-cm','ACTIVE',0,'2026-07-01T00:00:00Z','2026-06-18T00:00:00Z','2026-06-18T00:00:00Z')"
+            )
+            conn.commit()
+        eng.embed_pending("2026-06-21T00:00:00Z")
+
+        cid = ret["unit_content_ids"][0]
+        early = "2026-06-05T00:00:00Z"
+
+        # Default use_holder_cutoff=False hides future 06-18 / 06-20 entries at as_of=06-05.
+        assert eng.resolve_source_units([cid], holder="bob", as_of=early)["units"][cid] == "missing"
+        assert eng.plan_query("lighthouse espresso", holder="bob", as_of=early, filter_source_by_tau=False)["source_results"] == []
+        assert "cutoff espresso" not in eng.working_set("alice", goal="espresso", holder="bob", as_of=early)["render"]
+        assert eng.nested_beliefs("alice", holder="bob", as_of=early) == []
+        assert eng.commitments(holder="alice", about="cutoff", as_of=early) == []
+
+        # With use_holder_cutoff=True, holder_read_cutoffs (06-20) overrides early as_of across all 5 reads!
+        assert eng.resolve_source_units([cid], holder="bob", as_of=early, use_holder_cutoff=True)["units"][cid]["text"] == "Cutoff group lighthouse signal"
+        pq_on = eng.plan_query("lighthouse signal", holder="bob", as_of=early, filter_source_by_tau=False, use_holder_cutoff=True)
+        assert pq_on["source_results"]
+        assert "deliver cutoff milestone" in eng.working_set("bob", goal="espresso", holder="alice", as_of=early, strict_holder_scope=True, use_holder_cutoff=True)["render"]
+        assert len(eng.nested_beliefs("alice", holder="bob", as_of=early, use_holder_cutoff=True)) == 1
+        assert len(eng.commitments(holder="alice", about="cutoff", as_of=early, use_holder_cutoff=True)) == 1
     finally:
         eng.close()

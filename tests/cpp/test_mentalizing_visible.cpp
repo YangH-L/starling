@@ -400,4 +400,74 @@ TEST(MentalizingVisible, NanosecondAndYear9999AsOfPrecision) {
         *adapter, frontier, "alice", "nano", kTenant, "9999-12-31T23:59:59.5Z").size(), 1u);
 }
 
+TEST(MentalizingVisible, MaxUnwrapRedactsTargetUuidAtDepthOneAndSupportsHolderCutoffs) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+
+    auto insert_stmt = [&](const std::string& id, const std::string& holder,
+                           const std::string& subj, const std::string& pred,
+                           const std::string& kind, const std::string& obj,
+                           const std::string& observed_at, const std::string& pb_json,
+                           int depth = 0) {
+        persistence::Stmt st(
+            conn.raw(),
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,"
+            "predicate,object_kind,object_value,canonical_object_hash,"
+            "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "salience,affect_json,activation,last_accessed,provenance,evidence_json,"
+            "perceived_by_json,consolidation_state,review_status,nesting_depth,"
+            "created_at,updated_at) VALUES("
+            "?1,'t1',?2,'first_person','cognizer',?3,?4,?5,?6,?7,'v1','believes','pos',0.9,"
+            "?8,0.5,'{}',0.0,?8,'user_input','[]',?9,'consolidated','approved',?10,?8,?8)");
+        st.bind(id, holder, subj, pred, kind, obj, "h-" + id, observed_at, pb_json, depth);
+        st.step_done();
+    };
+
+    // P2 #1: 2-level chain with max_unwrap=1 must redact level-1 statement's target UUID child!
+    insert_stmt("secret-uuid-beyond-cap", "carol", "vault", "code", "str", "secret_val",
+                "2026-06-10T00:00:00Z", R"(["alice","bob","carol"])", 0);
+    insert_stmt("mid-at-cap", "bob", "carol", "believes", "statement", "secret-uuid-beyond-cap",
+                "2026-06-10T00:00:00Z", R"(["alice","bob"])", 1);
+    insert_stmt("outer-at-cap", "alice", "bob", "believes", "statement", "mid-at-cap",
+                "2026-06-10T00:00:00Z", R"(["alice"])", 2);
+
+    const auto capped = what_does_X_think_Y_believes(
+        *adapter, "alice", "bob", kTenant, "2026-06-12T00:00:00Z", /*max_unwrap=*/1);
+    ASSERT_EQ(capped.size(), 1u);
+    EXPECT_EQ(capped[0].outer.id, "outer-at-cap");
+    EXPECT_EQ(capped[0].inner.id, "mid-at-cap");
+    EXPECT_EQ(capped[0].inner.object_value, "[redacted]");
+    ASSERT_EQ(capped[0].chain.size(), 1u);
+    EXPECT_EQ(capped[0].chain[0].object_value, "[redacted]");
+
+    // 0042 use_holder_cutoff for nested_beliefs + who_committed_visible:
+    insert_stmt("leaf-cutoff", "bob", "beacon", "status", "str", "lit",
+                "2026-06-20T00:00:00Z", R"(["alice","bob"])", 0);
+    insert_stmt("outer-cutoff", "alice", "bob", "believes", "statement", "leaf-cutoff",
+                "2026-06-20T00:00:00Z", R"(["alice"])", 1);
+    seed_commitment(conn, "c-cutoff", "alice", "deliver cutoff patch", "[]",
+                    "consolidated", "approved", "NULL", "NULL", "ACTIVE", "2026-07-01T00:00:00Z");
+    conn.exec("UPDATE statements SET observed_at='2026-06-20T00:00:00Z' WHERE id='c-cutoff'");
+    conn.exec("UPDATE commitments SET created_at='2026-06-20T00:00:00Z' WHERE stmt_id='c-cutoff'");
+    conn.exec("INSERT INTO holder_read_cutoffs(tenant_id,holder_id,cutoff_ts) "
+              "VALUES('t1','alice','2026-06-25T00:00:00Z')");
+
+    // Query at as_of = 06-12: use_holder_cutoff=false hides both 06-20 items; use_holder_cutoff=true reveals them!
+    EXPECT_EQ(what_does_X_think_Y_believes(
+                  *adapter, "alice", "bob", kTenant, "2026-06-12T00:00:00Z",
+                  4, false, /*use_holder_cutoff=*/false).size(), 1u);  // only outer-at-cap
+    EXPECT_EQ(what_does_X_think_Y_believes(
+                  *adapter, "alice", "bob", kTenant, "2026-06-12T00:00:00Z",
+                  4, false, /*use_holder_cutoff=*/true).size(), 2u);   // + outer-cutoff
+
+    EXPECT_TRUE(who_committed_visible(
+        *adapter, frontier, "alice", "cutoff", kTenant, "2026-06-12T00:00:00Z",
+        true, /*use_holder_cutoff=*/false).empty());
+    EXPECT_EQ(who_committed_visible(
+        *adapter, frontier, "alice", "cutoff", kTenant, "2026-06-12T00:00:00Z",
+        true, /*use_holder_cutoff=*/true).size(), 1u);
+}
+
 }  // namespace starling::tom::mentalizing

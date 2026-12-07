@@ -1039,7 +1039,8 @@ class DashboardEngine:
         return len(json.loads(out).get("engram_refs") or ())
 
     def remember(self, text: str, *, holder=None, interlocutor=None, now=None,
-                 provider: str | None = None, clear_generation: int | None = None) -> dict:
+                 provider: str | None = None, clear_generation: int | None = None,
+                 audience=None) -> dict:
         """三相落锁(方案2 + option B 收尾):belief+gf+episodic extraction 段全在
         锁外,prepare/commit 持锁。episodic LLM 已出锁(commit 内 episodic 只做纯
         DB persist)。provider 解析为局部 adapter 传入 extract/commit(避拆锁后全局
@@ -1058,8 +1059,9 @@ class DashboardEngine:
                 raise _LLMNotConfigured(
                     "remember requires an llm adapter (bind the extraction role "
                     "or pass a configured provider)")
+            extra = {} if audience is None else {"audience": audience}
             bundle = self._core.remember_prepare(
-                text, holder=holder, interlocutor=interlocutor, now=now)
+                text, holder=holder, interlocutor=interlocutor, now=now, **extra)
         extracted = self._core.remember_extract(bundle, llm=extraction)  # ② 锁外 LLM
         with self._lock:                                    # ③ persist + episodic + 写
             out = self._core.remember_commit(bundle, extracted, llm=extraction)
@@ -1180,7 +1182,8 @@ class DashboardEngine:
     def retain_source_turns(self, key: str, turns, allowed_holders, *,
                             created_at=None, epoch: str = "2026-01-01T00:00:00Z",
                             allow_observer_only: bool = False,
-                            required_holder: str | None = None) -> dict:
+                            required_holder: str | None = None,
+                            advance_holder_cutoff: bool = False) -> dict:
         """原子幂等写入左脑原文话轮（无需抽取 LLM）。只读引擎 world_read_only。"""
         self._require_writable()
         with self._lock:
@@ -1188,16 +1191,19 @@ class DashboardEngine:
                 key, turns, allowed_holders,
                 created_at=created_at, epoch=epoch,
                 allow_observer_only=allow_observer_only,
-                holder=required_holder)
+                holder=required_holder,
+                advance_holder_cutoff=advance_holder_cutoff)
         if out.get("outcome") == "accepted":
             self._notify_commit()
         return out
 
-    def resolve_source_units(self, content_ids, *, holder: str, as_of=None) -> dict:
+    def resolve_source_units(self, content_ids, *, holder: str, as_of=None,
+                             use_holder_cutoff: bool = False) -> dict:
         """按 64-hex content_id 或唯一 12-hex 前缀查 holder 可见原文单元。"""
         with self._lock, self._read_only_rejections():
             units = self._core.resolve_source_units(
-                content_ids, holder=holder, as_of=as_of)
+                content_ids, holder=holder, as_of=as_of,
+                use_holder_cutoff=use_holder_cutoff)
             return {"units": units}
 
     def abandon_event(self, key: str, *, holder: str) -> None:
@@ -1348,7 +1354,8 @@ class DashboardEngine:
                    intent: str = "FACT_LOOKUP", perspective=None,
                    target=None, subject=None, predicate=None,
                    k: int = 10, as_of=None, include_volatile: bool = True,
-                   strict: bool = True, filter_source_by_tau: bool = True) -> dict:
+                   strict: bool = True, filter_source_by_tau: bool = True,
+                   use_holder_cutoff: bool = False) -> dict:
         """P3.a1 检索规划(9 意图 + 8 标签 + 拒答);JSON-able 摘要给路由层。"""
         with self._lock, self._read_only_rejections():
             self._require_embedding_unchanged()   # 规划里的语义召回要嵌入查询词
@@ -1358,7 +1365,8 @@ class DashboardEngine:
                 k=k, now=as_of, querier=holder,
                 include_volatile=include_volatile,
                 filter_source_by_tau=filter_source_by_tau,
-                strict_semantic=strict)
+                strict_semantic=strict,
+                use_holder_cutoff=use_holder_cutoff)
             rc = r.receipt
             cc = rc.candidate_counts
             cids = (self._core.content_ids([e.row.id for e in r.entries])
@@ -1837,7 +1845,8 @@ class DashboardEngine:
                     holder: str | None = None,
                     include_volatile: bool = True,
                     strict_holder_scope: bool = True,
-                    as_of=None) -> dict:
+                    as_of=None,
+                    use_holder_cutoff: bool = False) -> dict:
         """Like Memory.render_working_set but returns a JSON-able dict (API shape)."""
         with self._lock, self._read_only_rejections():
             self._require_embedding_unchanged()   # relevant_memories 走语义召回
@@ -1846,7 +1855,8 @@ class DashboardEngine:
                 recall_k=recall_k, holder=holder,
                 include_volatile=include_volatile,
                 strict_holder_scope=strict_holder_scope,
-                as_of=as_of)
+                as_of=as_of,
+                use_holder_cutoff=use_holder_cutoff)
             return {"render": cb.render(),
                     "blocks": [{"label": b.label, "title": b.title,
                                 "content": b.content, "tokens": b.token_estimate}
@@ -1854,12 +1864,14 @@ class DashboardEngine:
                     "truncated": list(cb.truncated)}
 
     def nested_beliefs(self, about: str, *, holder: str, as_of=None,
-                       max_unwrap: int = 4, include_volatile: bool = True) -> list[dict]:
+                       max_unwrap: int = 4, include_volatile: bool = True,
+                       use_holder_cutoff: bool = False) -> list[dict]:
         """二阶 / 多阶心智嵌套信念，按 holder 隔离返回 JSON-ready 列表。"""
         with self._lock, self._read_only_rejections():
             items = self._core.nested_beliefs(
                 about, holder=holder, as_of=as_of,
-                max_unwrap=max_unwrap, include_volatile=include_volatile)
+                max_unwrap=max_unwrap, include_volatile=include_volatile,
+                use_holder_cutoff=use_holder_cutoff)
             cids = (self._core.content_ids([item.outer.id for item in items])
                     if items else {})
             return [
@@ -1884,12 +1896,14 @@ class DashboardEngine:
             ]
 
     def commitments(self, *, holder: str, about: str = "", as_of=None,
-                    include_volatile: bool = True) -> list[dict]:
+                    include_volatile: bool = True,
+                    use_holder_cutoff: bool = False) -> list[dict]:
         """视角受限的活跃承诺查询（C++ who_committed_visible），返回 JSON-ready 列表。"""
         with self._lock, self._read_only_rejections():
             items = self._core.commitments(
                 holder=holder, about=about, as_of=as_of,
-                include_volatile=include_volatile)
+                include_volatile=include_volatile,
+                use_holder_cutoff=use_holder_cutoff)
             cids = (self._core.content_ids([item.stmt.id for item in items])
                     if items else {})
             return [

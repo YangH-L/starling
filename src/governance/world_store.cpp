@@ -837,7 +837,11 @@ void set_auto_snapshot(RegistryDb& reg, const std::string& world, const AutoSnap
 
 std::string snapshot_world_time(const std::string& db_path, const std::string& tenant) {
     std::error_code err;
-    if (!fs::exists(db_path, err)) { return {}; }
+    const bool exists = fs::exists(db_path, err);
+    if (err) {
+        throw WorldStoreError("snapshot_failed", db_path + ": " + err.message());
+    }
+    if (!exists) { return {}; }
     try {
         const auto handle = open_read_only(db_path);
         return world_time_on(handle.get(), tenant);
@@ -856,11 +860,23 @@ WorldStats world_stats(const std::string& db_path, const std::string& tenant,
                        persistence::ReadOnlyFreeze freeze) {
     WorldStats stats;
     std::error_code err;
-    if (!fs::exists(db_path, err)) { return stats; }
+    const bool exists = fs::exists(db_path, err);
+    if (err) {
+        throw WorldStoreError("snapshot_failed", db_path + ": " + err.message());
+    }
+    if (!exists) { return stats; }
     const auto main_size = fs::file_size(db_path, err);
-    if (!err) { stats.db_bytes += static_cast<std::int64_t>(main_size); }
-    const auto wal_size = fs::file_size(db_path + "-wal", err);   // 不存在时按 0 计
-    if (!err) { stats.db_bytes += static_cast<std::int64_t>(wal_size); }
+    if (err) {
+        throw WorldStoreError("snapshot_failed", db_path + ": " + err.message());
+    }
+    stats.db_bytes += static_cast<std::int64_t>(main_size);
+    std::error_code wal_err;
+    const auto wal_size = fs::file_size(db_path + "-wal", wal_err);   // 不存在时按 0 计
+    if (!wal_err) {
+        stats.db_bytes += static_cast<std::int64_t>(wal_size);
+    } else if (wal_err != std::errc::no_such_file_or_directory) {
+        throw WorldStoreError("snapshot_failed", db_path + "-wal: " + wal_err.message());
+    }
     try {
         const auto handle = open_read_only(db_path, freeze);
         stats.live_bytes = live_bytes_of(handle.get());
@@ -881,7 +897,11 @@ WorldStats world_stats(const std::string& db_path, const std::string& tenant,
 std::string world_digest(const std::string& db_path, const std::string& tenant,
                          persistence::ReadOnlyFreeze freeze) {
     std::error_code err;
-    if (!fs::exists(db_path, err)) { return {}; }
+    const bool exists = fs::exists(db_path, err);
+    if (err) {
+        throw WorldStoreError("snapshot_failed", db_path + ": " + err.message());
+    }
+    if (!exists) { return {}; }
     try {
         return digest_of_file(db_path, tenant, freeze);
     } catch (const WorldStoreError&) {
@@ -900,7 +920,11 @@ void verify_world_tenant(const std::string& db_path, const std::string& tenant) 
 void verify_world_tenant(const std::string& db_path, const std::string& tenant,
                          persistence::ReadOnlyFreeze freeze) {
     std::error_code err;
-    if (!fs::exists(db_path, err)) { return; }   // 新世界：库留到首次激活才建
+    const bool exists = fs::exists(db_path, err);
+    if (err) {
+        throw WorldStoreError("snapshot_failed", db_path + ": " + err.message());
+    }
+    if (!exists) { return; }   // 新世界：库留到首次激活才建
     try {
         const auto handle = open_read_only(db_path, freeze);
         std::vector<std::string> tables;
@@ -966,7 +990,11 @@ SnapshotEntry take_snapshot(RegistryDb& reg, const std::string& world,
     // 库文件不存在（世界从未激活）：在打开连接前拒绝，否则 mode=ro 只会报含糊的
     // "unable to open database file"。
     std::error_code exists_err;
-    if (!fs::exists(entry.db_path, exists_err)) {
+    const bool db_exists_check = fs::exists(entry.db_path, exists_err);
+    if (exists_err) {
+        throw WorldStoreError("snapshot_failed", entry.db_path + ": " + exists_err.message());
+    }
+    if (!db_exists_check) {
         throw WorldStoreError("snapshot_failed",
                               "database file " + entry.db_path + " does not exist");
     }
@@ -1749,7 +1777,11 @@ const SnapshotEntry* newest_snapshot(const std::vector<SnapshotEntry>& listed, c
 // 库里有没有这个会话的 unit（按租户）。库文件或表不存在算没有。
 bool session_known(const WorldRecord& entry, const std::string& session_id) {
     std::error_code err;
-    if (!fs::exists(entry.db_path, err)) { return false; }
+    const bool exists = fs::exists(entry.db_path, err);
+    if (err) {
+        throw WorldStoreError("snapshot_failed", entry.db_path + ": " + err.message());
+    }
+    if (!exists) { return false; }
     return with_read_only(entry.db_path, read_only_freeze_for(entry), [&](sqlite3* dbh) {
         if (!table_exists(dbh, "source_unit_meta")) { return false; }
         persistence::Stmt query(dbh, "SELECT 1 FROM source_unit_meta "
@@ -1762,7 +1794,11 @@ bool session_known(const WorldRecord& entry, const std::string& session_id) {
 // 当前的内容标记；库文件不存在时为空串（与「没有内容」相同）。
 std::string current_content_mark(const WorldRecord& entry) {
     std::error_code err;
-    if (!fs::exists(entry.db_path, err)) { return {}; }
+    const bool exists = fs::exists(entry.db_path, err);
+    if (err) {
+        throw WorldStoreError("snapshot_failed", entry.db_path + ": " + err.message());
+    }
+    if (!exists) { return {}; }
     return with_read_only(entry.db_path, read_only_freeze_for(entry),
                           [&](sqlite3* dbh) { return content_mark_on(dbh, entry.tenant); });
 }
@@ -1877,7 +1913,11 @@ SessionList list_sessions(const RegistryDb& reg, const std::string& world, std::
     }
     SessionList out;
     std::error_code err;
-    if (!fs::exists(entry.db_path, err)) { return out; }
+    const bool exists = fs::exists(entry.db_path, err);
+    if (err) {
+        throw WorldStoreError("snapshot_failed", entry.db_path + ": " + err.message());
+    }
+    if (!exists) { return out; }
     with_read_only(entry.db_path, read_only_freeze_for(entry), [&](sqlite3* dbh) {
         if (!table_exists(dbh, "source_unit_meta")) { return; }
         // 一个读事务（这是独立的只读连接，不是引擎连接）：总数、无时间计数与各行出自
@@ -2129,7 +2169,11 @@ ForkResult fork_world(RegistryDb& reg, const std::string& source, const std::str
         from = snap.path;
     } else {
         std::error_code exists_err;
-        if (!fs::exists(from, exists_err)) {
+        const bool db_exists = fs::exists(from, exists_err);
+        if (exists_err) {
+            throw WorldStoreError("snapshot_failed", from.string() + ": " + exists_err.message());
+        }
+        if (!db_exists) {
             throw WorldStoreError("snapshot_failed",
                                   "database file of '" + source + "' does not exist");
         }

@@ -466,5 +466,61 @@ TEST(BeliefTracker, LegacyReplayWithInferredInterlocutorEqualSelfRequiresWitness
         0);
 }
 
+TEST(BeliefTracker, EvidenceAppendedNeverReinstatesRejectedInferredAudienceOrBackdatedGrant) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+
+    insert_engram(conn, "eng-inferred-aud", "default", "facade");
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO events(tenant_id,holder_id,key,state,text,text_sha256,engram_ref,"
+        "statement_ids_json,seq,interlocutor,incarnation,audience_json) "
+        "VALUES('default','alice','k-inf','committed','txt','sha','eng-inferred-aud','[]',1,'bob','inc','[\"alice\"]')",
+        nullptr, nullptr, nullptr));
+
+    // Legacy non-authoritative statement (audience_authoritative=0) includes bob in perceived_by_json.
+    insert_statement_row(conn, "s-inf-1", "default", "alice", "eng-inferred-aud",
+                         R"(["alice","bob"])");
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-inferred-aud\"}]', "
+        "audience_authoritative=0 WHERE id='s-inf-1'",
+        nullptr, nullptr, nullptr));
+
+    // Later witness for ordinary holder 'dan' via authoritative source_documents at T2=2026-06-15.
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) "
+        "VALUES('default','dan','eng-inferred-aud','2026-06-15T00:00:00Z')",
+        nullptr, nullptr, nullptr));
+
+    append_bus_event(conn, "evidence.appended", "eng-inferred-aud", "default",
+                     R"({"engram_id":"eng-inferred-aud","content_hash":"deadbeef","retention_mode":"keep","source_kind":"user_provided","tenant_id":"default"})",
+                     "ikey-inf-ea");
+    const auto stats = tick_one_batch(*adapter);
+    EXPECT_EQ(stats.events_processed, 1);
+
+    // P1 #3: Rejected interlocutor 'bob' must NOT receive presence or accessible_source!
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_presence_log WHERE cognizer_id='bob' AND engram_id='eng-inferred-aud'"),
+        0);
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_frontier_facts WHERE cognizer_id='bob' AND source_engram_id='eng-inferred-aud'"),
+        0);
+
+    // P1 #1: 'dan' witness is at T2=2026-06-15 (later than engram.created_at 05-26), so grant MUST be >= T2.
+    sqlite3_stmt* raw = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(
+        conn.raw(),
+        "SELECT asserted_at FROM cognizer_frontier_facts "
+        "WHERE tenant_id='default' AND cognizer_id='dan' AND source_engram_id='eng-inferred-aud' "
+        "  AND fact_kind='accessible_source'",
+        -1, &raw, nullptr));
+    StmtHandle h(raw);
+    ASSERT_EQ(SQLITE_ROW, sqlite3_step(h.get()));
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0))),
+              "2026-06-15T00:00:00Z");
+}
+
 }  // namespace
 }  // namespace starling::tom::belief_tracker

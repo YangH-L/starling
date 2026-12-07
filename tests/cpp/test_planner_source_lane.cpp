@@ -524,12 +524,19 @@ TEST(PlannerSourceLane, Schema40ReadOnlySeedRecallsSourcesAndComputesContentId) 
         cognizer::KnowledgeFrontier frontier(*rw);
         frontier.record_presence_from_statement("default", {"alice"}, engram_id,
                                                 "2026-06-01T00:00:00Z", conn);
-        // Downgrade to schema 40 shape (drop content_id & shared_source_events).
+        // Downgrade to schema 40 shape (drop 0042 + 0041 objects).
+        conn.exec("DROP TABLE IF EXISTS holder_read_cutoffs;");
+        conn.exec("DROP TABLE IF EXISTS commitment_transitions;");
+        conn.exec("DROP TABLE IF EXISTS source_unit_backfill_unresolved;");
+        conn.exec("DROP TABLE IF EXISTS zvec_vectors;");
+        conn.exec("ALTER TABLE statements DROP COLUMN audience_authoritative;");
+        conn.exec("ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;");
+        conn.exec("ALTER TABLE commitment_triggers DROP COLUMN fired_at;");
         conn.exec("DROP TABLE shared_source_events;");
         conn.exec("DROP INDEX IF EXISTS idx_source_unit_meta_content_id;");
         conn.exec("ALTER TABLE source_unit_meta DROP COLUMN content_id;");
         conn.exec("ALTER TABLE events DROP COLUMN audience_json;");
-        conn.exec("DELETE FROM schema_migrations WHERE version=41;");
+        conn.exec("DELETE FROM schema_migrations WHERE version>=41;");
         rw->close();
     }
 

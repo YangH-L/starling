@@ -209,6 +209,7 @@ struct SharedSourceEventOutcome {
     std::string outcome;
     std::vector<std::string> engram_refs;
     std::vector<std::string> unit_content_ids;
+    std::vector<std::string> resolved_audience;
     std::size_t documents = 0;
     std::size_t turns = 0;
     std::size_t audience_rows = 0;
@@ -227,7 +228,8 @@ SharedSourceEventOutcome retain_shared_source_event(
     std::string_view created_at,
     std::string_view epoch_iso = "2026-01-01T00:00:00Z",
     bool allow_observer_only = false,
-    std::string_view required_holder = "");
+    std::string_view required_holder = "",
+    bool advance_holder_cutoff = false);
 
 struct ResolvedSourceUnit {
     std::string content_id;
@@ -248,6 +250,7 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
     std::string_view tenant_id,
     std::string_view holder,
     const std::vector<std::string>& content_ids,
-    std::string_view as_of_iso8601);
+    std::string_view as_of_iso8601,
+    bool use_holder_cutoff = false);
 
 }  // namespace starling::memoryops

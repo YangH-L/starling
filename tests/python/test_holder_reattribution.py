@@ -41,7 +41,7 @@ def test_flag_on_attributes_narrated_desire_to_character(tmp_path):
         str(tmp_path / "on.db"), agent="narrator",
         llm=starling.make_stub_llm(default_response=_DESIRE_JSON),
         extraction=ExtractionConfig(attribute_first_order_mental_to_holder=True))
-    mem.remember(_STORY)
+    mem.remember(_STORY, audience=["narrator", "Xiao Hong"])
     # tick() consolidates volatile rows so mental_state_of (which filters
     # consolidation_state IN ('consolidated','archived')) can find them.
     mem.tick()
@@ -53,6 +53,22 @@ def test_flag_on_attributes_narrated_desire_to_character(tmp_path):
     ms_narr = mental_state_of(mem._rt.adapter, x="narrator", tenant_id=mem._core.tenant)
     assert "amusement park" not in _desire_objs(ms_narr), (
         f"desire leaked onto the agent holder; got {_desire_objs(ms_narr)}")
+
+
+def test_flag_on_solo_observation_keeps_agent_holder(tmp_path):
+    # P1 #8: solo observation without shared audience / witness must NOT fabricate
+    # a witness or re-attribute private desires away from observing holder.
+    mem = starling.Memory.open(
+        str(tmp_path / "solo.db"), agent="narrator",
+        llm=starling.make_stub_llm(default_response=_DESIRE_JSON),
+        extraction=ExtractionConfig(attribute_first_order_mental_to_holder=True))
+    mem.remember(_STORY)
+    mem.tick()
+
+    ms_narr = mental_state_of(mem._rt.adapter, x="narrator", tenant_id=mem._core.tenant)
+    assert "amusement park" in _desire_objs(ms_narr)
+    ms_char = mental_state_of(mem._rt.adapter, x="Xiao Hong", tenant_id=mem._core.tenant)
+    assert "amusement park" not in _desire_objs(ms_char)
 
 
 def test_flag_off_keeps_agent_holder(tmp_path):

@@ -204,6 +204,9 @@ TEST(RetrievalPlanner, CommonGroundIntentReturnsGroundedOnly) {
     insert_statement(conn, "u1", "cog-self", "team", "knows", "draft idea",
                      "consolidated", 0.5, "2026-06-10T00:00:00Z",
                      "[\"Alice\",\"cog-self\"]");
+    ASSERT_EQ(sqlite3_exec(conn.raw(),
+        "UPDATE statements SET audience_authoritative=1 WHERE id IN ('g1','u1')",
+        nullptr, nullptr, nullptr), SQLITE_OK);
     char* err = nullptr;
     ASSERT_EQ(sqlite3_exec(conn.raw(),
         "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,"
@@ -804,6 +807,7 @@ TEST(RetrievalPlanner, PoisonedCommonGroundAndPrivateCommitmentsAndConflictsAreI
                      "consolidated", 0.5, "2026-06-01T00:00:00Z", R"(["alice","bob"])");
     insert_statement(conn, "cg-secret", "alice", "vault", "code", "alice_private_code",
                      "consolidated", 0.5, "2026-06-01T00:00:00Z", R"(["alice"])");
+    conn.exec("UPDATE statements SET audience_authoritative=1 WHERE id='cg-shared'");
     conn.exec(
         "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,"
         "grounded_at,created_at,updated_at) VALUES"
@@ -1079,6 +1083,141 @@ TEST(RetrievalPlanner, Schema40ArchivedV3WithoutTimezoneDecodesInReadOnlyAndMigr
         rw->close();
     }
     fs::remove_all(tmp_dir, ec);
+}
+
+TEST(RetrievalPlanner, ViewerPerspectiveSemanticRefillFutureEdgesAndHolderCutoff) {
+    Rig rig;
+    auto& conn = rig.a->connection();
+    cognizer::KnowledgeFrontier frontier(*rig.a);
+
+    // 1. P1 #4: Cross-holder BELIEF_OF_OTHER / PREFERENCE binds `perspective` ("caller"), NOT `target`!
+    // Target holds a row from eng-target-only (visible to target, NOT caller) AND eng-caller-shared.
+    insert_statement_with_evidence(conn, "t-secret", "target", "Bob", "prefers", "secret_hobby",
+                                   R"([{"engram_ref":"eng-target-only"}])",
+                                   "consolidated", "approved", "2026-06-01T00:00:00Z");
+    insert_statement_with_evidence(conn, "t-shared", "target", "Bob", "prefers", "shared_tea",
+                                   R"([{"engram_ref":"eng-caller-shared"}])",
+                                   "consolidated", "approved", "2026-06-01T00:00:00Z");
+    rig.idx.insert(conn, "t-secret", "default", rig.emb.embed("secret_hobby").vector);
+    rig.idx.insert(conn, "t-shared", "default", rig.emb.embed("shared_tea").vector);
+    frontier.record_presence_from_statement("default", {"target"}, "eng-target-only", "2026-06-01T00:00:00Z", conn);
+    frontier.record_presence_from_statement("default", {"caller", "target"}, "eng-caller-shared", "2026-06-01T00:00:00Z", conn);
+
+    auto q_boo = rig.q(QueryIntent::BELIEF_OF_OTHER);
+    q_boo.querier = "target";
+    q_boo.perspective = "caller";
+    q_boo.target = "target";
+    const auto r_boo = rig.planner.run(q_boo);
+    ASSERT_FALSE(r_boo.abstained);
+    ASSERT_EQ(r_boo.entries.size(), 1u);
+    EXPECT_EQ(r_boo.entries[0].row.id, "t-shared");
+    EXPECT_EQ(r_boo.context_pack.find("secret_hobby"), std::string::npos);
+
+    auto q_pref = rig.q(QueryIntent::PREFERENCE);
+    q_pref.querier = "target";
+    q_pref.perspective = "caller";
+    q_pref.target = "target";
+    q_pref.text = "secret_hobby";
+    const auto r_pref = rig.planner.run(q_pref);
+    EXPECT_EQ(r_pref.context_pack.find("secret_hobby"), std::string::npos);
+
+    // 2. P2 #3: Semantic refill past a window of claim_evidence_error rows (k=1).
+    for (int i = 0; i < 8; ++i) {
+        const std::string id = "s-bad-ev-" + std::to_string(i);
+        insert_statement_with_evidence(
+            conn, id.c_str(), "alice", "Carol", "likes", "refill_probe",
+            R"([{"engram_ref":"eng-caller-shared"}])",
+            "consolidated", "approved", "2026-06-10T00:00:00Z");
+        sqlite3_stmt* bad_raw = nullptr;
+        ASSERT_EQ(sqlite3_prepare_v2(
+            conn.raw(), "UPDATE statements SET semantic_claim_json='{\"broken\":true}' WHERE id=?1",
+            -1, &bad_raw, nullptr), SQLITE_OK) << sqlite3_errmsg(conn.raw());
+        persistence::StmtHandle bad_h(bad_raw);
+        sqlite3_bind_text(bad_h.get(), 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        ASSERT_EQ(sqlite3_step(bad_h.get()), SQLITE_DONE) << sqlite3_errmsg(conn.raw());
+        rig.idx.insert(conn, id, "default", rig.emb.embed("refill_probe").vector);
+    }
+    insert_statement_with_evidence(
+        conn, "s-good-ev", "alice", "Carol", "likes", "refill_probe",
+        R"([{"engram_ref":"eng-caller-shared"}])",
+        "consolidated", "approved", "2026-06-01T00:00:00Z");
+    auto lower = rig.emb.embed("refill_probe").vector;
+    for (float& v : lower) v *= 0.8f;
+    rig.idx.insert(conn, "s-good-ev", "default", lower);
+
+    auto q_refill = rig.q(QueryIntent::FACT_LOOKUP);
+    q_refill.querier = "alice";
+    q_refill.text = "refill_probe";
+    q_refill.k = 1;
+    const auto r_refill = rig.planner.run(q_refill);
+    ASSERT_FALSE(r_refill.abstained);
+    ASSERT_EQ(r_refill.entries.size(), 1u);
+    EXPECT_EQ(r_refill.entries[0].row.id, "s-good-ev");
+
+    // 3. P2 #4: Future conflicts_with / supersedes edges created AFTER as_of are ignored at earlier as_of.
+    insert_statement(conn, "f-now", "bob", "Harbor", "status", "open",
+                     "consolidated", 0.8, "2026-06-01T00:00:00Z", R"(["bob"])");
+    insert_statement(conn, "f-other", "bob", "Harbor", "status", "closed",
+                     "consolidated", 0.8, "2026-06-01T00:00:00Z", R"(["bob"])");
+    insert_statement(conn, "h-old", "bob", "Depot", "legacy_status", "retired",
+                     "archived", 0.4, "2026-05-01T00:00:00Z", R"(["bob"])");
+    insert_statement(conn, "h-new", "bob", "Depot", "status", "active",
+                     "consolidated", 0.8, "2026-06-01T00:00:00Z", R"(["bob"])");
+    conn.exec(
+        "INSERT INTO statement_edges(id,tenant_id,src_id,dst_id,edge_kind,weight,created_at) VALUES"
+        "('edge-fut-cfl','default','f-now','f-other','conflicts_with',1.0,'2026-06-20T00:00:00Z'),"
+        "('edge-fut-sup','default','h-new','h-old','supersedes',1.0,'2026-06-20T00:00:00Z')");
+    auto q_edge = rig.q(QueryIntent::FACT_LOOKUP);
+    q_edge.querier = "bob";
+    q_edge.subject_id = "Harbor";
+    q_edge.predicate = "status";
+    q_edge.as_of_iso8601 = "2026-06-12T00:00:00Z";
+    const auto r_early_edge = rig.planner.run(q_edge);
+    ASSERT_FALSE(r_early_edge.abstained);
+    for (const auto& entry : r_early_edge.entries) {
+        EXPECT_NE(entry.label, ContextPackLabel::CONFLICT);
+    }
+    EXPECT_EQ(r_early_edge.receipt.abstention_reason, "");
+
+    q_edge.as_of_iso8601 = "2026-06-25T00:00:00Z";
+    const auto r_later_edge = rig.planner.run(q_edge);
+    EXPECT_TRUE(r_later_edge.abstained);
+    EXPECT_EQ(r_later_edge.receipt.abstention_reason, "conflict_unresolved");
+
+    auto q_hist = rig.q(QueryIntent::HISTORY);
+    q_hist.querier = "bob";
+    q_hist.subject_id = "Depot";
+    q_hist.predicate = "status";
+    q_hist.k = 10;
+    q_hist.as_of_iso8601 = "2026-06-12T00:00:00Z";
+    const auto r_hist_early = rig.planner.run(q_hist);
+    ASSERT_FALSE(r_hist_early.abstained);
+    ASSERT_EQ(r_hist_early.entries.size(), 1u);
+    EXPECT_EQ(r_hist_early.entries[0].row.id, "h-new");
+
+    q_hist.as_of_iso8601 = "2026-06-25T00:00:00Z";
+    const auto r_hist_later = rig.planner.run(q_hist);
+    ASSERT_FALSE(r_hist_later.abstained);
+    EXPECT_EQ(r_hist_later.entries.size(), 2u);
+
+    // 4. 0042 use_holder_cutoff: holder_read_cutoffs clamps effective as_of up to cutoff_ts when enabled.
+    insert_statement(conn, "s-cutoff-item", "cut-holder", "Beacon", "color", "amber",
+                     "consolidated", 0.9, "2026-06-15T00:00:00Z", R"(["cut-holder"])");
+    conn.exec(
+        "INSERT INTO holder_read_cutoffs(tenant_id,holder_id,cutoff_ts) "
+        "VALUES('default','cut-holder','2026-06-20T00:00:00Z')");
+    auto q_cut = rig.q(QueryIntent::FACT_LOOKUP);
+    q_cut.querier = "cut-holder";
+    q_cut.subject_id = "Beacon";
+    q_cut.predicate = "color";
+    q_cut.as_of_iso8601 = "2026-06-05T00:00:00Z";
+    q_cut.use_holder_cutoff = false;
+    EXPECT_TRUE(rig.planner.run(q_cut).abstained);
+    q_cut.use_holder_cutoff = true;
+    const auto r_cut = rig.planner.run(q_cut);
+    ASSERT_FALSE(r_cut.abstained);
+    ASSERT_EQ(r_cut.entries.size(), 1u);
+    EXPECT_EQ(r_cut.entries[0].row.id, "s-cutoff-item");
 }
 
 }  // namespace starling::retrieval

@@ -420,7 +420,8 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readwrite("global_holder_filter", &starling::retrieval::PlannerQuery::global_holder_filter)
         .def_readwrite("include_volatile",     &starling::retrieval::PlannerQuery::include_volatile)
         .def_readwrite("filter_source_by_tau", &starling::retrieval::PlannerQuery::filter_source_by_tau)
-        .def_readwrite("strict_semantic",      &starling::retrieval::PlannerQuery::strict_semantic);
+        .def_readwrite("strict_semantic",      &starling::retrieval::PlannerQuery::strict_semantic)
+        .def_readwrite("use_holder_cutoff",    &starling::retrieval::PlannerQuery::use_holder_cutoff);
 
     py::class_<starling::retrieval::PlannerEntryOut>(m, "PlannerEntry")
         .def_readonly("row",   &starling::retrieval::PlannerEntryOut::row)

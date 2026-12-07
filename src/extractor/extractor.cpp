@@ -389,6 +389,9 @@ std::vector<std::string> canonicalize_audience(
             }
             continue;
         }
+        if (persistence::detail::has_disallowed_control_bytes(sv)) {
+            throw std::invalid_argument("remember_event: audience entries must not contain control bytes");
+        }
         merged.emplace(sv);
     }
     return {merged.begin(), merged.end()};
@@ -735,6 +738,18 @@ ExtractionRunResult Extractor::persist(
         const std::vector<std::string>&   audience) {
 
     policy_.validate();
+    auto validate_identity = [](std::string_view value, const char* label) {
+        if (persistence::detail::has_disallowed_control_bytes(value)) {
+            throw std::invalid_argument(std::string(label) + " contains disallowed control bytes");
+        }
+    };
+    validate_identity(engram_ref_id, "engram_ref_id");
+    validate_identity(holder_id, "holder_id");
+    validate_identity(holder_tenant_id, "holder_tenant_id");
+    validate_identity(interlocutor, "interlocutor");
+    for (const auto& member : audience) {
+        validate_identity(member, "audience member");
+    }
     ExtractionRunResult result;
     ExtractionLlmResult checked = llm_result;
     llm_result.persistence_error.clear();
@@ -995,6 +1010,8 @@ ExtractionRunResult Extractor::persist(
                 std::vector<std::string> pair{std::string(holder_id), std::string(interlocutor)};
                 std::sort(pair.begin(), pair.end());
                 stmt.perceived_by = std::move(pair);
+            } else if (stmt.perceived_by.empty()) {
+                stmt.perceived_by = {std::string(holder_id)};
             }
 
             const bool subject_in_perceived_by =
@@ -1006,14 +1023,11 @@ ExtractionRunResult Extractor::persist(
                     && is_first_order_desire(stmt.modality, stmt.predicate)
                     && !stmt.subject_id.empty()
                     && stmt.subject_id != std::string(holder_id)
-                    && (!audience_authoritative || subject_in_perceived_by)) {
+                    && audience_authoritative
+                    && subject_in_perceived_by) {
                 stmt.holder_id = stmt.subject_id;
             } else {
                 stmt.holder_id = std::string(holder_id);
-            }
-
-            if (stmt.perceived_by.empty()) {
-                stmt.perceived_by = {stmt.holder_id};
             }
 
             if (!interlocutor.empty() && stmt.holder_id != interlocutor &&

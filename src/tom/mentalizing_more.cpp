@@ -3,6 +3,8 @@
 
 #include "starling/persistence/sqlite_handles.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
+#include "starling/persistence/timestamp_util.hpp"
+#include "starling/prospective/commitment_engine.hpp"
 
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
@@ -211,10 +213,13 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
     std::string_view tenant,
     std::string_view as_of,
     int max_unwrap,
-    bool include_volatile)
+    bool include_volatile,
+    bool use_holder_cutoff)
 {
     auto& conn = adapter.connection();
     sqlite3* db = conn.raw();
+    const std::string effective_as_of = persistence::apply_holder_read_cutoff(
+        db, tenant, x, as_of, use_holder_cutoff);
 
     // ── Pass 1: anchor outer rows ────────────────────────────────────────────
     const char* state_clause = include_volatile
@@ -249,7 +254,7 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
         bind_sv(h.get(), 1, tenant);
         bind_sv(h.get(), 2, x);
         bind_sv(h.get(), 3, y);
-        bind_sv(h.get(), 4, as_of);
+        bind_sv(h.get(), 4, effective_as_of);
         while (sqlite3_step(h.get()) == SQLITE_ROW) {
             NestedBelief nb;
             nb.outer = row_from(h.get(), 0);
@@ -297,7 +302,7 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
         }
         if (evidence_has_engram_ref(r.evidence_json)) {
             if (!visible.has_value()) {
-                visible = frontier.visible_engrams_at(tenant, x, as_of);
+                visible = frontier.visible_engrams_at(tenant, x, effective_as_of);
             }
             return evidence_is_visible(r.evidence_json, *visible);
         }
@@ -310,7 +315,7 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
         std::string curr_id = nb.outer.object_value;
         bool inner_set = false;
         for (int level = 1; level <= cap && !curr_id.empty(); ++level) {
-            const DerefRow d = fetch_deref_row_by_id(db, tenant, curr_id, as_of);
+            const DerefRow d = fetch_deref_row_by_id(db, tenant, curr_id, effective_as_of);
             if (!is_inner_eligible(d)) {
                 // Redact the terminal child statement ID on deeper truncation caused by
                 // ineligibility so no private target UUID is disclosed to the caller.
@@ -336,6 +341,14 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
             cl.object_value = d.row.object_value;
             const bool follow_next = (cl.object_kind == "statement");
             std::string next_id = cl.object_value;
+            if (follow_next && level == cap && !next_id.empty()) {
+                // P2 #1: redact unresolved terminal statement child UUID at max_unwrap
+                // so capped statement chains never leak a deeper internal statement reference.
+                cl.object_value = "[redacted]";
+                if (level == 1) {
+                    nb.inner.object_value = "[redacted]";
+                }
+            }
             nb.chain.push_back(std::move(cl));
             if (!follow_next) {
                 break;
@@ -393,9 +406,8 @@ PredictionBasis predict_X_would(
     run(" AND (object_value LIKE ?4 OR subject_id LIKE ?4) "
         " AND predicate NOT IN ('prefers') ", basis.beliefs, true);
     run(" AND predicate = 'prefers' ", basis.preferences, false);
-    run(" AND id IN (SELECT stmt_id FROM commitments WHERE tenant_id = ?1 "
-        "             AND (?3 = '' OR (starling_ts_key(created_at) IS NOT NULL AND starling_ts_key(created_at) <= starling_ts_key(?3))) "
-        "             AND (state IN ('ACTIVE','created') OR (?3 <> '' AND starling_ts_key(updated_at) IS NOT NULL AND starling_ts_key(updated_at) > starling_ts_key(?3)))) ",
+    run(" AND id IN (SELECT c.stmt_id FROM commitments c WHERE c.tenant_id = ?1 "
+        "             AND " + prospective::active_commitment_at_sql(db, "c", "?3") + ") ",
         basis.commitments, false);
     return basis;
 }
@@ -420,8 +432,7 @@ std::vector<CommitmentFact> who_committed(
         "FROM commitments c JOIN statements s "
         "  ON s.id = c.stmt_id AND s.tenant_id = c.tenant_id "
         "WHERE c.tenant_id = ?1 "
-        "  AND (?3 = '' OR (starling_ts_key(?3) IS NOT NULL AND starling_ts_key(c.created_at) IS NOT NULL AND starling_ts_key(c.created_at) <= starling_ts_key(?3))) "
-        "  AND (c.state IN ('ACTIVE','created') OR (?3 <> '' AND starling_ts_key(c.updated_at) IS NOT NULL AND starling_ts_key(c.updated_at) > starling_ts_key(?3))) "
+        "  AND " + prospective::active_commitment_at_sql(db, "c", "?3") + " "
         "  AND s.object_value LIKE ?2 "
         "  AND s.consolidation_state <> 'forgotten' "
         "  AND s.review_status NOT IN ('rejected','pending_review') "
@@ -457,13 +468,16 @@ std::vector<CommitmentFact> who_committed_visible(
     std::string_view about,
     std::string_view tenant,
     std::string_view as_of,
-    bool include_volatile)
+    bool include_volatile,
+    bool use_holder_cutoff)
 {
     if (holder.empty()) {
         return {};
     }
     auto& conn = adapter.connection();
     sqlite3* db = conn.raw();
+    const std::string effective_as_of = persistence::apply_holder_read_cutoff(
+        db, tenant, holder, as_of, use_holder_cutoff);
     std::string sql = std::string("SELECT ") +
         "s.id, s.tenant_id, s.holder_id, s.holder_perspective, s.subject_kind, "
         "s.subject_id, s.predicate, s.object_kind, s.object_value, "
@@ -476,8 +490,7 @@ std::vector<CommitmentFact> who_committed_visible(
         "FROM commitments c JOIN statements s "
         "  ON s.id = c.stmt_id AND s.tenant_id = c.tenant_id "
         "WHERE c.tenant_id = ?1 "
-        "  AND (?2 = '' OR (starling_ts_key(?2) IS NOT NULL AND starling_ts_key(c.created_at) IS NOT NULL AND starling_ts_key(c.created_at) <= starling_ts_key(?2))) "
-        "  AND (c.state IN ('ACTIVE','created') OR (?2 <> '' AND starling_ts_key(c.updated_at) IS NOT NULL AND starling_ts_key(c.updated_at) > starling_ts_key(?2))) "
+        "  AND " + prospective::active_commitment_at_sql(db, "c", "?2") + " "
         "  AND (s.observed_at IS NULL OR s.observed_at = '' OR ?2 = '' OR "
         "       starling_ts_key(s.observed_at) <= starling_ts_key(?2)) "
         "  AND (s.valid_from IS NULL OR s.valid_from = '' OR ?2 = '' OR "
@@ -501,7 +514,7 @@ std::vector<CommitmentFact> who_committed_visible(
     }
     StmtHandle h(raw);
     bind_sv(h.get(), 1, tenant);
-    bind_sv(h.get(), 2, as_of);
+    bind_sv(h.get(), 2, effective_as_of);
     if (!about.empty()) {
         bind_sv(h.get(), 3, like_pattern);
     }
@@ -527,7 +540,7 @@ std::vector<CommitmentFact> who_committed_visible(
             continue;
         }
         if (!visible.has_value()) {
-            visible = frontier.visible_engrams_at(tenant, holder, as_of);
+            visible = frontier.visible_engrams_at(tenant, holder, effective_as_of);
         }
         if (evidence_is_visible(f.stmt.evidence_json, *visible)) {
             out.push_back(std::move(f));

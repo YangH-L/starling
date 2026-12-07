@@ -449,3 +449,25 @@ TEST(MentalizingShared, AnyMemberMissingExcludesFromShared) {
                              "2026-05-26T12:00:00Z");
     EXPECT_TRUE(facts.empty()) << "fact held by only 1/2 members must be excluded";
 }
+
+TEST(MentalizingShared, EnforcesObservedAtOnAllMembers) {
+    auto a = make_adapter();
+    sqlite3* db = a->connection().raw();
+
+    StmtSpec sa;
+    sa.id = "sh-t1"; sa.holder_id = "alice"; sa.subject_id = "bob";
+    sa.predicate = "curious"; sa.canon_hash = "hash-time"; sa.polarity = "pos";
+    sa.observed_at = "2026-05-26T10:00:00Z";
+    insert_statement(db, sa);
+
+    StmtSpec sb;
+    sb.id = "sh-t2"; sb.holder_id = "charlie"; sb.subject_id = "bob";
+    sb.predicate = "curious"; sb.canon_hash = "hash-time"; sb.polarity = "pos";
+    sb.observed_at = "2026-05-27T10:00:00Z";
+    insert_statement(db, sb);
+
+    EXPECT_TRUE(shared_with(*a, {"alice", "charlie"}, "t1", "2026-05-26T12:00:00Z").empty());
+    const auto later = shared_with(*a, {"alice", "charlie"}, "t1", "2026-05-27T12:00:00Z");
+    ASSERT_EQ(later.size(), 1u);
+    EXPECT_EQ(later[0].source_statement_ids.size(), 2u);
+}

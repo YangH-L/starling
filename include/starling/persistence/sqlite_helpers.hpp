@@ -53,6 +53,16 @@ inline bool has_embedded_nul(std::string_view sv) noexcept {
     return sv.find('\0') != std::string_view::npos;
 }
 
+inline bool has_disallowed_control_bytes(std::string_view sv) noexcept {
+    for (const char ch : sv) {
+        const auto uch = static_cast<unsigned char>(ch);
+        if (uch < 0x20U || uch == 0x7FU) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // ISO-8601 UTC string with second precision. Whole-second precision is
 // intentional — outbox_sequence is the authoritative ordering key; created_at
 // and inbox timestamps are for human inspection and TTL math, not ordering.

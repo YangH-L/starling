@@ -1675,7 +1675,8 @@ std::string ObserverRetriever::run(const ObserverQuery& q) {
     const bool evidence_profile=q.source_strategy=="evidence_profile_v2"||q.source_strategy=="evidence_profile_v3"||
         q.source_strategy=="evidence_profile_v4"||q.source_strategy=="evidence_profile_v5"||
         q.source_strategy=="evidence_profile_v6"||q.source_strategy=="evidence_profile_v7"||independent_sidecar;
-    if (q.question.empty() || !extractor::claim_is_explicit_utc_time(q.as_of_iso8601)
+    if (q.question.empty() || q.as_of_iso8601.empty() || q.as_of_iso8601.back() != 'Z' ||
+        !persistence::normalize_utc_timestamp(q.as_of_iso8601, true).has_value()
         || q.k<=0 || q.max_context_bytes<0 ||
         (q.mode!="sources"&&q.mode!="statements"&&q.mode!="hybrid") ||
         (q.source_strategy!="bm25"&&q.source_strategy!="focused"&&q.source_strategy!="focused_window"&&q.source_strategy!="focused_dialogue"&&q.source_strategy!="focused_coverage"&&!evidence_profile) ||

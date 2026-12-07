@@ -59,3 +59,31 @@ TEST(CommitmentPending, InterlocutorFilterExcludesOthers) {
     auto rows = ce.pending(conn, "default", "alice", "carol");  // does not match bob
     EXPECT_TRUE(rows.empty());
 }
+
+TEST(CommitmentPending, NegativePolarityAndFiredAtAndTransitionHistory) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    seed_commit_stmt(db, "c-neg", "leak secrets");
+    sqlite3_exec(db, "UPDATE statements SET polarity='neg' WHERE id='c-neg'", nullptr, nullptr, nullptr);
+
+    CommitmentEngine ce(*adapter);
+    ce.create_from_statement(conn, "c-neg", "default", "2026-06-02T00:00:00Z", "2026-06-01T07:00:00Z");
+    sqlite3_exec(db,
+        "INSERT INTO commitment_triggers(id,commitment_stmt_id,tenant_id,kind,spec_json,status,fired_at,created_at) "
+        "VALUES('t-neg','c-neg','default','time','{}','fired','2026-06-01T12:00:00Z','2026-06-01T07:00:00Z')",
+        nullptr, nullptr, nullptr);
+    ASSERT_TRUE(ce.fulfill(conn, "c-neg", "default", "2026-06-05T00:00:00Z"));
+
+    const auto before_fire = ce.pending(conn, "default", "alice", "bob", "2026-06-01T10:00:00Z");
+    ASSERT_EQ(before_fire.size(), 1u);
+    EXPECT_EQ(before_fire[0].polarity, "neg");
+    EXPECT_FALSE(before_fire[0].fired);
+
+    const auto after_fire = ce.pending(conn, "default", "alice", "bob", "2026-06-02T00:00:00Z");
+    ASSERT_EQ(after_fire.size(), 1u);
+    EXPECT_EQ(after_fire[0].polarity, "neg");
+    EXPECT_TRUE(after_fire[0].fired);
+
+    EXPECT_TRUE(ce.pending(conn, "default", "alice", "bob", "2026-06-06T00:00:00Z").empty());
+}

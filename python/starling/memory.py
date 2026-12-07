@@ -275,9 +275,11 @@ class Memory:
     @_guarded
     def remember(self, text: str, *, holder: Optional[str] = None,
                  interlocutor: Optional[str] = None,
-                 now: Optional[str] = None) -> RememberResult:
+                 now: Optional[str] = None,
+                 audience=None) -> RememberResult:
+        extra = {} if audience is None else {"audience": audience}
         return RememberResult(**self._core.remember(
-            text, holder=holder, interlocutor=interlocutor, now=now))
+            text, holder=holder, interlocutor=interlocutor, now=now, **extra))
 
     @_guarded
     def recall(self, query: str, *, perspective: str = "first_person",
@@ -311,15 +313,16 @@ class Memory:
     def query(self, text: str = "", *, intent: str = "FACT_LOOKUP",
               perspective: str | None = None, target: str | None = None,
               subject: str | None = None, predicate: str | None = None,
-              k: int = 10, now=None) -> dict:
+              k: int = 10, now=None, use_holder_cutoff: bool = False) -> dict:
         """检索规划入口(P3.a1):9 种意图 + Context Pack 8 标签 + 可审计回执。
 
         返回 dict:entries(row/score/label)、context_pack(LLM-ready 文本)、
         abstained、abstention_reason、receipt(完整回执对象)。
         """
+        extra = {} if not use_holder_cutoff else {"use_holder_cutoff": True}
         r = self._core.plan_query(text, intent=intent, perspective=perspective,
                                   target=target, subject=subject,
-                                  predicate=predicate, k=k, now=now)
+                                  predicate=predicate, k=k, now=now, **extra)
         # 左脑原文条目（形态 S §4.6）：与语句条目并列返回，用 kind 区分。
         # 语句条目补 kind="statement" 保持向后兼容——旧调用方读 row/score/label
         # 不受影响。lane 关闭时 source_entries 为空，结构与本改动前等价。

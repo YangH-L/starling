@@ -241,6 +241,11 @@ TEST(SourceRetriever, RequiresExplicitValidUtcQueryAndRegistrationTime) {
     EXPECT_NO_THROW(retain_source_turns(*db,"tenant",{"Alice"},turns,"2024-02-29T00:00:00Z"));
     q.as_of_iso8601="2028-02-29T00:00:00Z";
     EXPECT_EQ(Json::parse(observer.run(q))["source_count"],1);
+    for (const auto* valid_hi : {"2026-06-01T02:00:00.123456789Z", "9999-12-31T23:59:59.5Z"}) {
+        SCOPED_TRACE(valid_hi);
+        q.as_of_iso8601=valid_hi;
+        EXPECT_EQ(Json::parse(observer.run(q))["source_count"],1);
+    }
 }
 
 TEST(SourceRetriever, ContextBudgetPrioritizesUtterancesOverInternalReferenceIds) {

@@ -2,11 +2,10 @@
 
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/schema/common_ground_scope.hpp"
 
 #include <cstdio>
-#include <ctime>
-#include <format>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -52,26 +51,6 @@ std::string random_hex_32() {
                   static_cast<unsigned long long>(a),
                   static_cast<unsigned long long>(b));
     return std::string(buf, 32);
-}
-
-// Parse ISO-8601 UTC string to epoch seconds.
-std::time_t parse_iso_epoch(std::string_view iso) {
-    std::tm tm{};
-    int y, mo, d, h, mi, s;
-    if (std::sscanf(std::string(iso).c_str(), "%d-%d-%dT%d:%d:%dZ",
-                    &y, &mo, &d, &h, &mi, &s) != 6) return 0;
-    tm.tm_year = y - 1900; tm.tm_mon = mo - 1; tm.tm_mday = d;
-    tm.tm_hour = h; tm.tm_min = mi; tm.tm_sec = s;
-    return timegm(&tm);
-}
-
-// Reformat epoch as ISO-8601 UTC string.
-std::string epoch_to_iso(std::time_t t) {
-    std::tm tm{};
-    gmtime_r(&t, &tm);
-    return std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-                       tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                       tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 
 // Insert a grounding_acts audit row.
@@ -409,10 +388,10 @@ void CommonGroundWriter::acknowledge_manual(persistence::Connection& conn,
 
 int CommonGroundWriter::sweep_timeout_downgrade(persistence::Connection& conn,
                                                   std::string_view now_iso) {
-    // Compute cutoff = now - 24h, format back to ISO.
-    const std::time_t now_epoch  = parse_iso_epoch(now_iso);
-    const std::time_t cutoff_ep  = now_epoch - 86400;
-    const std::string cutoff_iso = epoch_to_iso(cutoff_ep);
+    // Compute cutoff = now - 24h while preserving offsets & subsecond fractions.
+    const std::string cutoff_iso =
+        persistence::shift_utc_timestamp(now_iso, -86400, /*require_tz=*/false)
+            .value_or(std::string(now_iso));
 
     sqlite3* db = conn.raw();
     const char* sql =

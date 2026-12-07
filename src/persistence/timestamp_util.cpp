@@ -1,4 +1,6 @@
 #include "starling/persistence/timestamp_util.hpp"
+#include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 
 #include <sqlite3.h>
 
@@ -158,6 +160,28 @@ std::optional<ParsedUtcInstant> parse_to_utc(std::string_view raw, bool require_
     };
 }
 
+std::optional<std::string> format_minimal_utc(const ParsedUtcInstant& parsed) {
+    std::string frac = parsed.frac_nanos;
+    while (!frac.empty() && frac.back() == '0') {
+        frac.pop_back();
+    }
+    char buf[32];
+    const int n = std::snprintf(
+        buf, sizeof(buf), "%04d-%02u-%02uT%02d:%02d:%02d",
+        parsed.year, parsed.month, parsed.day,
+        parsed.hour, parsed.minute, parsed.second);
+    if (n <= 0) {
+        return std::nullopt;
+    }
+    std::string out(buf, static_cast<std::size_t>(n));
+    if (!frac.empty()) {
+        out.push_back('.');
+        out += frac;
+    }
+    out.push_back('Z');
+    return out;
+}
+
 void sqlite_ts_key_fn(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
     if (argc != 1 || sqlite3_value_type(argv[0]) == SQLITE_NULL) {
         sqlite3_result_null(ctx);
@@ -208,25 +232,79 @@ std::optional<std::string> normalize_utc_timestamp(std::string_view raw, bool re
     if (!parsed.has_value()) {
         return std::nullopt;
     }
-    std::string frac = parsed->frac_nanos;
-    while (!frac.empty() && frac.back() == '0') {
-        frac.pop_back();
-    }
-    char buf[32];
-    const int n = std::snprintf(
-        buf, sizeof(buf), "%04d-%02u-%02uT%02d:%02d:%02d",
-        parsed->year, parsed->month, parsed->day,
-        parsed->hour, parsed->minute, parsed->second);
-    if (n <= 0) {
+    return format_minimal_utc(*parsed);
+}
+
+std::optional<std::string> shift_utc_timestamp(std::string_view raw,
+                                               std::int64_t delta_seconds,
+                                               bool require_tz) {
+    const auto parsed = parse_to_utc(raw, require_tz);
+    if (!parsed.has_value()) {
         return std::nullopt;
     }
-    std::string out(buf, static_cast<std::size_t>(n));
-    if (!frac.empty()) {
-        out.push_back('.');
-        out += frac;
+    const std::chrono::year_month_day ymd{
+        std::chrono::year{parsed->year},
+        std::chrono::month{parsed->month},
+        std::chrono::day{parsed->day}};
+    const auto shifted = std::chrono::sys_days{ymd}
+                       + std::chrono::hours{parsed->hour}
+                       + std::chrono::minutes{parsed->minute}
+                       + std::chrono::seconds{parsed->second}
+                       + std::chrono::seconds{delta_seconds};
+    const auto dp = std::chrono::floor<std::chrono::days>(shifted);
+    const std::chrono::year_month_day shifted_ymd{dp};
+    const int shifted_year = static_cast<int>(shifted_ymd.year());
+    if (shifted_year < 1 || shifted_year > 9999) {
+        return std::nullopt;
     }
-    out.push_back('Z');
-    return out;
+    const std::chrono::hh_mm_ss<std::chrono::seconds> tod{shifted - dp};
+    return format_minimal_utc(ParsedUtcInstant{
+        .year = shifted_year,
+        .month = static_cast<unsigned>(shifted_ymd.month()),
+        .day = static_cast<unsigned>(shifted_ymd.day()),
+        .hour = static_cast<int>(tod.hours().count()),
+        .minute = static_cast<int>(tod.minutes().count()),
+        .second = static_cast<int>(tod.seconds().count()),
+        .frac_nanos = parsed->frac_nanos,
+    });
+}
+
+std::string apply_holder_read_cutoff(sqlite3* db,
+                                     std::string_view tenant_id,
+                                     std::string_view holder_id,
+                                     std::string_view as_of_iso8601,
+                                     bool use_holder_cutoff) {
+    if (!use_holder_cutoff || db == nullptr || tenant_id.empty() || holder_id.empty() ||
+        detail::has_embedded_nul(tenant_id) || detail::has_embedded_nul(holder_id) ||
+        detail::has_embedded_nul(as_of_iso8601) ||
+        !detail::table_exists(db, "holder_read_cutoffs")) {
+        return std::string(as_of_iso8601);
+    }
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT cutoff_ts FROM holder_read_cutoffs WHERE tenant_id = ?1 AND holder_id = ?2 LIMIT 1",
+            -1, &raw, nullptr) != SQLITE_OK) {
+        return std::string(as_of_iso8601);
+    }
+    StmtHandle h(raw);
+    detail::bind_sv(h.get(), 1, tenant_id);
+    detail::bind_sv(h.get(), 2, holder_id);
+    if (sqlite3_step(h.get()) != SQLITE_ROW) {
+        return std::string(as_of_iso8601);
+    }
+    const std::string cutoff_ts = detail::column_text_exact(h.get(), 0);
+    if (cutoff_ts.empty()) {
+        return std::string(as_of_iso8601);
+    }
+    std::string base = as_of_iso8601.empty()
+        ? detail::iso8601_utc(std::chrono::system_clock::now())
+        : std::string(as_of_iso8601);
+    const auto cmp = try_compare_timestamps(cutoff_ts, base);
+    if (cmp.has_value() && *cmp > 0) {
+        return normalize_utc_timestamp(cutoff_ts, /*require_tz=*/false).value_or(cutoff_ts);
+    }
+    return base;
 }
 
 std::optional<int> try_compare_timestamps(std::string_view lhs, std::string_view rhs) {

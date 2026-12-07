@@ -594,3 +594,21 @@ TEST(PerceptionReconstructor, SessionReEnterOnlyReturnerWitnessesMove) {
             << "Avery must not have a perception row from the basement move (she was in waiting_room)";
     }
 }
+
+TEST(PerceptionReconstructor, SubsecondEventsInSameSecondPreserveChronologicalOrder) {
+    auto a = open_migrated();
+    const char* T = "t-subsec";
+    // Lexical order would rank ".5Z" BEFORE "Z"; chronological order puts whole-second first, ".5Z" second.
+    seed_event(*a, T, "sub-0", "Sally", "put",  "ball", "basket", R"(["Sally"])", 1, "2026-06-01T00:00:00Z");
+    seed_event(*a, T, "sub-1", "Sally", "move", "ball", "box",    R"(["Sally"])", 2, "2026-06-01T00:00:00.5Z");
+
+    PerceptionReconstructor recon(a->connection());
+    recon.reconstruct(T);
+
+    PerceptionStateStore ps(a->connection());
+    const char* AS_OF = "2026-06-02T00:00:00Z";
+    EXPECT_EQ(ps.latest_actual(T, "ball", "location", AS_OF), "box");
+    const auto sally = ps.last_known(T, "Sally", "ball", "location", AS_OF);
+    ASSERT_TRUE(sally.has_value());
+    EXPECT_EQ(sally->state_value, "box");
+}

@@ -167,3 +167,41 @@ TEST(KnowledgeFrontierVisible, GroupMembershipPreservesEmbeddedNulIdentity) {
     EXPECT_TRUE(members.contains(nul_id));
     EXPECT_FALSE(members.contains("alice"));
 }
+
+TEST(KnowledgeFrontierVisible, LegacyStatementInferredPresenceCannotAuthorizeWitnessOrEarlierGrant) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    auto& conn = adapter->connection();
+    KnowledgeFrontier frontier(*adapter);
+
+    conn.exec(
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-leg-pres','default','user_provided','store','standard','public',"
+        "'src-lp','facade','1','1',0,'[]',1,'hlp','keep','2026-06-01T00:00:00Z')");
+    // Poisoned legacy/statement_inferred presence log entry must NOT count as independent witness!
+    conn.exec(
+        "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) VALUES"
+        "('lp-bob','default','bob','eng-leg-pres','2026-06-01T00:00:00Z','default','statement_inferred'),"
+        "('lp-carol','default','carol','eng-leg-pres','2026-06-01T00:00:00Z','default','legacy')");
+
+    const auto w_bob = starling::cognizer::check_non_statement_witness(
+        conn.raw(), "default", "bob", "eng-leg-pres");
+    EXPECT_FALSE(w_bob.authorized);
+    const auto w_carol = starling::cognizer::check_non_statement_witness(
+        conn.raw(), "default", "carol", "eng-leg-pres");
+    EXPECT_FALSE(w_carol.authorized);
+
+    // Even if bob has a backdated explicit_told at T1=06-01 and an authoritative witness arrives only at T2=06-10,
+    // visibility before T2 stays false and only unlocks at T2.
+    conn.exec(
+        "INSERT INTO cognizer_frontier_facts(id,tenant_id,cognizer_id,statement_id,source_engram_id,"
+        "fact_kind,asserted_at,metadata_json) VALUES"
+        "('backdated-told','default','bob','s1','eng-leg-pres','explicit_told','2026-06-01T00:00:00Z','{}')");
+    frontier.record_presence_from_statement(
+        "default", {"bob"}, "eng-leg-pres", "2026-06-10T00:00:00Z", conn, "authoritative");
+
+    EXPECT_FALSE(frontier.visible_engrams_at("default", "bob", "2026-06-05T00:00:00Z").contains("eng-leg-pres"));
+    EXPECT_TRUE(frontier.visible_engrams_at("default", "bob", "2026-06-10T00:00:00Z").contains("eng-leg-pres"));
+    EXPECT_FALSE(frontier.visible_engrams_at("default", "carol", "2026-06-15T00:00:00Z").contains("eng-leg-pres"));
+}

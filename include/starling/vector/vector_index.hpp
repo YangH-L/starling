@@ -24,6 +24,7 @@ struct SearchScope {
     bool exclude_tom_inferred = false;
     bool exclude_statement_objects = false;
     std::optional<std::string> as_of_iso8601 = std::nullopt;
+    std::optional<std::string> viewer_id = std::nullopt;
 };
 
 // Builds shared SQL WHERE predicates (aliased to `alias`, e.g., "s") and binds

@@ -530,11 +530,15 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& interlocutor,
              const starling::memoryops::RememberPrepared& prepared,
              const starling::memoryops::RememberLlmBundle& extracted,
-             const starling::extractor::ValidationPolicy& policy) {
+             const starling::extractor::ValidationPolicy& policy,
+             const std::optional<std::vector<std::string>>& audience) {
               starling::memoryops::RememberParams params;
               params.tenant_id = tenant_id;
               params.holder_id = holder_id;
               params.interlocutor = interlocutor;
+              if (audience) {
+                  params.audience = *audience;
+              }
               starling::memoryops::RememberOutcome result;
               {
                   py::gil_scoped_release release;
@@ -556,7 +560,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
           py::arg("adapter"), py::arg("llm"), py::arg("tenant_id"),
           py::arg("holder_id"), py::arg("interlocutor"), py::arg("prepared"),
           py::arg("extracted"),
-          py::arg("policy") = starling::extractor::ValidationPolicy{});
+          py::arg("policy") = starling::extractor::ValidationPolicy{},
+          py::arg("audience") = py::none());
 
     m.def("memory_remember_all",
           [](starling::persistence::SqliteAdapter& adapter,
@@ -568,7 +573,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& interlocutor, const std::string& adapter_name,
              const std::string& source_prefix, const std::string& created_at_iso8601,
              const py::bytes& payload,
-             const starling::extractor::ValidationPolicy& policy) {
+             const starling::extractor::ValidationPolicy& policy,
+             const std::optional<std::vector<std::string>>& audience) {
               starling::memoryops::RememberParams params;
               params.tenant_id = tenant_id;
               params.holder_id = holder_id;
@@ -576,6 +582,9 @@ void bind_13_memory_ops(pybind11::module_& m) {
               params.adapter_name = adapter_name;
               params.source_prefix = source_prefix;
               params.created_at_iso8601 = created_at_iso8601;
+              if (audience) {
+                  params.audience = *audience;
+              }
               {
                   const std::string raw = payload;
                   params.payload.assign(raw.begin(), raw.end());
@@ -605,7 +614,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
           py::arg("tenant_id"), py::arg("holder_id"), py::arg("interlocutor"),
           py::arg("adapter_name"), py::arg("source_prefix"),
           py::arg("created_at_iso8601"), py::arg("payload"),
-          py::arg("policy") = starling::extractor::ValidationPolicy{});
+          py::arg("policy") = starling::extractor::ValidationPolicy{},
+          py::arg("audience") = py::none());
 
     m.def("memory_tick_all",
           [](starling::persistence::SqliteAdapter& adapter,
@@ -913,17 +923,19 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::vector<std::string>& allowed_holders,
              const std::string& turns_json, const std::string& created_at,
              const std::string& epoch_iso, bool allow_observer_only,
-             const std::string& required_holder) {
+             const std::string& required_holder, bool advance_holder_cutoff) {
               starling::memoryops::SharedSourceEventOutcome r;
               {
                   py::gil_scoped_release release;
                   r = starling::memoryops::retain_shared_source_event(
                       adapter, tenant_id, key, allowed_holders, turns_json,
-                      created_at, epoch_iso, allow_observer_only, required_holder);
+                      created_at, epoch_iso, allow_observer_only, required_holder,
+                      advance_holder_cutoff);
               }
               return py::dict("outcome"_a = r.outcome,
                               "engram_refs"_a = r.engram_refs,
                               "unit_content_ids"_a = r.unit_content_ids,
+                              "resolved_audience"_a = r.resolved_audience,
                               "documents"_a = r.documents,
                               "turns"_a = r.turns,
                               "audience_rows"_a = r.audience_rows,
@@ -935,7 +947,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
           py::arg("created_at") = std::string(),
           py::arg("epoch_iso") = std::string("2026-01-01T00:00:00Z"),
           py::arg("allow_observer_only") = false,
-          py::arg("required_holder") = std::string());
+          py::arg("required_holder") = std::string(),
+          py::arg("advance_holder_cutoff") = false);
 
     m.def("memory_resolve_source_units",
           // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
@@ -943,12 +956,13 @@ void bind_13_memory_ops(pybind11::module_& m) {
              starling::cognizer::KnowledgeFrontier& frontier,
              const std::string& tenant_id, const std::string& holder,
              const std::vector<std::string>& content_ids,
-             const std::string& as_of_iso8601) {
+             const std::string& as_of_iso8601, bool use_holder_cutoff) {
               std::map<std::string, std::optional<starling::memoryops::ResolvedSourceUnit>> resolved;
               {
                   py::gil_scoped_release release;
                   resolved = starling::memoryops::resolve_source_units(
-                      adapter, frontier, tenant_id, holder, content_ids, as_of_iso8601);
+                      adapter, frontier, tenant_id, holder, content_ids,
+                      as_of_iso8601, use_holder_cutoff);
               }
               py::dict out;
               for (const auto& [cid, unit] : resolved) {
@@ -968,7 +982,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
               return out;
           },
           py::arg("adapter"), py::arg("frontier"), py::arg("tenant_id"),
-          py::arg("holder"), py::arg("content_ids"), py::arg("as_of_iso8601"));
+          py::arg("holder"), py::arg("content_ids"), py::arg("as_of_iso8601"),
+          py::arg("use_holder_cutoff") = false);
 
     // library 的逻辑摘要与语句的内容 id(memoryops::digest / content_ids)。规范化与
     // 哈希都在 C++,这里只转发。纯本地 SQLite 读,无网络;digest 随库大小线性变长,

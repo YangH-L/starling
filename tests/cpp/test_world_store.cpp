@@ -4294,5 +4294,14 @@ TEST(WorldStoreDigest, RollbackDigestMustMatch) {
     EXPECT_FALSE(legacy.digest.empty());
 }
 
+TEST(WorldStats, StatErrorFailsLoudWithSnapshotFailedInsteadOfReturningZeroes) {
+    // A path exceeding filesystem component limits triggers ENAMETOOLONG (not ENOENT) on fs::exists().
+    const std::string overlong_component(4096, 'x');
+    EXPECT_EQ(code_of([&] { (void)world_stats(overlong_component, "sim-1"); }),
+              "snapshot_failed");
+    EXPECT_EQ(code_of([&] { (void)snapshot_world_time(overlong_component, "sim-1"); }),
+              "snapshot_failed");
+}
+
 }  // namespace
 }  // namespace starling::governance

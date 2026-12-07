@@ -109,21 +109,25 @@ class RemoteMemory:
                             allowed_holders: Sequence[str], *,
                             created_at: str | None = None,
                             epoch: str = "2026-01-01T00:00:00Z",
-                            allow_observer_only: bool = False) -> SharedSourceResult:
+                            allow_observer_only: bool = False,
+                            advance_holder_cutoff: bool = False) -> SharedSourceResult:
         """Atomically retain shared-perception source turns under idempotent `key`."""
-        raw = self._call(
-            "retain_source_turns",
-            key=key,
-            turns=[dict(turn) for turn in turns],
-            allowed_holders=[str(h) for h in allowed_holders],
-            created_at=created_at,
-            epoch=epoch,
-            allow_observer_only=bool(allow_observer_only),
-        )
+        args: dict = {
+            "key": key,
+            "turns": [dict(turn) for turn in turns],
+            "allowed_holders": [str(h) for h in allowed_holders],
+            "created_at": created_at,
+            "epoch": epoch,
+            "allow_observer_only": bool(allow_observer_only),
+        }
+        if advance_holder_cutoff:
+            args["advance_holder_cutoff"] = True
+        raw = self._call("retain_source_turns", **args)
         return SharedSourceResult(
             outcome=str(raw.get("outcome", "")),
             engram_refs=tuple(raw.get("engram_refs") or ()),
             unit_content_ids=tuple(raw.get("unit_content_ids") or ()),
+            resolved_audience=tuple(raw.get("resolved_audience") or ()),
             documents=int(raw.get("documents", 0)),
             turns=int(raw.get("turns", 0)),
             audience_rows=int(raw.get("audience_rows", 0)),
@@ -132,14 +136,17 @@ class RemoteMemory:
         )
 
     def resolve_source_units(self, content_ids: Sequence[str], *,
-                             as_of: str | None = None) -> dict[str, SourceUnit | str]:
+                             as_of: str | None = None,
+                             use_holder_cutoff: bool = False) -> dict[str, SourceUnit | str]:
         """Resolve 64-hex content IDs or unique 12-hex prefixes visible to this holder."""
-        raw = self._call(
-            "resolve_source_units",
-            content_ids=[str(cid) for cid in content_ids],
-            as_of=as_of,
-        )
-        units = raw.get("units") if isinstance(raw, dict) else {}
+        args: dict = {
+            "content_ids": [str(cid) for cid in content_ids],
+            "as_of": as_of,
+        }
+        if use_holder_cutoff:
+            args["use_holder_cutoff"] = True
+        raw = self._call("resolve_source_units", **args)
+        units = raw.get("units") if isinstance(raw, dict) and isinstance(raw.get("units"), dict) else {}
         return {
             cid: ("missing" if val == "missing" or val is None else from_fields(SourceUnit, val))
             for cid, val in units.items()
@@ -150,21 +157,24 @@ class RemoteMemory:
                    subject: str | None = None, predicate: str | None = None,
                    k: int = 10, as_of: str | None = None,
                    include_volatile: bool = True,
-                   strict: bool = True) -> PlannerRecallResult:
+                   strict: bool = True,
+                   use_holder_cutoff: bool = False) -> PlannerRecallResult:
         """Run intent-routed perspective retrieval planning for this holder."""
-        raw = self._call(
-            "plan_query",
-            query=query,
-            intent=intent,
-            perspective=perspective,
-            target=target,
-            subject=subject,
-            predicate=predicate,
-            k=int(k),
-            as_of=as_of,
-            include_volatile=bool(include_volatile),
-            strict=bool(strict),
-        )
+        args: dict = {
+            "query": query,
+            "intent": intent,
+            "perspective": perspective,
+            "target": target,
+            "subject": subject,
+            "predicate": predicate,
+            "k": int(k),
+            "as_of": as_of,
+            "include_volatile": bool(include_volatile),
+            "strict": bool(strict),
+        }
+        if use_holder_cutoff:
+            args["use_holder_cutoff"] = True
+        raw = self._call("plan_query", **args)
         return PlannerRecallResult(
             results=tuple(raw.get("results") or ()),
             source_results=tuple(
@@ -181,17 +191,20 @@ class RemoteMemory:
     def working_set(self, interlocutor: str, *, goal: str | None = None,
                     token_budget: int = 2000, recall_k: int = 5,
                     as_of: str | None = None,
-                    include_volatile: bool = True) -> WorkingSetResult:
+                    include_volatile: bool = True,
+                    use_holder_cutoff: bool = False) -> WorkingSetResult:
         """Assemble strict holder-scoped working set for `interlocutor`."""
-        raw = self._call(
-            "working_set",
-            interlocutor=interlocutor,
-            goal=goal,
-            token_budget=int(token_budget),
-            recall_k=int(recall_k),
-            as_of=as_of,
-            include_volatile=bool(include_volatile),
-        )
+        args: dict = {
+            "interlocutor": interlocutor,
+            "goal": goal,
+            "token_budget": int(token_budget),
+            "recall_k": int(recall_k),
+            "as_of": as_of,
+            "include_volatile": bool(include_volatile),
+        }
+        if use_holder_cutoff:
+            args["use_holder_cutoff"] = True
+        raw = self._call("working_set", **args)
         return WorkingSetResult(
             render=str(raw.get("render", "")),
             blocks=tuple(from_fields(WorkingSetBlock, b) for b in (raw.get("blocks") or ())),
@@ -200,15 +213,18 @@ class RemoteMemory:
 
     def nested_beliefs(self, about: str, *, as_of: str | None = None,
                        max_unwrap: int = 4,
-                       include_volatile: bool = True) -> list[NestedBeliefResult]:
+                       include_volatile: bool = True,
+                       use_holder_cutoff: bool = False) -> list[NestedBeliefResult]:
         """Return holder-scoped nested belief chains about `about`."""
-        items = self._call(
-            "nested_beliefs",
-            about=about,
-            as_of=as_of,
-            max_unwrap=int(max_unwrap),
-            include_volatile=bool(include_volatile),
-        )
+        args: dict = {
+            "about": about,
+            "as_of": as_of,
+            "max_unwrap": int(max_unwrap),
+            "include_volatile": bool(include_volatile),
+        }
+        if use_holder_cutoff:
+            args["use_holder_cutoff"] = True
+        items = self._call("nested_beliefs", **args)
         return [
             NestedBeliefResult(
                 content_id=str(item.get("content_id", "missing")),
@@ -222,14 +238,17 @@ class RemoteMemory:
         ]
 
     def commitments(self, about: str = "", *, as_of: str | None = None,
-                    include_volatile: bool = True) -> list[CommitmentResult]:
+                    include_volatile: bool = True,
+                    use_holder_cutoff: bool = False) -> list[CommitmentResult]:
         """Return active commitments visible from this holder's perspective."""
-        items = self._call(
-            "commitments",
-            about=about,
-            as_of=as_of,
-            include_volatile=bool(include_volatile),
-        )
+        args: dict = {
+            "about": about,
+            "as_of": as_of,
+            "include_volatile": bool(include_volatile),
+        }
+        if use_holder_cutoff:
+            args["use_holder_cutoff"] = True
+        items = self._call("commitments", **args)
         return [
             CommitmentResult(
                 content_id=str(item.get("content_id", "missing")),

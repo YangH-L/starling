@@ -198,7 +198,8 @@ class MemoryCore:
         else:
             self.worker = _core.EmbeddingWorker(self.rt.adapter, emb, self.idx)
 
-    def remember(self, text: str, *, holder=None, interlocutor=None, now=None) -> dict:
+    def remember(self, text: str, *, holder=None, interlocutor=None, now=None,
+                 audience=None) -> dict:
         """Core-owned belief/general-fact/episodic remember pipeline."""
         if self.llm is None:   # #1:fail-fast(prepare 会写 engram,故在写前查;facade 路径的兜底)
             raise LLMNotConfigured(
@@ -207,6 +208,7 @@ class MemoryCore:
         created_iso = parse_now(now).astimezone(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
         holder_id = holder or self.agent
+        extra = {} if audience is None else {"audience": [str(a) for a in audience]}
         return _core.memory_remember_all(
             self.rt.adapter, self.llm,
             self._extraction.belief_prompt,
@@ -215,10 +217,11 @@ class MemoryCore:
             tenant_id=self.tenant, holder_id=holder_id,
             interlocutor=interlocutor or "", adapter_name=self.adapter_name,
             source_prefix=self.source_prefix, created_at_iso8601=created_iso,
-            payload=text.encode("utf-8"), policy=_build_policy(self._extraction))
+            payload=text.encode("utf-8"), policy=_build_policy(self._extraction),
+            **extra)
 
     def remember_prepare(self, text: str, *, holder=None, interlocutor=None,
-                         now=None) -> dict:
+                         now=None, audience=None) -> dict:
         """三相之一(锁内短):engram 写(belief+gf 共用同一 idempotent engram)。
         #1:不查 self.llm——prepare 不用 llm;llm 缺失的 fail-fast 由调用方在写前做
         (facade monolith remember() 已查;engine.remember 经 _resolve_extraction 查)。
@@ -232,7 +235,8 @@ class MemoryCore:
             source_prefix=self.source_prefix, created_at_iso8601=created_iso,
             payload=text.encode("utf-8"))
         return {"prepared": prepared, "holder_id": holder_id,
-                "interlocutor": interlocutor or "", "text": text}
+                "interlocutor": interlocutor or "", "text": text,
+                "audience": None if audience is None else [str(a) for a in audience]}
 
     def remember_extract(self, bundle: dict, llm=None):
         """三相之二：Core 统一执行三条 LLM 抽取，Python 仅转发配置。"""
@@ -259,11 +263,12 @@ class MemoryCore:
         extraction_llm = llm or self.llm
         holder_id = bundle["holder_id"]
         interlocutor = bundle["interlocutor"]
+        extra = {} if bundle.get("audience") is None else {"audience": bundle["audience"]}
         return _core.memory_remember_commit_all(
             self.rt.adapter, extraction_llm, tenant_id=self.tenant,
             holder_id=holder_id, interlocutor=interlocutor,
             prepared=prepared, extracted=extracted,
-            policy=_build_policy(self._extraction))
+            policy=_build_policy(self._extraction), **extra)
 
     def recall(self, query: str, *, perspective: str = "first_person",
                k: int = 10, mode: str = "semantic", holder: str | None = None,
@@ -352,7 +357,8 @@ class MemoryCore:
                    k: int = 10, now=None, querier: Optional[str] = None,
                    include_volatile: bool = False,
                    filter_source_by_tau: bool = False,
-                   strict_semantic: bool = False):
+                   strict_semantic: bool = False,
+                   use_holder_cutoff: bool = False):
         """P3.a1 检索规划:一行转发 _core.RetrievalPlanner(7 步管线居 C++,
         语义路径网络期间释放 GIL)。"""
         q = _core.PlannerQuery()
@@ -371,6 +377,7 @@ class MemoryCore:
         q.include_volatile = bool(include_volatile)
         q.filter_source_by_tau = bool(filter_source_by_tau)
         q.strict_semantic = bool(strict_semantic)
+        q.use_holder_cutoff = bool(use_holder_cutoff)
         # 左脑只对「我自己经历过什么」类 intent 开（形态 S spec §2，照搬父 spec）。
         # 他人信念、元信念、共同基础、承诺、规范是右脑的社会推理，不该被原话直接
         # 顶替。planner 本身不按 intent 门控，所以在这里挡。
@@ -479,7 +486,8 @@ class MemoryCore:
                           recall_k: int = 5, holder: str | None = None,
                           include_volatile: bool = False,
                           strict_holder_scope: bool = False,
-                          as_of=None):
+                          as_of=None,
+                          use_holder_cutoff: bool = False):
         """Assemble the prompt-ready ContextBlock (P2.e): persona /
         common_ground / relevant_memories / pending_commitments / affect under
         an approximate token budget. A `fired` commitment surfaces as a ⚠ DUE
@@ -498,7 +506,8 @@ class MemoryCore:
             token_budget=token_budget, recall_k=recall_k,
             include_volatile=bool(include_volatile),
             strict_holder_scope=bool(strict_holder_scope),
-            as_of=as_of_iso)
+            as_of=as_of_iso,
+            use_holder_cutoff=bool(use_holder_cutoff))
 
     def latest_event_location(self, theme: str) -> str:
         """sub-project A phase 6:主题 `theme` 最高 seq 的 OCCURRED 事件 location
@@ -585,7 +594,8 @@ class MemoryCore:
                             created_at: "Optional[str | datetime]" = None,
                             epoch: str = "2026-01-01T00:00:00Z",
                             allow_observer_only: bool = False,
-                            holder: Optional[str] = None) -> dict:
+                            holder: Optional[str] = None,
+                            advance_holder_cutoff: bool = False) -> dict:
         """M5 左脑原子幂等写入，状态机与统一逻辑时钟在 C++ `memoryops::retain_shared_source_event`。"""
         turns_json = turns if isinstance(turns, str) else json.dumps(list(turns), ensure_ascii=False)
         if created_at is None:
@@ -598,32 +608,39 @@ class MemoryCore:
             self.rt.adapter, self.tenant, key, [str(h) for h in allowed_holders],
             turns_json, created_at=created_iso, epoch_iso=epoch,
             allow_observer_only=bool(allow_observer_only),
-            required_holder=holder or "")
+            required_holder=holder or "",
+            advance_holder_cutoff=bool(advance_holder_cutoff))
 
-    def resolve_source_units(self, content_ids, *, holder: str | None = None, as_of=None) -> dict:
+    def resolve_source_units(self, content_ids, *, holder: str | None = None, as_of=None,
+                             use_holder_cutoff: bool = False) -> dict:
         """按 64-hex content_id 或唯一 12-hex 前缀查 holder 可见左脑原文单元，不可见映射为 'missing'。"""
         as_of_iso = _utc_iso(as_of)
         return _core.memory_resolve_source_units(
             self.rt.adapter, self.frontier, self.tenant,
             self.agent if holder is None else holder,
-            [str(c) for c in content_ids], as_of_iso)
+            [str(c) for c in content_ids], as_of_iso,
+            use_holder_cutoff=bool(use_holder_cutoff))
 
     def nested_beliefs(self, about: str, *, holder: str | None = None, as_of=None,
-                       max_unwrap: int = 4, include_volatile: bool = False) -> list:
+                       max_unwrap: int = 4, include_volatile: bool = False,
+                       use_holder_cutoff: bool = False) -> list:
         """二阶 / 多阶心智嵌套查询，转发 C++ `what_does_X_think_Y_believes`。"""
         as_of_iso = _utc_iso(as_of)
         return _core.what_does_X_think_Y_believes(
             self.rt.adapter, self.agent if holder is None else holder, about,
             self.tenant, as_of_iso, max_unwrap=int(max_unwrap),
-            include_volatile=bool(include_volatile))
+            include_volatile=bool(include_volatile),
+            use_holder_cutoff=bool(use_holder_cutoff))
 
     def commitments(self, *, holder: str | None = None, about: str = "", as_of=None,
-                    include_volatile: bool = True) -> list:
+                    include_volatile: bool = True,
+                    use_holder_cutoff: bool = False) -> list:
         """视角受限的活跃承诺查询，转发 C++ `who_committed_visible`。"""
         as_of_iso = _utc_iso(as_of)
         return _core.who_committed_visible(
             self.rt.adapter, self.frontier, self.agent if holder is None else holder,
-            about, self.tenant, as_of_iso, include_volatile=bool(include_volatile))
+            about, self.tenant, as_of_iso, include_volatile=bool(include_volatile),
+            use_holder_cutoff=bool(use_holder_cutoff))
 
     def forget(self, ids: list[str], *, now=None) -> dict:
         """逻辑删除(→forgotten):核心 `memoryops::forget`,这里只签名归一。

@@ -51,12 +51,19 @@ def test_backup_refuses_existing_destination(tmp_path):
 
 
 def _downgrade_to_0037(path):
-    # 造一份"0038 之前的 Starling 写下的库":去掉 events、0041 新增表/列与 0038 起的全部迁移记录
+    # 造一份"0038 之前的 Starling 写下的库":去掉 events、0041/0042 新增表/列与 0038 起的全部迁移记录
     # (0039 重建的也是 events,只删 38 会让表形与迁移记录对不上;0041 增加了 shared_source_events
-    # 与 source_unit_meta.content_id)。
+    # 与 source_unit_meta.content_id;0042 增加了 cutoff/receipt_v2/transition 等表与列)。
     with sqlite3.connect(str(path)) as c:
         c.execute("DROP TABLE events")
         c.execute("DROP TABLE IF EXISTS shared_source_events")
+        c.execute("DROP TABLE IF EXISTS holder_read_cutoffs")
+        c.execute("DROP TABLE IF EXISTS commitment_transitions")
+        c.execute("DROP TABLE IF EXISTS source_unit_backfill_unresolved")
+        c.execute("DROP TABLE IF EXISTS zvec_vectors")
+        c.execute("ALTER TABLE statements DROP COLUMN audience_authoritative")
+        c.execute("ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance")
+        c.execute("ALTER TABLE commitment_triggers DROP COLUMN fired_at")
         c.execute("DROP INDEX IF EXISTS idx_source_unit_meta_content_id")
         c.execute("ALTER TABLE source_unit_meta DROP COLUMN content_id")
         c.execute("DELETE FROM schema_migrations WHERE version >= 38")

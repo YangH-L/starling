@@ -10,6 +10,7 @@
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/prospective/commitment_engine.hpp"
 #include "starling/schema/common_ground_scope.hpp"
 #include "starling/vector/vector_index.hpp"
 
@@ -260,6 +261,7 @@ TEST(WorkingSet, BoundedValidityCommonGroundFilterAndTomCrowding) {
                "2026-06-01T00:00:00Z", "NULL", "NULL", R"(["alice"])");
     insert_row("s-shared-cg", "alice", "cafe", "meets_at", "shared_cafe_spot",
                "2026-06-01T00:00:00Z", "NULL", "NULL", R"(["alice","bob"])");
+    conn.exec("UPDATE statements SET audience_authoritative=1 WHERE id='s-shared-cg'");
     {
         const std::string cg_ref = schema::common_ground_ref({"alice", "bob"});
         persistence::Stmt cg_ins(
@@ -344,6 +346,7 @@ TEST(WorkingSet, StrictWorkingSetRendersPolarityAndEvaluatesHistoricalCommitment
                 "2026-06-01T00:00:00.500000Z", R"(["alice","bob"])");
     insert_stmt("s-unk-cg", "alice", "alice", "trusts", "rumor", "unknown",
                 "2026-06-01T00:00:00Z", R"(["alice","bob"])");
+    conn.exec("UPDATE statements SET audience_authoritative=1 WHERE id='s-unk-cg'");
     insert_stmt("s-neg-pers", "bob", "alice", "prefers", "spicy_food", "neg",
                 "2026-06-01T00:00:00Z", R"(["bob"])");
     // Future-observed statement whose affect (anger=0.9) and text must stay hidden at T1 = .4Z,
@@ -417,6 +420,109 @@ TEST(WorkingSet, StrictWorkingSetRendersPolarityAndEvaluatesHistoricalCommitment
     const std::string at_june9 = build_working_set(*adapter, retriever, p).render();
     EXPECT_EQ(at_june9.find("## Pending commitments"), std::string::npos) << at_june9;
     EXPECT_EQ(at_june9.find("future_task"), std::string::npos) << at_june9;
+}
+
+TEST(WorkingSet, NegativeCommitmentTransitionsGroundingActsIncludeVolatileAndHolderCutoff) {
+    auto adapter = persistence::SqliteAdapter::open(":memory:");
+    persistence::MigrationRunner(adapter->connection().raw()).migrate_to_latest();
+    auto& conn = adapter->connection();
+
+    auto insert_stmt = [&](const std::string& id, const std::string& holder,
+                           const std::string& subj, const std::string& pred,
+                           const std::string& obj, const std::string& pol,
+                           const std::string& state, const std::string& observed,
+                           const std::string& pb_json, int auth = 1) {
+        persistence::Stmt st(
+            conn.raw(),
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,"
+            "predicate,object_kind,object_value,canonical_object_hash,"
+            "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "salience,affect_json,activation,last_accessed,provenance,evidence_json,"
+            "perceived_by_json,audience_authoritative,consolidation_state,review_status,"
+            "nesting_depth,created_at,updated_at) VALUES("
+            "?1,'default',?2,'first_person','cognizer',?3,?4,'str',?5,?6,'v1',"
+            "'COMMITS',?7,0.9,?8,0.8,'{}',0.0,?8,'user_input','[]',?9,?10,?11,"
+            "'approved',0,?8,?8)");
+        st.bind(id, holder, subj, pred, obj, "h-" + id, pol, observed, pb_json, auth, state);
+        st.step_done();
+    };
+
+    // P1 #9: Negative commitment with fired_at trigger at 06-03 and state transitions over time.
+    insert_stmt("c-neg", "bob", "alice", "promises", "share secret key", "neg",
+                "consolidated", "2026-06-01T00:00:00Z", R"(["bob"])");
+    prospective::CommitmentEngine ce(*adapter);
+    ce.create_from_statement(conn, "c-neg", "default", "2026-06-05T00:00:00Z", "2026-06-01T00:00:00Z");
+    conn.exec(
+        "INSERT INTO commitment_triggers(id,commitment_stmt_id,tenant_id,kind,spec_json,status,fired_at,created_at) "
+        "VALUES('tr-neg','c-neg','default','time','{\"at\":\"2026-06-03T00:00:00Z\"}','fired','2026-06-03T00:00:00Z','2026-06-01T00:00:00Z')");
+    ce.on_deadline_expired(conn, "c-neg", "default", "2026-06-06T00:00:00Z");  // -> BROKEN
+
+    insert_stmt("c-reneg", "bob", "alice", "promises", "review draft", "pos",
+                "consolidated", "2026-06-08T00:00:00Z", R"(["bob"])");
+    EXPECT_TRUE(ce.renegotiate(conn, "c-neg", "c-reneg", "default", "2026-06-08T00:00:00Z"));
+
+    // P2 #6: Historical common_ground via grounding_acts (acknowledged at 06-02, superseded at 06-07).
+    insert_stmt("s-cg-act", "alice", "port", "opens", "north_gate", "pos",
+                "consolidated", "2026-06-01T00:00:00Z", R"(["alice","bob"])", 1);
+    {
+        persistence::Stmt cg(
+            conn.raw(),
+            "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,"
+            "grounded_at,created_at,updated_at) VALUES("
+            "'cg-act-row','default','s-cg-act','grounded',?1,'2026-06-02T00:00:00Z',"
+            "'2026-06-01T00:00:00Z','2026-06-07T00:00:00Z')");
+        cg.bind(schema::common_ground_parties_json({"alice", "bob"}));
+        cg.step_done();
+        conn.exec(
+            "INSERT INTO grounding_acts(id,tenant_id,common_ground_id,statement_id,act,actor_cognizer_id,occurred_at) VALUES"
+            "('ga-1','default','cg-act-row','s-cg-act','acknowledge','bob','2026-06-02T00:00:00Z'),"
+            "('ga-2','default','cg-act-row','s-cg-act','supersede','alice','2026-06-07T00:00:00Z')");
+    }
+
+    // P2 #7 + 0042 use_holder_cutoff: volatile memory observed at 06-15.
+    insert_stmt("s-vol-cut", "bob", "bob", "likes", "volatile_espresso", "pos",
+                "volatile", "2026-06-15T00:00:00Z", R"(["bob"])");
+    embedding::StubEmbeddingAdapter embedder(8);
+    vector::SqliteBlobVectorIndex index;
+    index.insert(conn, "s-vol-cut", "default", embedder.embed("volatile_espresso").vector);
+    conn.exec(
+        "INSERT INTO holder_read_cutoffs(tenant_id,holder_id,cutoff_ts) "
+        "VALUES('default','bob','2026-06-20T00:00:00Z')");
+
+    retrieval::SemanticRetriever retriever(*adapter, embedder, index);
+    WorkingSetParams p;
+    p.tenant_id = "default";
+    p.agent_id = "bob";
+    p.interlocutor = "alice";
+    p.goal = "volatile_espresso";
+    p.recall_k = 5;
+    p.include_volatile = false;
+    p.strict_holder_scope = true;
+
+    // At 06-04: negative commitment is fired+ACTIVE -> DUE: NOT (...); common_ground act acknowledged -> north_gate visible!
+    p.as_of = "2026-06-04T00:00:00Z";
+    const std::string at_04 = build_working_set(*adapter, retriever, p).render();
+    EXPECT_NE(at_04.find("DUE: NOT (alice promises share secret key)"), std::string::npos) << at_04;
+    EXPECT_NE(at_04.find("north_gate"), std::string::npos) << at_04;
+    EXPECT_EQ(at_04.find("volatile_espresso"), std::string::npos) << at_04;
+
+    // At 06-07: c-neg became BROKEN at 06-06; c-reneg not created yet until 06-08; s-cg-act superseded at 06-07 -> both hidden!
+    p.as_of = "2026-06-07T00:00:00Z";
+    const std::string at_07 = build_working_set(*adapter, retriever, p).render();
+    EXPECT_EQ(at_07.find("share secret key"), std::string::npos) << at_07;
+    EXPECT_EQ(at_07.find("review draft"), std::string::npos) << at_07;
+    EXPECT_EQ(at_07.find("north_gate"), std::string::npos) << at_07;
+
+    // At 06-09: c-reneg ACTIVE -> appears; include_volatile=false hides s-vol-cut even with use_holder_cutoff=true;
+    // include_volatile=true + use_holder_cutoff=true reveals 06-15 s-vol-cut despite as_of=06-09!
+    p.as_of = "2026-06-09T00:00:00Z";
+    const std::string at_09 = build_working_set(*adapter, retriever, p).render();
+    EXPECT_NE(at_09.find("review draft"), std::string::npos) << at_09;
+    p.use_holder_cutoff = true;
+    EXPECT_EQ(build_working_set(*adapter, retriever, p).render().find("volatile_espresso"), std::string::npos);
+    p.include_volatile = true;
+    EXPECT_NE(build_working_set(*adapter, retriever, p).render().find("volatile_espresso"), std::string::npos);
 }
 
 }  // namespace starling::hippocampus

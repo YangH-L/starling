@@ -163,3 +163,34 @@ TEST(PolicyEnginePostWrite, StatementWrittenUsesEventTenantForSharedStmtId) {
         "SELECT COUNT(*) FROM commitment_triggers "
         "WHERE commitment_stmt_id='shared' AND tenant_id='tenant-a'"), 0);
 }
+
+TEST(PolicyEnginePostWrite, FractionalOffsetDeadlineAndFiredAtPrecision) {
+    auto a = SqliteAdapter::open(":memory:");
+    auto& c = a->connection();
+    std::string s =
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,"
+        "subject_kind,subject_id,predicate,object_kind,object_value,canonical_object_hash,"
+        "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "event_time_end,salience,affect_json,activation,last_accessed,provenance,"
+        "consolidation_state,review_status,created_at,updated_at) VALUES("
+        "'c-frac','default','alice','first_person','cognizer','bob','will_send','str','report','" +
+        std::string(64, 'a') + "','v1','commits','pos',0.9,"
+        "'2026-06-01T01:00:00.5+02:00',NULL,0.5,'{}',0.0,'2026-06-01T01:00:00.5+02:00',"
+        "'user_input','consolidated','approved','2026-06-01T01:00:00.5+02:00','2026-06-01T01:00:00.5+02:00')";
+    ASSERT_EQ(sqlite3_exec(c.raw(), s.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+    append_bus_event(c, "statement.written", "c-frac", "default", "{}", "ikey-frac");
+
+    PolicyEngine eng(*a);
+    eng.run_post_write(c, "2026-05-31T23:10:00Z");
+
+    // 2026-06-01T01:00:00.5+02:00 == 2026-05-31T23:00:00.5Z -> +24h = 2026-06-01T23:00:00.5Z
+    const auto before_half = eng.tick(c, "2026-06-01T23:00:00Z");
+    EXPECT_EQ(before_half.fired, 0);
+    EXPECT_EQ(before_half.broken, 0);
+    EXPECT_EQ(scol(c.raw(), "SELECT state FROM commitments WHERE stmt_id='c-frac'"), "ACTIVE");
+
+    const auto at_half = eng.tick(c, "2026-06-01T23:00:00.5Z");
+    EXPECT_EQ(at_half.fired, 1);
+    EXPECT_EQ(scol(c.raw(), "SELECT fired_at FROM commitment_triggers WHERE commitment_stmt_id='c-frac'"),
+              "2026-06-01T23:00:00.5Z");
+}

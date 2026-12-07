@@ -1023,3 +1023,108 @@ def test_http_client_nanosecond_and_year9999_as_of_roundtrip(tmp_path):
                 alice.close()
         finally:
             client.close()
+
+
+def test_http_client_0042_advance_and_use_holder_cutoff_roundtrip(tmp_path):
+    """Contract 0042 HTTP/SDK E2E: resolved_audience, advance_holder_cutoff, control-byte rejection, and use_holder_cutoff across all 5 reads."""
+    app, _fakes = _make_app(tmp_path)
+    with TestClient(app) as tc:
+        tc.app.state.pool._monotonic_ms = _Clock()
+        client = _connect_tc(tc)
+        try:
+            client.create_world("w-cut")
+            with tc.app.state.pool.lease("w-cut") as eng:
+                eng._core.frontier.record_group_membership(
+                    eng.tenant, "alice", "crew", "2026-06-01T00:00:00Z", eng._core.conn
+                )
+                eng._core.frontier.record_group_membership(
+                    eng.tenant, "bob", "crew", "2026-06-01T00:00:00Z", eng._core.conn
+                )
+                eng = None
+
+            alice = client.open("w-cut", holder="alice")
+            try:
+                # Reject control byte in holder_id / audience cleanly as invalid_request (400).
+                with pytest.raises(WorldError) as ctrl_err:
+                    alice.remember_event("k-bad-ctrl", "hi", interlocutor="bob\n")
+                assert ctrl_err.value.code == "invalid_request"
+
+                ret = alice.retain_source_turns(
+                    "k-cut-http",
+                    [{
+                        "speaker": "alice",
+                        "text": "Orbital docking at 2026-06-20",
+                        "session_id": "s-http-cut",
+                        "turn_index": 0,
+                        "audience": ["group:crew"],
+                        "observed_at": "2026-06-20T00:00:00Z",
+                    }],
+                    ["alice", "bob"],
+                    advance_holder_cutoff=True,
+                )
+                assert ret.outcome == "accepted"
+                assert ret.resolved_audience == ("alice", "bob")
+                ret_replay = alice.retain_source_turns(
+                    "k-cut-http",
+                    [{
+                        "speaker": "alice",
+                        "text": "Orbital docking at 2026-06-20",
+                        "session_id": "s-http-cut",
+                        "turn_index": 0,
+                        "audience": ["group:crew"],
+                        "observed_at": "2026-06-20T00:00:00Z",
+                    }],
+                    ["alice", "bob"],
+                    advance_holder_cutoff=True,
+                )
+                assert ret_replay.outcome == "idempotent"
+                assert ret_replay.resolved_audience == ("alice", "bob")
+
+                with tc.app.state.pool.lease("w-cut") as eng:
+                    with sqlite3.connect(eng._db_path) as conn:
+                        conn.execute(
+                            "INSERT INTO statements("
+                            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,"
+                            "object_kind,object_value,canonical_object_hash,canonical_object_hash_version,"
+                            "modality,polarity,confidence,observed_at,salience,affect_json,activation,"
+                            "last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+                            "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES "
+                            "('s-h-leaf','w-cut','bob','first_person','cognizer','alice','knows','str','orbital code',"
+                            "'h-hl','v1','believes','pos',0.9,'2026-06-18T00:00:00Z',0.8,'{}',0.0,"
+                            "'2026-06-18T00:00:00Z','user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,"
+                            "'2026-06-18T00:00:00Z','2026-06-18T00:00:00Z'),"
+                            "('s-h-nest','w-cut','alice','first_person','cognizer','bob','believes','statement','s-h-leaf',"
+                            "'h-hn','v1','believes','pos',0.85,'2026-06-18T00:00:00Z',0.7,'{}',0.0,"
+                            "'2026-06-18T00:00:00Z','tom_inferred','[]','[\"alice\"]',1,'consolidated','approved',1,"
+                            "'2026-06-18T00:00:00Z','2026-06-18T00:00:00Z'),"
+                            "('s-h-cm','w-cut','alice','first_person','cognizer','bob','promises','str','deliver docking log',"
+                            "'h-hc','v1','COMMITS','pos',0.9,'2026-06-18T00:00:00Z',0.9,'{}',0.0,"
+                            "'2026-06-18T00:00:00Z','user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,"
+                            "'2026-06-18T00:00:00Z','2026-06-18T00:00:00Z')"
+                        )
+                        conn.execute(
+                            "INSERT INTO commitments(tenant_id,stmt_id,state,broken_count,deadline,created_at,updated_at) VALUES "
+                            "('w-cut','s-h-cm','ACTIVE',0,'2026-07-01T00:00:00Z','2026-06-18T00:00:00Z','2026-06-18T00:00:00Z')"
+                        )
+                        conn.commit()
+                    eng = None
+
+                alice.embed_pending("2026-06-21T00:00:00Z")
+                cid = ret.unit_content_ids[0]
+                early = "2026-06-05T00:00:00Z"
+
+                assert alice.resolve_source_units([cid], as_of=early)[cid] == "missing"
+                assert alice.plan_query("Orbital docking at 2026-06-20", as_of=early).source_results == ()
+                assert "deliver docking log" not in alice.working_set("bob", goal="Orbital", as_of=early).render
+                assert alice.nested_beliefs("bob", as_of=early) == []
+                assert alice.commitments(about="docking", as_of=early) == []
+
+                assert alice.resolve_source_units([cid], as_of=early, use_holder_cutoff=True)[cid].text == "Orbital docking at 2026-06-20"
+                assert alice.plan_query("Orbital docking at 2026-06-20", as_of=early, use_holder_cutoff=True).source_results
+                assert "deliver docking log" in alice.working_set("bob", goal="Orbital", as_of=early, use_holder_cutoff=True).render
+                assert len(alice.nested_beliefs("bob", as_of=early, use_holder_cutoff=True)) == 1
+                assert len(alice.commitments(about="docking", as_of=early, use_holder_cutoff=True)) == 1
+            finally:
+                alice.close()
+        finally:
+            client.close()

@@ -56,7 +56,8 @@ StructuredClaimView select_structured_claims(
         return view;
     }
     if (!request.as_of_iso8601.empty() &&
-        !extractor::claim_is_explicit_utc_time(request.as_of_iso8601)) {
+        (request.as_of_iso8601.back() != 'Z' ||
+         !persistence::normalize_utc_timestamp(request.as_of_iso8601, true).has_value())) {
         view.insufficiency_reason = "invalid_as_of";
         return view;
     }

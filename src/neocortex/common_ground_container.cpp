@@ -5,6 +5,7 @@
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
 #include "starling/schema/common_ground_scope.hpp"
+#include "starling/tom/common_ground.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -72,6 +73,7 @@ void CommonGroundContainer::rebuild(
         // A scoped ref must match the complete canonical party set. Legacy refs
         // without a separator retain the historical all-tenant materialization.
         const auto scoped_parties = schema::common_ground_parties_from_ref(cg_ref);
+        std::unordered_map<std::string, std::unordered_set<std::string>> vis_cache;
         const char* sel_sql =
             "SELECT statement_id, status, parties_json FROM common_ground "
             "WHERE tenant_id=? AND status IN ('grounded','asserted_unack','suspected_diverge')";
@@ -92,6 +94,12 @@ void CommonGroundContainer::rebuild(
             const auto* sta_txt = sqlite3_column_text(h.get(), 1);
             std::string sid = sid_txt ? reinterpret_cast<const char*>(sid_txt) : "";
             std::string sta = sta_txt ? reinterpret_cast<const char*>(sta_txt) : "";
+            if (scoped_parties &&
+                !tom::common_ground::statement_is_eligible_for_parties(
+                    adapter_, tenant_id, sid, *scoped_parties, now_iso,
+                    /*include_volatile=*/true, &vis_cache)) {
+                continue;
+            }
             if (sta == "grounded")          grounded.push_back(sid);
             else if (sta == "asserted_unack") asserted_unack.push_back(sid);
             else if (sta == "suspected_diverge") suspected_diverge.push_back(sid);

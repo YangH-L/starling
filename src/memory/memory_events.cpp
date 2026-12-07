@@ -188,8 +188,8 @@ std::vector<std::string> statements_for_engram(persistence::Connection& conn,
 // 的行去重试或放弃,认领规则形同虚设。与 remember_holders 对空 holder 的拒绝同一口径
 // (那里逐个回 holder_identity_failure,这里是单个调用,直接抛)。
 void require_holder(std::string_view holder, const char* caller) {
-    if (holder.empty()) {
-        throw std::invalid_argument(std::string(caller) + ": holder must be nonempty");
+    if (holder.empty() || persistence::detail::has_disallowed_control_bytes(holder)) {
+        throw std::invalid_argument(std::string(caller) + ": holder must be nonempty and valid");
     }
     if (holder.starts_with("__system_tenant__:")) {
         throw std::invalid_argument(std::string(caller) + ": holder uses reserved prefix");
@@ -290,6 +290,8 @@ struct SharedSourceEventRow {
     std::int64_t seq = 0;
     std::string engram_refs_json = "[]";
     std::string unit_content_ids_json = "[]";
+    std::string resolved_audience_json;
+    int receipt_version = 1;
     std::size_t documents = 0;
     std::size_t turns = 0;
     std::size_t audience_rows = 0;
@@ -299,11 +301,18 @@ struct SharedSourceEventRow {
 SharedSourceEventRow read_shared_source_event(persistence::Connection& conn,
                                               std::string_view tenant,
                                               std::string_view key) {
-    persistence::Stmt stmt(
-        conn.raw(),
-        "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
-        "documents, turns, audience_rows, created_at "
-        "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2");
+    const bool has_v2 =
+        persistence::detail::column_exists(conn.raw(), "shared_source_events", "receipt_version") &&
+        persistence::detail::column_exists(conn.raw(), "shared_source_events", "resolved_audience_json");
+    const char* sql = has_v2
+        ? "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
+          "documents, turns, audience_rows, created_at, "
+          "COALESCE(resolved_audience_json,''), COALESCE(receipt_version,1) "
+          "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2"
+        : "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
+          "documents, turns, audience_rows, created_at, '', 1 "
+          "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2";
+    persistence::Stmt stmt(conn.raw(), sql);
     stmt.bind(tenant, key);
     SharedSourceEventRow row;
     if (!stmt.step_row()) {
@@ -318,7 +327,149 @@ SharedSourceEventRow read_shared_source_event(persistence::Connection& conn,
     row.turns = static_cast<std::size_t>(std::max<std::int64_t>(0, sqlite3_column_int64(stmt.raw(), 5)));
     row.audience_rows = static_cast<std::size_t>(std::max<std::int64_t>(0, sqlite3_column_int64(stmt.raw(), 6)));
     row.created_at = column_string(stmt.raw(), 7);
+    row.resolved_audience_json = column_string(stmt.raw(), 8);
+    row.receipt_version = sqlite3_column_int(stmt.raw(), 9);
     return row;
+}
+
+bool is_permissive_observation_ts(std::string_view ts) {
+    return ts.size() != 10U && persistence::canonical_utc_timestamp_key(ts).has_value();
+}
+
+std::string normalize_ts_preserving_legacy(std::string_view ts) {
+    if (ts.empty()) {
+        return {};
+    }
+    if (const auto norm = persistence::normalize_utc_timestamp(ts, /*require_tz=*/false)) {
+        return *norm;
+    }
+    return std::string(ts);
+}
+
+std::string truncate_utc_to_microseconds(std::string_view utc_ts, bool pad_to_six) {
+    if (utc_ts.empty() || !utc_ts.ends_with('Z')) {
+        return std::string(utc_ts);
+    }
+    const std::size_t dot = utc_ts.find('.');
+    if (dot == std::string_view::npos) {
+        return std::string(utc_ts);
+    }
+    const std::string_view frac = utc_ts.substr(dot + 1, utc_ts.size() - dot - 2);
+    std::string kept(frac.substr(0, std::min<std::size_t>(6U, frac.size())));
+    if (pad_to_six) {
+        if (kept.empty()) {
+            return std::string(utc_ts.substr(0, dot)) + "Z";
+        }
+        if (kept.size() < 6U) {
+            kept.append(6U - kept.size(), '0');
+        }
+        return std::string(utc_ts.substr(0, dot + 1)) + kept + "Z";
+    }
+    while (!kept.empty() && kept.back() == '0') {
+        kept.pop_back();
+    }
+    if (kept.empty()) {
+        return std::string(utc_ts.substr(0, dot)) + "Z";
+    }
+    return std::string(utc_ts.substr(0, dot + 1)) + kept + "Z";
+}
+
+void record_max_ts(std::map<std::string, std::string>& holder_ts,
+                   const std::string& holder,
+                   std::string_view candidate_ts) {
+    if (holder.empty() || candidate_ts.empty()) {
+        return;
+    }
+    const std::string norm = normalize_ts_preserving_legacy(candidate_ts);
+    if (!persistence::canonical_utc_timestamp_key(norm).has_value()) {
+        return;
+    }
+    const auto it = holder_ts.find(holder);
+    if (it == holder_ts.end()) {
+        holder_ts.emplace(holder, norm);
+        return;
+    }
+    const auto cmp = persistence::try_compare_timestamps(norm, it->second);
+    if (cmp.has_value() && *cmp > 0) {
+        it->second = norm;
+    }
+}
+
+void upsert_holder_read_cutoffs(persistence::Connection& conn,
+                                std::string_view tenant_id,
+                                const std::map<std::string, std::string>& holder_ts) {
+    if (holder_ts.empty() || !persistence::detail::table_exists(conn.raw(), "holder_read_cutoffs")) {
+        return;
+    }
+    persistence::Stmt upsert(
+        conn.raw(),
+        "INSERT INTO holder_read_cutoffs(tenant_id, holder_id, cutoff_ts) VALUES(?1, ?2, ?3) "
+        "ON CONFLICT(tenant_id, holder_id) DO UPDATE SET cutoff_ts = excluded.cutoff_ts "
+        "WHERE starling_ts_key(excluded.cutoff_ts) IS NOT NULL "
+        "  AND (starling_ts_key(holder_read_cutoffs.cutoff_ts) IS NULL "
+        "       OR starling_ts_key(excluded.cutoff_ts) > starling_ts_key(holder_read_cutoffs.cutoff_ts))");
+    for (const auto& [holder, ts] : holder_ts) {
+        if (!persistence::canonical_utc_timestamp_key(ts).has_value()) {
+            continue;
+        }
+        sqlite3_reset(upsert.raw());
+        sqlite3_clear_bindings(upsert.raw());
+        upsert.bind(tenant_id, holder, ts);
+        upsert.step_done();
+    }
+}
+
+void collect_committed_recipients_from_engrams(
+    persistence::Connection& conn,
+    std::string_view tenant_id,
+    const std::vector<std::string>& engram_refs,
+    std::string_view fallback_ts,
+    std::vector<std::string>& union_out,
+    std::map<std::string, std::string>& max_ts_out) {
+    std::set<std::string> union_set;
+    if (persistence::detail::table_exists(conn.raw(), "source_unit_meta")) {
+        persistence::Stmt q(
+            conn.raw(),
+            "SELECT COALESCE(audience_json,'[]'), COALESCE(observed_at,'') "
+            "FROM source_unit_meta WHERE tenant_id=?1 AND engram_ref=?2");
+        for (const auto& eng : engram_refs) {
+            if (eng.empty()) continue;
+            sqlite3_reset(q.raw());
+            sqlite3_clear_bindings(q.raw());
+            q.bind(tenant_id, eng);
+            while (q.step_row()) {
+                const auto aud = parse_audience_json(column_string(q.raw(), 0));
+                const std::string obs = column_string(q.raw(), 1);
+                for (const auto& member : aud) {
+                    union_set.insert(member);
+                    record_max_ts(max_ts_out, member, fallback_ts);
+                    record_max_ts(max_ts_out, member, obs);
+                }
+            }
+        }
+    }
+    if (union_set.empty() && persistence::detail::table_exists(conn.raw(), "source_documents")) {
+        persistence::Stmt q(
+            conn.raw(),
+            "SELECT COALESCE(holder_id,''), COALESCE(registered_at,'') "
+            "FROM source_documents WHERE tenant_id=?1 AND engram_ref=?2");
+        for (const auto& eng : engram_refs) {
+            if (eng.empty()) continue;
+            sqlite3_reset(q.raw());
+            sqlite3_clear_bindings(q.raw());
+            q.bind(tenant_id, eng);
+            while (q.step_row()) {
+                const std::string holder = column_string(q.raw(), 0);
+                const std::string reg = column_string(q.raw(), 1);
+                if (!holder.empty()) {
+                    union_set.insert(holder);
+                    record_max_ts(max_ts_out, holder, fallback_ts);
+                    record_max_ts(max_ts_out, holder, reg);
+                }
+            }
+        }
+    }
+    union_out.assign(union_set.begin(), union_set.end());
 }
 
 std::string blob_or_text_string(sqlite3_stmt* stmt, int col) {
@@ -407,13 +558,34 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
                                         std::string_view epoch_iso) {
     RememberEventBegun begun;
     begun.key = std::string(key);
-    require_holder(base.holder_id, "remember_event");   // 零 DB 读写
+    if (persistence::detail::has_embedded_nul(base.tenant_id) ||
+        persistence::detail::has_embedded_nul(base.holder_id) ||
+        persistence::detail::has_embedded_nul(base.interlocutor) ||
+        persistence::detail::has_embedded_nul(key)) {
+        throw std::invalid_argument("remember_event: invalid NUL byte in identifiers");
+    }
+    const std::string clean_tenant = trim_ascii(base.tenant_id);
+    const std::string clean_holder = trim_ascii(base.holder_id);
+    const std::string clean_interlocutor = trim_ascii(base.interlocutor);
+    require_holder(clean_holder, "remember_event");   // 零 DB 读写
+    if (clean_tenant.empty() ||
+        persistence::detail::has_disallowed_control_bytes(clean_tenant) ||
+        persistence::detail::has_disallowed_control_bytes(clean_holder) ||
+        persistence::detail::has_disallowed_control_bytes(clean_interlocutor) ||
+        persistence::detail::has_disallowed_control_bytes(key)) {
+        throw std::invalid_argument("remember_event: invalid control bytes in identifiers");
+    }
     const std::vector<std::string> base_audience =
         extractor::canonicalize_audience(base.audience, /*reject_empty=*/true);
     if (!base_audience.empty() &&
-        !std::ranges::binary_search(base_audience, base.holder_id)) {
+        !std::ranges::binary_search(base_audience, clean_holder)) {
         throw std::invalid_argument("remember_event: holder_id must be in audience");
     }
+    RememberParams normalized_base = base;
+    normalized_base.tenant_id = clean_tenant;
+    normalized_base.holder_id = clean_holder;
+    normalized_base.interlocutor = clean_interlocutor;
+    normalized_base.audience = base_audience;
     const std::string audience_json =
         base_audience.empty() ? std::string{} : nlohmann::json(base_audience).dump();
     governance::require_write_admission(adapter);   // 门前抛 = 零 DB 写
@@ -426,7 +598,7 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
     bool retrying_pending = false;   // 只有重试已存在的 pending 行才进补齐分支
     {
         persistence::TransactionGuard txn(conn);
-        row = read_or_claim_event(conn, base.tenant_id, base.holder_id, key);
+        row = read_or_claim_event(conn, normalized_base.tenant_id, normalized_base.holder_id, key);
         if (row.found) {
             if (row.state == "abandoned") {
                 throw EventConflict(
@@ -441,7 +613,7 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
             if (row.state == "committed") {
                 // 已提交:取行里存的结果,一次 LLM 都不调(第 2、3 段都不走)。
                 RememberOutcome done;
-                done.holder_id     = base.holder_id;
+                done.holder_id     = normalized_base.holder_id;
                 done.engram_ref    = row.engram_ref;
                 done.statement_ids = parse_statement_ids(row.statement_ids_json);
                 done.outcome       = "idempotent";
@@ -456,11 +628,11 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
             // 「标识一次写入」:同 key 换了说话对象是调用方的 bug(重入时说话对象来自当时
             // 的会话上下文,不是从库里读的),静默沿用任何一边都会把它藏起来。与 text 不一致
             // 同一口径:拒绝,并让消息一眼能和文本不一致、已放弃区分开。
-            if (row.interlocutor != base.interlocutor) {
+            if (row.interlocutor != normalized_base.interlocutor) {
                 throw EventConflict(
                     "remember_event: key already records a different interlocutor "
                     "(key=" + std::string(key) + ", stored=\"" + row.interlocutor +
-                    "\", given=\"" + base.interlocutor + "\")");
+                    "\", given=\"" + normalized_base.interlocutor + "\")");
             }
             const auto stored_aud = parse_audience_json(row.audience_json);
             const std::string stored_aud_json =
@@ -479,7 +651,7 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
                 persistence::Stmt fill(conn.raw(),
                                        "UPDATE events SET incarnation=?1 "
                                        "WHERE tenant_id=?2 AND holder_id=?3 AND key=?4 AND incarnation=''");
-                fill.bind(row.incarnation, base.tenant_id, base.holder_id, key);
+                fill.bind(row.incarnation, normalized_base.tenant_id, normalized_base.holder_id, key);
                 fill.step_done();
             }
             retrying_pending = true;
@@ -487,17 +659,17 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
             row.found         = true;
             row.state         = "pending";
             row.text          = std::string(text);
-            row.interlocutor  = base.interlocutor;
+            row.interlocutor  = normalized_base.interlocutor;
             row.text_sha256   = text_sha;
-            row.seq           = next_seq(conn, base.tenant_id);
+            row.seq           = next_seq(conn, normalized_base.tenant_id);
             row.incarnation   = evidence::generate_uuid_v4();   // 行身份(迁移 0040,裁定 R118)
             row.audience_json = audience_json;
             persistence::Stmt ins(
                 conn.raw(),
                 "INSERT INTO events(tenant_id,holder_id,key,text,interlocutor,text_sha256,"
                 "seq,state,incarnation,audience_json) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9)");
-            ins.bind(base.tenant_id, base.holder_id, key, row.text, row.interlocutor, text_sha,
-                     row.seq, row.incarnation, row.audience_json);
+            ins.bind(normalized_base.tenant_id, normalized_base.holder_id, key, row.text,
+                     row.interlocutor, text_sha, row.seq, row.incarnation, row.audience_json);
             ins.step_done();
         }
         txn.commit();
@@ -512,10 +684,10 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
     // 去重,不带 holder 时两个 holder 写同一段话会共用一个 engram,后写者被当成重入、
     // 抽取的 span key 也撞上先写者的,一条语句都写不出来。带上 holder,各得各的 engram。
     const std::string payload_text = "[" + std::string(key) + "] " + row.text;
-    RememberParams params = base;
+    RememberParams params = normalized_base;
     params.interlocutor = row.interlocutor;
     params.audience = parse_audience_json(row.audience_json);
-    params.source_prefix = base.source_prefix + "h:" + base.holder_id + ":";
+    params.source_prefix = normalized_base.source_prefix + "h:" + normalized_base.holder_id + ":";
     params.payload.assign(payload_text.begin(), payload_text.end());
     params.created_at_iso8601 = add_seconds_to_iso(epoch_iso, row.seq);
 
@@ -533,13 +705,14 @@ RememberEventBegun remember_event_begin(persistence::SqliteAdapter& adapter,
     // 新 key 不进这里:哪怕同一段文本早先被裸 remember 写过,新 key 也该照自己的前缀
     // 走一遍(不认领别人写的语句)。
     if (retrying_pending) {
-        for (const auto& prefix : {params.source_prefix, base.source_prefix}) {
+        for (const auto& prefix : {params.source_prefix, normalized_base.source_prefix}) {
             const std::string engram_id = engram_with_source_item_id(
-                conn, base.tenant_id, base.adapter_name, engram_source_item_id(prefix, params.payload));
+                conn, normalized_base.tenant_id, normalized_base.adapter_name,
+                engram_source_item_id(prefix, params.payload));
             if (engram_id.empty()) {
                 continue;
             }
-            auto ids = statements_for_engram(conn, base.tenant_id, base.holder_id, engram_id);
+            auto ids = statements_for_engram(conn, normalized_base.tenant_id, normalized_base.holder_id, engram_id);
             if (ids.empty()) {
                 continue;
             }
@@ -756,45 +929,32 @@ SharedSourceEventOutcome retain_shared_source_event(
     std::string_view created_at,
     std::string_view epoch_iso,
     bool allow_observer_only,
-    std::string_view required_holder) {
-    if (tenant_id.empty() || persistence::detail::has_embedded_nul(tenant_id)) {
-        throw std::invalid_argument("retain_shared_source_event: tenant_id must be nonempty");
+    std::string_view required_holder,
+    bool advance_holder_cutoff) {
+    if (tenant_id.empty() || persistence::detail::has_disallowed_control_bytes(tenant_id)) {
+        throw std::invalid_argument("retain_shared_source_event: tenant_id must be nonempty and valid");
     }
-    if (key.empty() || persistence::detail::has_embedded_nul(key)) {
-        throw std::invalid_argument("retain_shared_source_event: key must be nonempty");
+    if (key.empty() || persistence::detail::has_disallowed_control_bytes(key)) {
+        throw std::invalid_argument("retain_shared_source_event: key must be nonempty and valid");
     }
-    if (persistence::detail::has_embedded_nul(required_holder)) {
+    if (persistence::detail::has_disallowed_control_bytes(required_holder)) {
         throw std::invalid_argument("retain_shared_source_event: required_holder invalid");
     }
     if (allowed_holders.empty() ||
         std::ranges::any_of(allowed_holders, [](const std::string& h) {
             return h.empty() || h.starts_with("__system_tenant__:") ||
-                   persistence::detail::has_embedded_nul(h);
+                   persistence::detail::has_disallowed_control_bytes(h);
         })) {
         throw std::invalid_argument(
             "retain_shared_source_event: allowed_holders must be nonempty valid holders");
     }
-    std::string norm_created_at;
-    if (!created_at.empty()) {
-        const auto norm = extractor::normalize_explicit_utc_time(created_at);
-        if (!norm.has_value()) {
-            throw std::invalid_argument(
-                "retain_shared_source_event: created_at must be an explicit UTC timestamp");
-        }
-        norm_created_at = *norm;
+    if (!created_at.empty() && !is_permissive_observation_ts(created_at)) {
+        throw std::invalid_argument(
+            "retain_shared_source_event: created_at must be a valid ISO timestamp");
     }
-    std::string norm_epoch;
-    if (created_at.empty()) {
-        const auto norm = extractor::normalize_explicit_utc_time(epoch_iso);
-        if (!norm.has_value()) {
-            throw std::invalid_argument(
-                "retain_shared_source_event: epoch_iso must be an explicit UTC timestamp");
-        }
-        norm_epoch = *norm;
-    } else if (const auto norm = extractor::normalize_explicit_utc_time(epoch_iso)) {
-        norm_epoch = *norm;
-    } else {
-        norm_epoch = std::string(epoch_iso);
+    if (created_at.empty() && !is_permissive_observation_ts(epoch_iso)) {
+        throw std::invalid_argument(
+            "retain_shared_source_event: epoch_iso must be a valid ISO timestamp");
     }
 
     const std::set<std::string> allowed(allowed_holders.begin(), allowed_holders.end());
@@ -833,7 +993,34 @@ SharedSourceEventOutcome retain_shared_source_event(
     auto& conn = adapter.connection();
     persistence::TransactionGuard txn(conn);
 
+    // P1 #7: Inspect existing receipt FIRST inside BEGIN IMMEDIATE so legacy (60d6c19c / R1)
+    // receipt retries are validated under their original grammar instead of being rejected early.
     const SharedSourceEventRow existing = read_shared_source_event(conn, tenant_id, key);
+    const bool strict_v2 = !existing.found || existing.receipt_version >= 2;
+
+    std::string norm_created_at;
+    if (!created_at.empty()) {
+        const auto norm = extractor::normalize_explicit_utc_time(created_at);
+        if (strict_v2 && !norm.has_value()) {
+            throw std::invalid_argument(
+                "retain_shared_source_event: created_at must be an explicit UTC timestamp");
+        }
+        norm_created_at = norm.value_or(std::string(created_at));
+    }
+    std::string norm_epoch;
+    if (created_at.empty()) {
+        const auto norm = extractor::normalize_explicit_utc_time(epoch_iso);
+        if (strict_v2 && !norm.has_value()) {
+            throw std::invalid_argument(
+                "retain_shared_source_event: epoch_iso must be an explicit UTC timestamp");
+        }
+        norm_epoch = norm.value_or(std::string(epoch_iso));
+    } else if (const auto norm = extractor::normalize_explicit_utc_time(epoch_iso)) {
+        norm_epoch = *norm;
+    } else {
+        norm_epoch = std::string(epoch_iso);
+    }
+
     const std::int64_t seq = existing.found ? existing.seq : next_seq(conn, tenant_id);
     std::string effective_created_at = existing.found
         ? existing.created_at
@@ -845,6 +1032,11 @@ SharedSourceEventOutcome retain_shared_source_event(
     cognizer::KnowledgeFrontier frontier(adapter);
     nlohmann::json canonical_turns = nlohmann::json::array();
     nlohmann::json legacy_turns = nlohmann::json::array();
+    nlohmann::json micro_trim_turns = nlohmann::json::array();
+    nlohmann::json micro_pad_turns = nlohmann::json::array();
+    std::set<std::string> union_audience;
+    std::map<std::string, std::string> incoming_holder_max_ts;
+
     for (const auto& turn : input) {
         std::string when = effective_created_at;
         std::optional<std::string> norm_obs;
@@ -857,9 +1049,16 @@ SharedSourceEventOutcome retain_shared_source_event(
             if (!raw_obs.empty()) {
                 raw_obs_str = raw_obs;
                 norm_obs = extractor::normalize_explicit_utc_time(raw_obs);
-                if (!norm_obs.has_value()) {
+                if (strict_v2 && !norm_obs.has_value()) {
                     throw std::invalid_argument(
                         "retain_shared_source_event: observed_at must have an explicit timezone");
+                }
+                if (!norm_obs.has_value()) {
+                    if (!is_permissive_observation_ts(raw_obs)) {
+                        throw std::invalid_argument(
+                            "retain_shared_source_event: invalid observed_at");
+                    }
+                    norm_obs = raw_obs;
                 }
                 when = *norm_obs;
             }
@@ -870,15 +1069,23 @@ SharedSourceEventOutcome retain_shared_source_event(
                 throw std::invalid_argument("audience entries must be strings");
             }
             const std::string raw_str = raw_member.get<std::string>();
-            if (persistence::detail::has_embedded_nul(raw_str)) {
-                throw std::invalid_argument("audience entries must not contain NUL bytes");
-            }
             const std::string who = trim_ascii(raw_str);
+            if (persistence::detail::has_disallowed_control_bytes(raw_str) &&
+                persistence::detail::has_disallowed_control_bytes(who)) {
+                throw std::invalid_argument("audience entries must not contain control bytes");
+            }
+            if (persistence::detail::has_embedded_nul(raw_str)) {
+                throw std::invalid_argument("audience entries must not contain control bytes");
+            }
             if (who.empty() || who.starts_with("__system_tenant__:")) {
                 throw std::invalid_argument("audience entries must be valid non-empty strings");
             }
             if (who.starts_with("group:")) {
-                for (const auto& member : frontier.group_members_at(tenant_id, who.substr(6), when)) {
+                const std::string group_id = trim_ascii(std::string_view(who).substr(6));
+                if (group_id.empty()) {
+                    throw std::invalid_argument("audience group token must be nonempty");
+                }
+                for (const auto& member : frontier.group_members_at(tenant_id, group_id, when)) {
                     members.insert(member);
                 }
             } else {
@@ -889,13 +1096,19 @@ SharedSourceEventOutcome retain_shared_source_event(
             throw std::invalid_argument("audience expands to no members");
         }
         for (const auto& member : members) {
-            if (!allowed.contains(member)) {
+            if (persistence::detail::has_disallowed_control_bytes(member) ||
+                !allowed.contains(member)) {
                 throw std::invalid_argument("audience member outside allowed_holders");
             }
         }
         if (!required_holder.empty() && !members.contains(std::string(required_holder))) {
             throw std::invalid_argument(
                 "retain_shared_source_event: handle holder outside expanded audience");
+        }
+        for (const auto& member : members) {
+            union_audience.insert(member);
+            record_max_ts(incoming_holder_max_ts, member, effective_created_at);
+            record_max_ts(incoming_holder_max_ts, member, when);
         }
 
         nlohmann::json canonical = turn;
@@ -920,16 +1133,24 @@ SharedSourceEventOutcome retain_shared_source_event(
             canonical["provenance"] = !norm_obs.has_value() ? "ingest_clock" : "source_time";
             legacy["provenance"] = !raw_obs_str.has_value() ? "ingest_clock" : "source_time";
         }
+        nlohmann::json micro_trim = canonical;
+        nlohmann::json micro_pad = canonical;
+        if (norm_obs.has_value()) {
+            micro_trim["observed_at"] = truncate_utc_to_microseconds(*norm_obs, /*pad_to_six=*/false);
+            micro_pad["observed_at"] = truncate_utc_to_microseconds(*norm_obs, /*pad_to_six=*/true);
+        }
         canonical_turns.push_back(std::move(canonical));
         legacy_turns.push_back(std::move(legacy));
+        micro_trim_turns.push_back(std::move(micro_trim));
+        micro_pad_turns.push_back(std::move(micro_pad));
     }
 
-    // Validates strict v3/v4 contract (including speaker rules) before comparing or writing.
-    // Re-wrap ContractError (runtime_error) as invalid_argument so every retain_shared_source_event
-    // input/contract rejection surfaces consistently as ValueError in Python.
+    // Validates v3/v4 contract (strict TZ & control bytes enforced for new/v2 writes;
+    // historical grammar tolerated for verified receipt_version == 1 retries).
     try {
         (void)extractor::claim_source_turn_payload(
-            canonical_turns.dump(), /*preserve_invalid_time=*/false, allow_observer_only);
+            canonical_turns.dump(), /*preserve_invalid_time=*/false,
+            allow_observer_only, /*require_explicit_tz=*/strict_v2);
     } catch (const std::runtime_error& err) {
         throw std::invalid_argument(err.what());
     }
@@ -942,26 +1163,81 @@ SharedSourceEventOutcome retain_shared_source_event(
     };
     const std::string norm_sha = crypto::sha256_hex(sha_doc.dump());
     const std::string versioned_sha = "v2:" + norm_sha;
-    const nlohmann::json legacy_sha_doc = {
-        {"allow_observer_only", allow_observer_only},
-        {"created_at", std::string(created_at)},
-        {"epoch_iso", std::string(epoch_iso)},
-        {"turns", legacy_turns},
-    };
-    const std::string legacy_sha = crypto::sha256_hex(legacy_sha_doc.dump());
 
     if (existing.found) {
-        if (existing.payload_sha256 != versioned_sha &&
-            existing.payload_sha256 != norm_sha &&
-            existing.payload_sha256 != legacy_sha) {
+        bool hash_matches =
+            (existing.payload_sha256 == versioned_sha || existing.payload_sha256 == norm_sha);
+        if (!hash_matches && existing.receipt_version == 1) {
+            const nlohmann::json legacy_sha_doc = {
+                {"allow_observer_only", allow_observer_only},
+                {"created_at", std::string(created_at)},
+                {"epoch_iso", std::string(epoch_iso)},
+                {"turns", legacy_turns},
+            };
+            const std::string legacy_sha = crypto::sha256_hex(legacy_sha_doc.dump());
+            const std::string legacy_versioned = "v2:" + legacy_sha;
+
+            const nlohmann::json micro_trim_doc = {
+                {"allow_observer_only", allow_observer_only},
+                {"created_at", truncate_utc_to_microseconds(norm_created_at, false)},
+                {"epoch_iso", truncate_utc_to_microseconds(norm_epoch, false)},
+                {"turns", micro_trim_turns},
+            };
+            const std::string micro_trim_sha = crypto::sha256_hex(micro_trim_doc.dump());
+            const std::string micro_trim_v2 = "v2:" + micro_trim_sha;
+
+            const nlohmann::json micro_pad_doc = {
+                {"allow_observer_only", allow_observer_only},
+                {"created_at", truncate_utc_to_microseconds(norm_created_at, true)},
+                {"epoch_iso", truncate_utc_to_microseconds(norm_epoch, true)},
+                {"turns", micro_pad_turns},
+            };
+            const std::string micro_pad_sha = crypto::sha256_hex(micro_pad_doc.dump());
+            const std::string micro_pad_v2 = "v2:" + micro_pad_sha;
+
+            hash_matches =
+                (existing.payload_sha256 == legacy_sha ||
+                 existing.payload_sha256 == legacy_versioned ||
+                 existing.payload_sha256 == micro_trim_sha ||
+                 existing.payload_sha256 == micro_trim_v2 ||
+                 existing.payload_sha256 == micro_pad_sha ||
+                 existing.payload_sha256 == micro_pad_v2);
+        }
+        if (!hash_matches) {
             throw EventConflict(
                 "retain_shared_source_event: key already records a different payload (key=" +
                 std::string(key) + ")");
         }
+
+        const auto engram_refs = parse_statement_ids(existing.engram_refs_json);
+        std::vector<std::string> committed_audience = parse_audience_json(existing.resolved_audience_json);
+        std::map<std::string, std::string> committed_holder_max_ts;
+        std::vector<std::string> reconstructed_audience;
+        collect_committed_recipients_from_engrams(
+            conn, tenant_id, engram_refs, effective_created_at,
+            reconstructed_audience, committed_holder_max_ts);
+        if (committed_audience.empty()) {
+            committed_audience = !reconstructed_audience.empty()
+                ? reconstructed_audience
+                : std::vector<std::string>(union_audience.begin(), union_audience.end());
+        }
+        if (!required_holder.empty() && !committed_audience.empty() &&
+            !std::ranges::binary_search(committed_audience, std::string(required_holder))) {
+            throw std::invalid_argument(
+                "retain_shared_source_event: handle holder outside committed audience");
+        }
+        if (committed_holder_max_ts.empty()) {
+            committed_holder_max_ts = incoming_holder_max_ts;
+        }
+        if (advance_holder_cutoff) {
+            upsert_holder_read_cutoffs(conn, tenant_id, committed_holder_max_ts);
+        }
+
         SharedSourceEventOutcome out;
         out.outcome = "idempotent";
-        out.engram_refs = parse_statement_ids(existing.engram_refs_json);
+        out.engram_refs = engram_refs;
         out.unit_content_ids = parse_statement_ids(existing.unit_content_ids_json);
+        out.resolved_audience = std::move(committed_audience);
         out.documents = existing.documents;
         out.turns = existing.turns;
         out.audience_rows = existing.audience_rows;
@@ -984,26 +1260,52 @@ SharedSourceEventOutcome retain_shared_source_event(
         effective_created_at, /*preserve_invalid_time=*/false, allow_observer_only,
         std::string(required_holder));
 
+    if (advance_holder_cutoff) {
+        upsert_holder_read_cutoffs(conn, tenant_id, incoming_holder_max_ts);
+    }
+
+    const std::vector<std::string> resolved_audience_vec(
+        union_audience.begin(), union_audience.end());
+    const std::string resolved_audience_json = nlohmann::json(resolved_audience_vec).dump();
     const std::string engram_refs_json = nlohmann::json(stats.engram_refs).dump();
     const std::string unit_cids_json = nlohmann::json(stats.unit_content_ids).dump();
-    persistence::Stmt ins(
-        conn.raw(),
-        "INSERT INTO shared_source_events("
-        "tenant_id,event_key,payload_sha256,seq,engram_refs_json,unit_content_ids_json,"
-        "documents,turns,audience_rows,created_at) "
-        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)");
-    ins.bind(tenant_id, key, versioned_sha, seq, engram_refs_json, unit_cids_json,
-             static_cast<std::int64_t>(stats.documents),
-             static_cast<std::int64_t>(stats.turns),
-             static_cast<std::int64_t>(stats.audience_rows),
-             effective_created_at);
-    ins.step_done();
+    const bool has_v2 =
+        persistence::detail::column_exists(conn.raw(), "shared_source_events", "receipt_version") &&
+        persistence::detail::column_exists(conn.raw(), "shared_source_events", "resolved_audience_json");
+    if (has_v2) {
+        persistence::Stmt ins(
+            conn.raw(),
+            "INSERT INTO shared_source_events("
+            "tenant_id,event_key,payload_sha256,seq,engram_refs_json,unit_content_ids_json,"
+            "documents,turns,audience_rows,created_at,resolved_audience_json,receipt_version) "
+            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,2)");
+        ins.bind(tenant_id, key, versioned_sha, seq, engram_refs_json, unit_cids_json,
+                 static_cast<std::int64_t>(stats.documents),
+                 static_cast<std::int64_t>(stats.turns),
+                 static_cast<std::int64_t>(stats.audience_rows),
+                 effective_created_at, resolved_audience_json);
+        ins.step_done();
+    } else {
+        persistence::Stmt ins(
+            conn.raw(),
+            "INSERT INTO shared_source_events("
+            "tenant_id,event_key,payload_sha256,seq,engram_refs_json,unit_content_ids_json,"
+            "documents,turns,audience_rows,created_at) "
+            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)");
+        ins.bind(tenant_id, key, versioned_sha, seq, engram_refs_json, unit_cids_json,
+                 static_cast<std::int64_t>(stats.documents),
+                 static_cast<std::int64_t>(stats.turns),
+                 static_cast<std::int64_t>(stats.audience_rows),
+                 effective_created_at);
+        ins.step_done();
+    }
     txn.commit();
 
     SharedSourceEventOutcome out;
     out.outcome = "accepted";
     out.engram_refs = stats.engram_refs;
     out.unit_content_ids = stats.unit_content_ids;
+    out.resolved_audience = resolved_audience_vec;
     out.documents = stats.documents;
     out.turns = stats.turns;
     out.audience_rows = stats.audience_rows;
@@ -1018,19 +1320,22 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
     std::string_view tenant_id,
     std::string_view holder,
     const std::vector<std::string>& content_ids,
-    std::string_view as_of_iso8601) {
-    if (tenant_id.empty() || persistence::detail::has_embedded_nul(tenant_id)) {
-        throw std::invalid_argument("resolve_source_units: tenant_id must be nonempty");
+    std::string_view as_of_iso8601,
+    bool use_holder_cutoff) {
+    if (tenant_id.empty() || persistence::detail::has_disallowed_control_bytes(tenant_id)) {
+        throw std::invalid_argument("resolve_source_units: tenant_id must be nonempty and valid");
     }
-    if (holder.empty() || persistence::detail::has_embedded_nul(holder)) {
-        throw std::invalid_argument("resolve_source_units: holder must be nonempty");
+    if (holder.empty() || persistence::detail::has_disallowed_control_bytes(holder)) {
+        throw std::invalid_argument("resolve_source_units: holder must be nonempty and valid");
     }
     const auto norm_as_of_opt = extractor::normalize_explicit_utc_time(as_of_iso8601);
     if (!norm_as_of_opt.has_value()) {
         throw std::invalid_argument(
             "resolve_source_units: as_of_iso8601 must be an explicit UTC timestamp");
     }
-    const std::string norm_as_of = *norm_as_of_opt;
+    auto& conn = adapter.connection();
+    const std::string effective_as_of = persistence::apply_holder_read_cutoff(
+        conn.raw(), tenant_id, holder, *norm_as_of_opt, use_holder_cutoff);
 
     std::map<std::string, std::optional<ResolvedSourceUnit>> out;
     for (const auto& cid : content_ids) {
@@ -1040,12 +1345,11 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
         return out;
     }
 
-    const auto visible = frontier.visible_engrams_at(tenant_id, holder, norm_as_of);
+    const auto visible = frontier.visible_engrams_at(tenant_id, holder, effective_as_of);
     if (visible.empty()) {
         return out;
     }
 
-    auto& conn = adapter.connection();
     if (!persistence::detail::table_exists(conn.raw(), "source_unit_meta")) {
         return out;
     }
@@ -1054,13 +1358,122 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
 
     std::unordered_map<std::string, nlohmann::json> payload_cache;
 
-    struct AliasUnit {
+    struct RankedUnit {
         ResolvedSourceUnit unit;
-        std::string canonical_cid;
-        std::string legacy_cid;
+        int rank = 1;  // 0 = direct canonical content_id match, 1 = alias match
     };
-    std::vector<AliasUnit> alias_units;
-    {
+    struct RequestMatches {
+        bool is_exact = false;
+        bool is_prefix = false;
+        std::set<std::string> distinct_matching_hashes;
+        std::set<std::pair<std::string, std::string>> seen_unit_keys;
+        std::vector<RankedUnit> candidates;
+    };
+    std::map<std::string, RequestMatches> by_req;
+    bool has_valid_requests = false;
+    bool has_prefix_requests = false;
+    for (const auto& [req_id, _] : out) {
+        (void)_;
+        const bool is_exact = req_id.size() == 64U && is_lower_hex(req_id);
+        const bool is_prefix = req_id.size() == 12U && is_lower_hex(req_id);
+        if (is_exact || is_prefix) {
+            by_req.emplace(req_id, RequestMatches{.is_exact = is_exact, .is_prefix = is_prefix});
+            has_valid_requests = true;
+            has_prefix_requests = has_prefix_requests || is_prefix;
+        }
+    }
+    if (!has_valid_requests) {
+        return out;
+    }
+
+    // Phase 1: Indexed exact and range prefix queries first — zero unrelated payload decoding.
+    bool any_unmatched = !has_content_id;
+    if (has_content_id) {
+        persistence::Stmt exact_stmt(
+            conn.raw(),
+            "SELECT m.content_id, m.engram_ref, m.clause_id, m.speaker, "
+            "COALESCE(m.observed_at,''), m.provenance, e.payload_inline "
+            "FROM source_unit_meta AS m "
+            "JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
+            "WHERE m.tenant_id=?1 AND m.content_id=?2 "
+            "AND e.erased_at IS NULL AND e.retention_mode='audit_retain' "
+            "AND e.payload_inline IS NOT NULL "
+            "AND starling_ts_key(?3) IS NOT NULL "
+            "AND starling_ts_key(e.created_at) IS NOT NULL "
+            "AND starling_ts_key(e.created_at) <= starling_ts_key(?3) "
+            "AND (m.observed_at IS NULL OR m.observed_at='' "
+            "     OR (starling_ts_key(m.observed_at) IS NOT NULL "
+            "         AND starling_ts_key(m.observed_at) <= starling_ts_key(?3))) "
+            "ORDER BY m.engram_ref ASC, m.clause_id ASC");
+
+        persistence::Stmt prefix_stmt(
+            conn.raw(),
+            "SELECT m.content_id, m.engram_ref, m.clause_id, m.speaker, "
+            "COALESCE(m.observed_at,''), m.provenance, e.payload_inline "
+            "FROM source_unit_meta AS m "
+            "JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
+            "WHERE m.tenant_id=?1 AND m.content_id >= ?2 AND m.content_id < ?3 "
+            "AND e.erased_at IS NULL AND e.retention_mode='audit_retain' "
+            "AND e.payload_inline IS NOT NULL "
+            "AND starling_ts_key(?4) IS NOT NULL "
+            "AND starling_ts_key(e.created_at) IS NOT NULL "
+            "AND starling_ts_key(e.created_at) <= starling_ts_key(?4) "
+            "AND (m.observed_at IS NULL OR m.observed_at='' "
+            "     OR (starling_ts_key(m.observed_at) IS NOT NULL "
+            "         AND starling_ts_key(m.observed_at) <= starling_ts_key(?4))) "
+            "ORDER BY m.content_id ASC, m.engram_ref ASC, m.clause_id ASC");
+
+        for (auto& [req_id, state] : by_req) {
+            persistence::Stmt* stmt = state.is_exact ? &exact_stmt : &prefix_stmt;
+            sqlite3_reset(stmt->raw());
+            sqlite3_clear_bindings(stmt->raw());
+            if (state.is_exact) {
+                stmt->bind(tenant_id, req_id, effective_as_of);
+            } else {
+                std::string upper = req_id;
+                upper.back() = static_cast<char>(upper.back() + 1);
+                stmt->bind(tenant_id, req_id, upper, effective_as_of);
+            }
+            while (stmt->step_row()) {
+                const std::string engram_ref = column_string(stmt->raw(), 1);
+                if (!visible.contains(engram_ref)) {
+                    continue;
+                }
+                const std::string cid = column_string(stmt->raw(), 0);
+                const std::string clause_id = column_string(stmt->raw(), 2);
+                const std::string payload = blob_or_text_string(stmt->raw(), 6);
+                const auto text = extract_unit_text(payload, clause_id, engram_ref, payload_cache);
+                if (!text.has_value()) {
+                    continue;
+                }
+                state.seen_unit_keys.emplace(engram_ref, clause_id);
+                state.distinct_matching_hashes.insert(cid);
+                if (state.is_prefix && state.distinct_matching_hashes.size() > 1U) {
+                    throw std::invalid_argument("ambiguous_source_prefix");
+                }
+                state.candidates.push_back(RankedUnit{
+                    .unit = ResolvedSourceUnit{
+                        .content_id = cid,
+                        .engram_ref = engram_ref,
+                        .clause_id = clause_id,
+                        .speaker = column_string(stmt->raw(), 3),
+                        .text = *text,
+                        .observed_at = column_string(stmt->raw(), 4),
+                        .provenance = column_string(stmt->raw(), 5),
+                    },
+                    .rank = 0,
+                });
+            }
+            if (state.candidates.empty()) {
+                any_unmatched = true;
+            }
+        }
+    }
+
+    // Phase 2: Targeted alias fallback ONLY if needed (schema <41, unmatched request, or prefix check
+    // with genuinely exceptional legacy spellings filtered via case-sensitive SQLite GLOB).
+    const bool need_alias_scan = !has_content_id || any_unmatched || has_prefix_requests;
+    if (need_alias_scan) {
         const std::string legacy_sql = std::string(
             "SELECT m.engram_ref, m.clause_id, m.speaker, m.session_id, "
             "COALESCE(m.audience_json,'[]'), COALESCE(m.turn_index, -1), "
@@ -1073,8 +1486,12 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
             (has_content_id
                 ? "AND (m.content_id IS NULL OR m.content_id='' "
                   "     OR (m.observed_at IS NOT NULL AND m.observed_at<>'' "
-                  "         AND (m.observed_at LIKE '%+%' OR substr(m.observed_at, 12) LIKE '%-%' "
-                  "              OR m.observed_at LIKE '%.%0Z' OR m.observed_at LIKE '%t%' OR m.observed_at LIKE '%z'))) "
+                  "         AND (m.observed_at GLOB '*+*' "
+                  "              OR (length(m.observed_at) >= 12 AND substr(m.observed_at, 12) GLOB '*-*') "
+                  "              OR m.observed_at GLOB '*.*0[Zz]' "
+                  "              OR m.observed_at GLOB '*t*' "
+                  "              OR m.observed_at GLOB '*z*' "
+                  "              OR (m.observed_at NOT GLOB '*Z' AND m.observed_at NOT GLOB '*z')))) "
                 : "") +
             "AND e.erased_at IS NULL AND e.retention_mode='audit_retain' "
             "AND e.payload_inline IS NOT NULL "
@@ -1086,7 +1503,7 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
             "         AND starling_ts_key(m.observed_at) <= starling_ts_key(?2))) "
             "ORDER BY m.engram_ref ASC, m.clause_id ASC";
         persistence::Stmt legacy_stmt(conn.raw(), legacy_sql.c_str());
-        legacy_stmt.bind(tenant_id, norm_as_of);
+        legacy_stmt.bind(tenant_id, effective_as_of);
         while (legacy_stmt.step_row()) {
             const std::string engram_ref = column_string(legacy_stmt.raw(), 0);
             if (!visible.contains(engram_ref)) {
@@ -1111,138 +1528,59 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
             const std::string legacy_cid = retrieval::legacy_raw_source_unit_content_id(
                 session_id, turn_index, speaker, *text, aud, observed_at, provenance);
             const std::string primary_cid = !stored_cid.empty() ? stored_cid : canonical_cid;
-            alias_units.push_back(AliasUnit{
-                .unit = ResolvedSourceUnit{
-                    .content_id = primary_cid,
-                    .engram_ref = engram_ref,
-                    .clause_id = clause_id,
-                    .speaker = speaker,
-                    .text = *text,
-                    .observed_at = observed_at,
-                    .provenance = provenance,
-                },
-                .canonical_cid = canonical_cid,
-                .legacy_cid = legacy_cid,
-            });
-        }
-    }
 
-    std::unique_ptr<persistence::Stmt> exact_stmt;
-    std::unique_ptr<persistence::Stmt> prefix_stmt;
-    if (has_content_id) {
-        exact_stmt = std::make_unique<persistence::Stmt>(
-            conn.raw(),
-            "SELECT m.content_id, m.engram_ref, m.clause_id, m.speaker, "
-            "COALESCE(m.observed_at,''), m.provenance, e.payload_inline "
-            "FROM source_unit_meta AS m "
-            "JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
-            "WHERE m.tenant_id=?1 AND m.content_id=?2 "
-            "AND e.erased_at IS NULL AND e.retention_mode='audit_retain' "
-            "AND e.payload_inline IS NOT NULL "
-            "AND starling_ts_key(?3) IS NOT NULL "
-            "AND starling_ts_key(e.created_at) IS NOT NULL "
-            "AND starling_ts_key(e.created_at) <= starling_ts_key(?3) "
-            "AND (m.observed_at IS NULL OR m.observed_at='' "
-            "     OR (starling_ts_key(m.observed_at) IS NOT NULL "
-            "         AND starling_ts_key(m.observed_at) <= starling_ts_key(?3))) "
-            "ORDER BY m.engram_ref ASC, m.clause_id ASC");
+            ResolvedSourceUnit unit{
+                .content_id = primary_cid,
+                .engram_ref = engram_ref,
+                .clause_id = clause_id,
+                .speaker = speaker,
+                .text = *text,
+                .observed_at = observed_at,
+                .provenance = provenance,
+            };
 
-        prefix_stmt = std::make_unique<persistence::Stmt>(
-            conn.raw(),
-            "SELECT m.content_id, m.engram_ref, m.clause_id, m.speaker, "
-            "COALESCE(m.observed_at,''), m.provenance, e.payload_inline "
-            "FROM source_unit_meta AS m "
-            "JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
-            "WHERE m.tenant_id=?1 AND m.content_id >= ?2 AND m.content_id < ?3 "
-            "AND e.erased_at IS NULL AND e.retention_mode='audit_retain' "
-            "AND e.payload_inline IS NOT NULL "
-            "AND starling_ts_key(?4) IS NOT NULL "
-            "AND starling_ts_key(e.created_at) IS NOT NULL "
-            "AND starling_ts_key(e.created_at) <= starling_ts_key(?4) "
-            "AND (m.observed_at IS NULL OR m.observed_at='' "
-            "     OR (starling_ts_key(m.observed_at) IS NOT NULL "
-            "         AND starling_ts_key(m.observed_at) <= starling_ts_key(?4))) "
-            "ORDER BY m.content_id ASC, m.engram_ref ASC, m.clause_id ASC");
-    }
-
-    for (auto& [req_id, slot] : out) {
-        const bool is_exact = req_id.size() == 64U && is_lower_hex(req_id);
-        const bool is_prefix = req_id.size() == 12U && is_lower_hex(req_id);
-        if (!is_exact && !is_prefix) {
-            continue;
-        }
-
-        std::set<std::string> distinct_visible_cids;
-        std::set<std::pair<std::string, std::string>> seen_unit_keys;
-        std::vector<ResolvedSourceUnit> matches;
-
-        if (has_content_id) {
-            persistence::Stmt* stmt = is_exact ? exact_stmt.get() : prefix_stmt.get();
-            sqlite3_reset(stmt->raw());
-            sqlite3_clear_bindings(stmt->raw());
-            if (is_exact) {
-                stmt->bind(tenant_id, req_id, norm_as_of);
-            } else {
-                std::string upper = req_id;
-                upper.back() = static_cast<char>(upper.back() + 1);
-                stmt->bind(tenant_id, req_id, upper, norm_as_of);
-            }
-
-            while (stmt->step_row()) {
-                const std::string engram_ref = column_string(stmt->raw(), 1);
-                if (!visible.contains(engram_ref)) {
+            for (auto& [req_id, state] : by_req) {
+                if (!state.is_prefix && !state.candidates.empty() && has_content_id) {
                     continue;
                 }
-                const std::string cid = column_string(stmt->raw(), 0);
-                const std::string clause_id = column_string(stmt->raw(), 2);
-                const std::string payload = blob_or_text_string(stmt->raw(), 6);
-                const auto text = extract_unit_text(payload, clause_id, engram_ref, payload_cache);
-                if (!text.has_value()) {
+                if (state.seen_unit_keys.contains({engram_ref, clause_id})) {
                     continue;
                 }
-                seen_unit_keys.emplace(engram_ref, clause_id);
-                distinct_visible_cids.insert(cid);
-                if (is_prefix && distinct_visible_cids.size() > 1U) {
+                auto id_matches = [&](const std::string& candidate) -> bool {
+                    if (candidate.empty()) return false;
+                    return state.is_exact ? (candidate == req_id) : candidate.starts_with(req_id);
+                };
+                std::string matched_hash;
+                int rank = 1;
+                if (id_matches(canonical_cid)) {
+                    matched_hash = canonical_cid;
+                    rank = (stored_cid == canonical_cid || stored_cid.empty()) ? 0 : 1;
+                } else if (id_matches(primary_cid)) {
+                    matched_hash = primary_cid;
+                } else if (id_matches(legacy_cid)) {
+                    matched_hash = legacy_cid;
+                } else {
+                    continue;
+                }
+                state.seen_unit_keys.emplace(engram_ref, clause_id);
+                state.distinct_matching_hashes.insert(matched_hash);
+                if (state.is_prefix && state.distinct_matching_hashes.size() > 1U) {
                     throw std::invalid_argument("ambiguous_source_prefix");
                 }
-                matches.push_back(ResolvedSourceUnit{
-                    .content_id = cid,
-                    .engram_ref = engram_ref,
-                    .clause_id = clause_id,
-                    .speaker = column_string(stmt->raw(), 3),
-                    .text = *text,
-                    .observed_at = column_string(stmt->raw(), 4),
-                    .provenance = column_string(stmt->raw(), 5),
-                });
+                state.candidates.push_back(RankedUnit{.unit = unit, .rank = rank});
             }
         }
+    }
 
-        for (const auto& au : alias_units) {
-            if (seen_unit_keys.contains({au.unit.engram_ref, au.unit.clause_id})) {
-                continue;
-            }
-            const bool matched = is_exact
-                ? (au.unit.content_id == req_id || au.canonical_cid == req_id || au.legacy_cid == req_id)
-                : (au.unit.content_id.starts_with(req_id) || au.canonical_cid.starts_with(req_id) ||
-                   au.legacy_cid.starts_with(req_id));
-            if (!matched) {
-                continue;
-            }
-            seen_unit_keys.emplace(au.unit.engram_ref, au.unit.clause_id);
-            distinct_visible_cids.insert(au.unit.content_id);
-            if (is_prefix && distinct_visible_cids.size() > 1U) {
-                throw std::invalid_argument("ambiguous_source_prefix");
-            }
-            matches.push_back(au.unit);
+    for (auto& [req_id, state] : by_req) {
+        if (state.candidates.empty()) {
+            continue;
         }
-
-        if (!matches.empty()) {
-            std::ranges::sort(matches, [](const ResolvedSourceUnit& a, const ResolvedSourceUnit& b) {
-                return std::tie(a.content_id, a.engram_ref, a.clause_id) <
-                       std::tie(b.content_id, b.engram_ref, b.clause_id);
-            });
-            slot = std::move(matches.front());
-        }
+        std::ranges::sort(state.candidates, [](const RankedUnit& a, const RankedUnit& b) {
+            return std::tie(a.rank, a.unit.content_id, a.unit.engram_ref, a.unit.clause_id) <
+                   std::tie(b.rank, b.unit.content_id, b.unit.engram_ref, b.unit.clause_id);
+        });
+        out[req_id] = std::move(state.candidates.front().unit);
     }
     return out;
 }

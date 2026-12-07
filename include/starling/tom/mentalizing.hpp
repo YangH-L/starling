@@ -129,7 +129,8 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
     std::string_view tenant,
     std::string_view as_of,
     int max_unwrap = nesting_depth_writer::kDefaultMaxNestingDepth,
-    bool include_volatile = false);
+    bool include_volatile = false,
+    bool use_holder_cutoff = false);
 
 // 预测依据(v1 诚实契约:返回可审计的 basis——X 的相关信念/偏好/承诺,
 // 不编造预测文本;LLM 模拟归 P3+)。
@@ -172,7 +173,8 @@ std::vector<CommitmentFact> who_committed_visible(
     std::string_view about,
     std::string_view tenant,
     std::string_view as_of,
-    bool include_volatile = true);
+    bool include_volatile = true,
+    bool use_holder_cutoff = false);
 
 // ─── per-family social-cognition operators ────────────────────────────────────
 

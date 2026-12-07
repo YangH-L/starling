@@ -1,6 +1,8 @@
 #include "starling/retrieval/pattern_completor.hpp"
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/retrieval/claim_evidence.hpp"
 
+#include <nlohmann/json.hpp>
 #include <sqlite3.h>
 #include <algorithm>
 #include <string>
@@ -62,6 +64,10 @@ std::vector<EdgeHit> expand(persistence::Connection& conn,
         "                       'OBSERVED_BY','SHARED_GROUND')"
         "   AND (?3 = '' OR s.holder_id = ?3)"
         "   AND (?4 = '' OR s.holder_perspective = ?4)"
+        "   AND (?3 = '' OR s.perceived_by_json IS NULL OR s.perceived_by_json = ''"
+        "        OR (json_valid(s.perceived_by_json) AND json_type(s.perceived_by_json) = 'array'"
+        "            AND (json_array_length(s.perceived_by_json) = 0"
+        "                 OR EXISTS (SELECT 1 FROM json_each(s.perceived_by_json) AS _pb WHERE _pb.value = ?3))))"
         "   AND s.consolidation_state IN ('consolidated','archived')"
         "   AND s.review_status NOT IN ('rejected','pending_review')"
         " UNION ALL "
@@ -72,46 +78,126 @@ std::vector<EdgeHit> expand(persistence::Connection& conn,
         " WHERE e.edge_kind IN ('MAY_OVERLAP_WITH')"
         "   AND (?3 = '' OR s.holder_id = ?3)"
         "   AND (?4 = '' OR s.holder_perspective = ?4)"
+        "   AND (?3 = '' OR s.perceived_by_json IS NULL OR s.perceived_by_json = ''"
+        "        OR (json_valid(s.perceived_by_json) AND json_type(s.perceived_by_json) = 'array'"
+        "            AND (json_array_length(s.perceived_by_json) = 0"
+        "                 OR EXISTS (SELECT 1 FROM json_each(s.perceived_by_json) AS _pb WHERE _pb.value = ?3))))"
         "   AND s.consolidation_state IN ('consolidated','archived')"
         "   AND s.review_status NOT IN ('rejected','pending_review')";
     sqlite3* db = conn.raw();
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
         throw make_sqlite_error(db, "PatternCompletor::expand prepare");
-}
+    }
     StmtHandle h{raw};
-    auto bind_txt = [raw](int i, const std::string& v) {
-        sqlite3_bind_text(raw, i, v.c_str(), -1, SQLITE_TRANSIENT);
-    };
-    bind_txt(1, frontier_json);
-    bind_txt(2, p.tenant_id);
-    bind_txt(3, p.holder_id);
-    bind_txt(4, p.holder_perspective);
+    persistence::detail::bind_sv(raw, 1, frontier_json);
+    persistence::detail::bind_sv(raw, 2, p.tenant_id);
+    persistence::detail::bind_sv(raw, 3, p.holder_id);
+    persistence::detail::bind_sv(raw, 4, p.holder_perspective);
 
-    auto col = [raw](int i) {
-        const unsigned char* t = sqlite3_column_text(raw, i);
-        return t ? std::string(reinterpret_cast<const char*>(t)) : std::string();
-    };
     std::vector<EdgeHit> hits;
     while (sqlite3_step(raw) == SQLITE_ROW) {
-        hits.push_back(EdgeHit{col(0), col(1), col(2), sqlite3_column_double(raw, 3)});
+        hits.push_back(EdgeHit{
+            persistence::detail::column_text_exact(raw, 0),
+            persistence::detail::column_text_exact(raw, 1),
+            persistence::detail::column_text_exact(raw, 2),
+            sqlite3_column_double(raw, 3)});
     }
     return hits;
 }
 
-// Fetch a full StatementRow by (id, tenant) re-checking visibility.
-// P3.b1 phase 3:读收编进 MetaStore;query_statements 默认守卫(state IN
-// (consolidated,archived) + review NOT IN(rejected,pending_review))= 原
-// kSelectByIdSql 的 visibility 二次校验(走每跳 scope 之上的 defense-in-depth)。
-// 空结果 → 空 row(空 id 表示 vanished / not visible,与原行为一致)。
+bool row_visible_to_viewer(persistence::Connection& conn,
+                           const StatementRow& row,
+                           std::string_view viewer_holder_id) {
+    if (row.id.empty() || viewer_holder_id.empty()) {
+        return !row.id.empty();
+    }
+    sqlite3* db = conn.raw();
+    const bool has_auth =
+        persistence::detail::column_exists(db, "statements", "audience_authoritative");
+    const char* sql = has_auth
+        ? "SELECT COALESCE(perceived_by_json, '[]'), COALESCE(audience_authoritative, 0) "
+          "FROM statements WHERE id = ?1 AND tenant_id = ?2 LIMIT 1"
+        : "SELECT COALESCE(perceived_by_json, '[]'), 0 "
+          "FROM statements WHERE id = ?1 AND tenant_id = ?2 LIMIT 1";
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
+        throw make_sqlite_error(db, "PatternCompletor::row_visible_to_viewer prepare");
+    }
+    StmtHandle h(raw);
+    persistence::detail::bind_sv(raw, 1, row.id);
+    persistence::detail::bind_sv(raw, 2, row.tenant_id);
+    std::string pb_json;
+    bool aud_auth = false;
+    if (sqlite3_step(raw) == SQLITE_ROW) {
+        pb_json = persistence::detail::column_text_exact(raw, 0);
+        aud_auth = sqlite3_column_int(raw, 1) != 0;
+    }
+    bool non_empty_pb = false;
+    bool viewer_in_pb = false;
+    if (!pb_json.empty()) {
+        const auto parsed = nlohmann::json::parse(pb_json, nullptr, /*allow_exceptions=*/false);
+        if (parsed.is_array() && !parsed.empty()) {
+            non_empty_pb = true;
+            for (const auto& item : parsed) {
+                if (item.is_string() && item.get_ref<const std::string&>() == viewer_holder_id) {
+                    viewer_in_pb = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (non_empty_pb && !viewer_in_pb) {
+        return false;
+    }
+    if (aud_auth) {
+        return true;
+    }
+    // Check engram witness metadata when statement carries evidence so legacy
+    // misattributed rows referencing another holder's private engram never surface.
+    const auto refs = nlohmann::json::parse(
+        row.evidence_json.empty() ? "[]" : row.evidence_json, nullptr, /*allow_exceptions=*/false);
+    if (!refs.is_array()) {
+        return true;
+    }
+    bool saw_engram = false;
+    bool saw_meta = false;
+    for (const auto& item : refs) {
+        if (!item.is_object()) continue;
+        std::string eng;
+        if (const auto r1 = item.find("engram_ref"); r1 != item.end() && r1->is_string()) {
+            eng = r1->get_ref<const std::string&>();
+        } else if (const auto r2 = item.find("engram_id"); r2 != item.end() && r2->is_string()) {
+            eng = r2->get_ref<const std::string&>();
+        }
+        if (eng.empty()) continue;
+        saw_engram = true;
+        const auto w = cognizer::check_non_statement_witness(db, row.tenant_id, viewer_holder_id, eng);
+        if (w.authorized) {
+            return true;
+        }
+        if (w.has_witness_metadata || (w.saw_metadata && viewer_holder_id != row.holder_id)) {
+            saw_meta = true;
+        }
+    }
+    return !(saw_engram && saw_meta);
+}
+
+// Fetch a full StatementRow by (id, tenant) re-checking visibility & audience witness.
 StatementRow fetch_row(persistence::Connection& conn, const std::string& id,
-                       const std::string& tenant) {
+                       const std::string& tenant, const std::string& viewer_holder_id) {
     store::SqliteMetaStore meta(conn);
     store::StatementFilter f;
     f.tenant_id = tenant;
     f.id_in = {id};
     const auto rows = meta.query_statements(f);
-    return rows.empty() ? StatementRow{} : rows.front();
+    if (rows.empty()) {
+        return StatementRow{};
+    }
+    if (!row_visible_to_viewer(conn, rows.front(), viewer_holder_id)) {
+        return StatementRow{};
+    }
+    return rows.front();
 }
 
 }  // namespace
@@ -148,10 +234,15 @@ CompletionResult PatternCompletor::complete(persistence::Connection& conn,
         if (exclusion.first.first == params.tenant_id) eligible[exclusion.first.second] = false;
     }
     for (const auto& s : seeds.rows) {
+        if (!row_visible_to_viewer(conn, s.row, params.holder_id)) {
+            eligible[s.row.id] = false;
+            continue;
+        }
         activation[s.row.id] = 1.0;
         visited.insert(s.row.id);
         eligible[s.row.id] = true;
     }
+    if (activation.empty()) { return out; }
 
     // Step 3: spreading-activation walk（06_hippocampus.md §3）。
     int node_count = static_cast<int>(visited.size());
@@ -167,7 +258,7 @@ CompletionResult PatternCompletor::complete(persistence::Connection& conn,
             if (contrib < params.theta_propagate) continue;
             auto checked = eligible.find(e.target_id);
             if (checked == eligible.end()) {
-                const auto row = fetch_row(conn, e.target_id, params.tenant_id);
+                const auto row = fetch_row(conn, e.target_id, params.tenant_id, params.holder_id);
                 bool allowed = !row.id.empty();
                 if (allowed) {
                     ++out.receipt.candidate_counts.fetched;
@@ -213,7 +304,7 @@ CompletionResult PatternCompletor::complete(persistence::Connection& conn,
               [](const auto& a, const auto& b) { return a.second > b.second; });
 
     for (const auto& [id, act] : ranked) {
-        StatementRow row = fetch_row(conn, id, params.tenant_id);
+        StatementRow row = fetch_row(conn, id, params.tenant_id, params.holder_id);
         if (row.id.empty()) continue;  // vanished between walk and fetch
         const auto reason = claim_evidence_error(conn, row);
         if (!reason.empty()) {

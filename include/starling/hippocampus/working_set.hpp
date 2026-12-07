@@ -54,6 +54,7 @@ struct WorkingSetParams {
     bool include_volatile = false;
     bool strict_holder_scope = false;
     std::string as_of;             // 空 = 当前 UTC;否则严格校验/区间判定用此刻
+    bool use_holder_cutoff = false;
 };
 
 // 五源汇集 + assemble。SemanticRetriever 由调用方注入,保证读写同一 embedder

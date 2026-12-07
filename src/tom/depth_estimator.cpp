@@ -1,55 +1,17 @@
 #include "starling/tom/depth_estimator.hpp"
 
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 
 #include <sqlite3.h>
-#include <cstdio>
-#include <cstring>
-#include <ctime>
-#include <iomanip>
 #include <map>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 
 namespace starling::tom::depth_estimator {
 
 namespace {
-
-// Parse an ISO-8601 UTC string (e.g. "2026-05-26T12:34:56Z") into time_t.
-time_t parse_iso8601_utc(std::string_view s) {
-    if (s.empty()) {
-        throw std::runtime_error("depth_estimator: empty as_of timestamp");
-    }
-    char buf[32] = {};
-    const std::size_t len = (s.size() < sizeof(buf) - 1) ? s.size() : (sizeof(buf) - 2);
-    std::memcpy(buf, s.data(), len);
-
-    char* end = buf + std::strlen(buf);
-    if (end > buf && *(end - 1) == 'Z') {
-        *(end - 1) = '\0';
-    } else {
-        char* plus = std::strrchr(buf, '+');
-        if (plus) *plus = '\0';
-    }
-
-    std::tm tm{};
-    const char* ret = strptime(buf, "%Y-%m-%dT%H:%M:%S", &tm);
-    if (!ret) {
-        throw std::runtime_error(
-            std::string("depth_estimator: cannot parse timestamp: ") + buf);
-    }
-    return timegm(&tm);
-}
-
-// Format a time_t (UTC) as ISO-8601 "YYYY-MM-DDTHH:MM:SSZ".
-std::string format_iso8601_utc(time_t t) {
-    std::tm tm{};
-    gmtime_r(&t, &tm);
-    std::ostringstream oss;
-    oss << std::put_time(&tm, "%Y-%m-%dT%H:%M:%SZ");
-    return oss.str();
-}
 
 // Minimum statements at a given nesting_depth d (for d >= 2) before we credit
 // the partner with the corresponding order d+1. Mirrors the legacy top tier:
@@ -94,10 +56,16 @@ int estimate(
         std::string_view tenant_id,
         std::string_view as_of_iso8601) {
 
-    const time_t as_of_t = parse_iso8601_utc(as_of_iso8601);
+    const auto norm_as_of = persistence::normalize_utc_timestamp(as_of_iso8601, /*require_tz=*/false);
+    if (!norm_as_of.has_value()) {
+        throw std::runtime_error(
+            std::string("depth_estimator: cannot parse timestamp: ") + std::string(as_of_iso8601));
+    }
     sqlite3* db = conn.raw();
 
     // --- Cache lookup ---
+    // Require BOTH last_recomputed_at <= as_of AND last_recomputed_at + 1h > as_of so
+    // a future cached estimate never leaks backwards into an earlier historical query.
     {
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db,
@@ -111,24 +79,25 @@ int estimate(
         }
         persistence::StmtHandle h(raw);
 
-        sqlite3_bind_text(h.get(), 1, tenant_id.data(),
-                          static_cast<int>(tenant_id.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(h.get(), 2, partner_cognizer_id.data(),
-                          static_cast<int>(partner_cognizer_id.size()), SQLITE_TRANSIENT);
+        persistence::detail::bind_sv(h.get(), 1, tenant_id);
+        persistence::detail::bind_sv(h.get(), 2, partner_cognizer_id);
 
         const int rc = sqlite3_step(h.get());
         if (rc == SQLITE_ROW) {
-            // The cache column stores the computed demonstrated order (the
-            // estimate() return value), already folded across nesting depths.
             const int cached_order = sqlite3_column_int(h.get(), 0);
-            const char* recomputed_str =
-                reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 1));
-            if (recomputed_str) {
-                const time_t recomputed_t =
-                    parse_iso8601_utc(std::string_view(recomputed_str));
-                // Cache hit: last_recomputed_at + 1h > as_of_t
-                if (recomputed_t + 3600 > as_of_t) {
-                    return cached_order;
+            const std::string recomputed_str = persistence::detail::column_text_exact(h.get(), 1);
+            if (!recomputed_str.empty()) {
+                const auto cmp_lo = persistence::try_compare_timestamps(recomputed_str, *norm_as_of);
+                const auto expiry = persistence::shift_utc_timestamp(recomputed_str, 3600, /*require_tz=*/false);
+                if (cmp_lo.has_value() && *cmp_lo <= 0) {
+                    if (!expiry.has_value()) {
+                        // Near year 9999 overflow boundary: still valid within 1h forward.
+                        return cached_order;
+                    }
+                    const auto cmp_hi = persistence::try_compare_timestamps(*expiry, *norm_as_of);
+                    if (cmp_hi.has_value() && *cmp_hi > 0) {
+                        return cached_order;
+                    }
                 }
             }
         } else if (rc != SQLITE_DONE) {
@@ -139,9 +108,10 @@ int estimate(
     }
 
     // --- Cache miss or expired: recompute ---
-    const time_t window_start_t = as_of_t - (7 * 24 * 3600);
-    const std::string window_start_str = format_iso8601_utc(window_start_t);
-    const std::string as_of_str(as_of_iso8601);
+    const auto window_start = persistence::shift_utc_timestamp(
+        as_of_iso8601, -(7LL * 24 * 3600), /*require_tz=*/false);
+    const std::string window_start_str = window_start.value_or("0001-01-01T00:00:00Z");
+    const std::string& as_of_str = *norm_as_of;
 
     // Read the partner's qualifying statements grouped by nesting_depth over
     // the 7-day window. Folding the histogram (rather than counting a single
@@ -164,12 +134,10 @@ int estimate(
         }
         persistence::StmtHandle h(raw);
 
-        sqlite3_bind_text(h.get(), 1, tenant_id.data(),
-                          static_cast<int>(tenant_id.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(h.get(), 2, partner_cognizer_id.data(),
-                          static_cast<int>(partner_cognizer_id.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(h.get(), 3, window_start_str.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(h.get(), 4, as_of_str.c_str(), -1, SQLITE_TRANSIENT);
+        persistence::detail::bind_sv(h.get(), 1, tenant_id);
+        persistence::detail::bind_sv(h.get(), 2, partner_cognizer_id);
+        persistence::detail::bind_sv(h.get(), 3, window_start_str);
+        persistence::detail::bind_sv(h.get(), 4, as_of_str);
 
         int rc = sqlite3_step(h.get());
         while (rc == SQLITE_ROW) {
@@ -201,14 +169,12 @@ int estimate(
         }
         persistence::StmtHandle h(raw);
 
-        sqlite3_bind_text(h.get(), 1, tenant_id.data(),
-                          static_cast<int>(tenant_id.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(h.get(), 2, partner_cognizer_id.data(),
-                          static_cast<int>(partner_cognizer_id.size()), SQLITE_TRANSIENT);
+        persistence::detail::bind_sv(h.get(), 1, tenant_id);
+        persistence::detail::bind_sv(h.get(), 2, partner_cognizer_id);
         // Persist the folded order; the cache column now holds the estimate()
         // result directly (read back verbatim on a cache hit).
         sqlite3_bind_int(h.get(), 3, demonstrated_order);
-        sqlite3_bind_text(h.get(), 4, as_of_str.c_str(), -1, SQLITE_TRANSIENT);
+        persistence::detail::bind_sv(h.get(), 4, as_of_str);
 
         if (sqlite3_step(h.get()) != SQLITE_DONE) {
             throw std::runtime_error(

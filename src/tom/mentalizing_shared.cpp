@@ -107,6 +107,9 @@ std::vector<SharedFact> shared_with(
         "   AND holder_id IN (" + member_slots + ")"
         "   AND consolidation_state IN ('consolidated','archived')"
         "   AND review_status NOT IN ('rejected','pending_review')"
+        "   AND (?" + std::to_string(M + 2) + " = '' OR starling_ts_key(?" + std::to_string(M + 2) + ") IS NOT NULL)"
+        "   AND (observed_at IS NULL OR observed_at = '' OR ?" + std::to_string(M + 2) +
+        " = '' OR starling_ts_key(observed_at) <= starling_ts_key(?" + std::to_string(M + 2) + "))"
         "   AND (valid_from IS NULL OR valid_from = '' OR ?" + std::to_string(M + 2) +
         " = '' OR starling_ts_key(valid_from) <= starling_ts_key(?" + std::to_string(M + 2) + "))"
         "   AND (valid_to   IS NULL OR valid_to   = '' OR ?" + std::to_string(M + 2) +

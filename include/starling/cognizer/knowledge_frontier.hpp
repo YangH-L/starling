@@ -15,12 +15,19 @@ namespace starling::cognizer {
 
 struct NonStatementWitness {
     bool saw_metadata = false;
+    bool has_witness_metadata = false;
     bool authorized = false;
+    std::optional<std::string> earliest_witness_ts;
 };
 
 struct EngramWitnessResult {
     bool saw_engram_metadata = false;
     bool engram_exists = false;
+    bool authorized = false;
+    std::optional<std::string> earliest_witness_ts;
+};
+
+struct ExplicitToldWitnessResult {
     bool authorized = false;
     std::optional<std::string> earliest_witness_ts;
 };
@@ -44,6 +51,17 @@ struct EngramWitnessResult {
     std::string_view cognizer_id,
     std::string_view engram_id);
 
+// Evaluates an `explicit_told` frontier grant against non-statement witness metadata
+// and the granting statement's own authority so unrelated statements referencing the
+// same engram do not mask legitimate explicit_told grants while uncorroborated
+// legacy/inferred grants remain blocked.
+[[nodiscard]] ExplicitToldWitnessResult evaluate_explicit_told_grant(
+    sqlite3* db,
+    std::string_view tenant_id,
+    std::string_view cognizer_id,
+    std::string_view statement_id,
+    std::string_view engram_id);
+
 class KnowledgeFrontier {
 public:
     explicit KnowledgeFrontier(persistence::SqliteAdapter& adapter);
@@ -59,7 +77,8 @@ public:
         const std::vector<std::string>& perceived_by,
         std::string_view engram_id,
         std::string_view observed_at,
-        persistence::Connection& conn);
+        persistence::Connection& conn,
+        std::string_view witness_provenance = "authoritative");
 
     // 2/5: explicit_told for each perceived_by, anchored to a statement.
     void record_explicit_told(

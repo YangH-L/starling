@@ -61,6 +61,30 @@ void record_min_ts(std::map<std::string, std::string>& recipient_ts,
     }
 }
 
+std::string max_ts(std::string_view a, std::string_view b) {
+    if (a.empty()) return std::string(b);
+    if (b.empty()) return std::string(a);
+    const auto cmp = persistence::try_compare_timestamps(a, b);
+    if (cmp.has_value()) {
+        return (*cmp < 0) ? std::string(b) : std::string(a);
+    }
+    return (a < b) ? std::string(b) : std::string(a);
+}
+
+bool json_array_has_member(std::string_view json_text, std::string_view target, bool* non_empty_out = nullptr) {
+    if (non_empty_out != nullptr) *non_empty_out = false;
+    if (json_text.empty()) return false;
+    const auto parsed = nlohmann::json::parse(json_text, nullptr, /*allow_exceptions=*/false);
+    if (!parsed.is_array() || parsed.empty()) return false;
+    if (non_empty_out != nullptr) *non_empty_out = true;
+    for (const auto& item : parsed) {
+        if (item.is_string() && item.get_ref<const std::string&>() == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -133,41 +157,60 @@ void handle_statement_written(
             }
         }
 
-        // On non-authoritative replay (pre-0041 outbox payloads), never treat an
-        // inferred interlocutor as a witness unless backed by independent non-statement evidence.
-        std::vector<std::string> effective_perceived_by;
+        // On non-authoritative replay (pre-0041 outbox payloads or audience_authoritative=false),
+        // require an independent non-statement witness for every recipient (including
+        // stmt_holder_id, in case a legacy/misattributed row named a non-witness holder)
+        // when engram metadata exists, and stamp derived grants at max(observed_at, witness_ts).
+        struct GrantTarget {
+            std::string cognizer_id;
+            std::string grant_ts;
+            std::string provenance;
+        };
+        std::vector<GrantTarget> grants;
+        grants.reserve(perceived_by.size());
         if (audience_authoritative) {
-            effective_perceived_by = std::move(perceived_by);
+            for (const auto& cog : perceived_by) {
+                grants.push_back(GrantTarget{cog, observed_at, "authoritative"});
+            }
         } else {
             for (const auto& cog : perceived_by) {
-                if (cog == stmt_holder_id) {
-                    effective_perceived_by.push_back(cog);
-                    continue;
-                }
                 const auto w = cognizer::check_non_statement_witness(
                     conn.raw(), tenant_id, cog, engram_ref_id);
-                if (w.authorized || !w.saw_metadata) {
-                    effective_perceived_by.push_back(cog);
+                if (!w.authorized) {
+                    if (w.has_witness_metadata) {
+                        continue;
+                    }
+                    // When an engram exists without non-statement witness metadata
+                    // (e.g., plain remember / remember_event before events.engram_ref
+                    // is written), allow statement_inferred presence/grant ONLY for the
+                    // authoring holder; never grant uncorroborated interlocutors.
+                    if (w.saw_metadata && cog != stmt_holder_id) {
+                        continue;
+                    }
                 }
+                std::string grant_ts = observed_at;
+                if (w.authorized && w.earliest_witness_ts.has_value() && !w.earliest_witness_ts->empty()) {
+                    grant_ts = max_ts(observed_at, *w.earliest_witness_ts);
+                }
+                const std::string provenance = w.authorized ? "authoritative" : "statement_inferred";
+                grants.push_back(GrantTarget{cog, std::move(grant_ts), provenance});
             }
         }
 
-        if (!effective_perceived_by.empty()) {
+        for (const auto& grant : grants) {
             // 1. record_explicit_told for each authorized perceived_by cognizer.
             frontier.record_explicit_told(
-                tenant_id, effective_perceived_by, stmt_id, engram_ref_id, observed_at, conn);
-            stats.frontier_facts_written += static_cast<int>(effective_perceived_by.size());
+                tenant_id, {grant.cognizer_id}, stmt_id, engram_ref_id, grant.grant_ts, conn);
+            stats.frontier_facts_written++;
 
             // 2. record_presence_from_statement.
             frontier.record_presence_from_statement(
-                tenant_id, effective_perceived_by, engram_ref_id, observed_at, conn);
-            stats.presence_log_writes += static_cast<int>(effective_perceived_by.size());
+                tenant_id, {grant.cognizer_id}, engram_ref_id, grant.grant_ts, conn, grant.provenance);
+            stats.presence_log_writes++;
 
-            // 3. update_last_seen_at for each cognizer in effective_perceived_by.
-            for (const auto& cognizer_id : effective_perceived_by) {
-                hub.update_last_seen_at(cognizer_id, tenant_id, observed_at);
-                stats.last_seen_updates++;
-            }
+            // 3. update_last_seen_at for each cognizer in grants.
+            hub.update_last_seen_at(grant.cognizer_id, tenant_id, grant.grant_ts);
+            stats.last_seen_updates++;
         }
     }
 
@@ -237,6 +280,7 @@ void handle_evidence_appended(
     // Track each recipient's earliest independently supported witness timestamp so a
     // later presence/statement record never backdates a grant to engrams.created_at.
     std::map<std::string, std::string> recipient_earliest_ts;
+    bool has_non_statement_metadata = false;
     auto add_json_array_recipients = [&](std::string_view json_text, std::string_view ts) {
         if (json_text.empty()) return false;
         const auto parsed = nlohmann::json::parse(
@@ -266,6 +310,7 @@ void handle_evidence_appended(
         bind_sv(h.get(), 1, tenant_id);
         bind_sv(h.get(), 2, engram_id);
         while (sqlite3_step(h.get()) == SQLITE_ROW) {
+            has_non_statement_metadata = true;
             const std::string aud = column_text_exact(h.get(), 0);
             const std::string obs = column_text_exact(h.get(), 1);
             (void)add_json_array_recipients(aud, !obs.empty() ? std::string_view(obs)
@@ -274,25 +319,29 @@ void handle_evidence_appended(
     }
 
     if (starling::persistence::detail::table_exists(conn.raw(), "events")) {
+        const bool has_holder_col =
+            starling::persistence::detail::column_exists(conn.raw(), "events", "holder_id");
         const bool has_aud_col =
             starling::persistence::detail::column_exists(conn.raw(), "events", "audience_json");
-        const char* sql = has_aud_col
-            ? "SELECT COALESCE(holder_id, ''), COALESCE(audience_json, '') FROM events "
-              "WHERE tenant_id = ?1 AND engram_ref = ?2"
-            : "SELECT COALESCE(holder_id, ''), '' FROM events "
-              "WHERE tenant_id = ?1 AND engram_ref = ?2";
-        sqlite3_stmt* raw = nullptr;
-        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
-            throw starling::persistence::detail::make_sqlite_error(
-                conn.raw(), "belief_tracker: events recipient prepare");
-        StmtHandle h(raw);
-        bind_sv(h.get(), 1, tenant_id);
-        bind_sv(h.get(), 2, engram_id);
-        while (sqlite3_step(h.get()) == SQLITE_ROW) {
-            const std::string holder = column_text_exact(h.get(), 0);
-            const std::string aud = column_text_exact(h.get(), 1);
-            if (!add_json_array_recipients(aud, fallback_observed_at)) {
-                record_min_ts(recipient_earliest_ts, holder, fallback_observed_at, fallback_observed_at);
+        if (has_holder_col || has_aud_col) {
+            const std::string sql = std::string("SELECT ") +
+                (has_holder_col ? "COALESCE(holder_id, '')" : "''") + ", " +
+                (has_aud_col ? "COALESCE(audience_json, '')" : "''") +
+                " FROM events WHERE tenant_id = ?1 AND engram_ref = ?2";
+            sqlite3_stmt* raw = nullptr;
+            if (sqlite3_prepare_v2(conn.raw(), sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
+                throw starling::persistence::detail::make_sqlite_error(
+                    conn.raw(), "belief_tracker: events recipient prepare");
+            StmtHandle h(raw);
+            bind_sv(h.get(), 1, tenant_id);
+            bind_sv(h.get(), 2, engram_id);
+            while (sqlite3_step(h.get()) == SQLITE_ROW) {
+                has_non_statement_metadata = true;
+                const std::string holder = column_text_exact(h.get(), 0);
+                const std::string aud = column_text_exact(h.get(), 1);
+                if (!add_json_array_recipients(aud, fallback_observed_at)) {
+                    record_min_ts(recipient_earliest_ts, holder, fallback_observed_at, fallback_observed_at);
+                }
             }
         }
     }
@@ -309,6 +358,7 @@ void handle_evidence_appended(
         bind_sv(h.get(), 1, tenant_id);
         bind_sv(h.get(), 2, engram_id);
         while (sqlite3_step(h.get()) == SQLITE_ROW) {
+            has_non_statement_metadata = true;
             const std::string holder = column_text_exact(h.get(), 0);
             const std::string reg = column_text_exact(h.get(), 1);
             record_min_ts(recipient_earliest_ts, holder,
@@ -318,9 +368,16 @@ void handle_evidence_appended(
     }
 
     {
-        const char* sql =
-            "SELECT COALESCE(cognizer_id, ''), COALESCE(observed_at, '') FROM cognizer_presence_log "
-            "WHERE tenant_id = ?1 AND engram_id = ?2";
+        const bool has_presence_prov =
+            starling::persistence::detail::table_exists(conn.raw(), "cognizer_presence_log") &&
+            starling::persistence::detail::column_exists(
+                conn.raw(), "cognizer_presence_log", "witness_provenance");
+        const char* sql = has_presence_prov
+            ? "SELECT COALESCE(cognizer_id, ''), COALESCE(observed_at, '') FROM cognizer_presence_log "
+              "WHERE tenant_id = ?1 AND engram_id = ?2 "
+              "  AND witness_provenance NOT IN ('legacy', 'statement_inferred')"
+            : "SELECT COALESCE(cognizer_id, ''), COALESCE(observed_at, '') FROM cognizer_presence_log "
+              "WHERE tenant_id = ?1 AND engram_id = ?2";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
             throw starling::persistence::detail::make_sqlite_error(
@@ -329,6 +386,7 @@ void handle_evidence_appended(
         bind_sv(h.get(), 1, tenant_id);
         bind_sv(h.get(), 2, engram_id);
         while (sqlite3_step(h.get()) == SQLITE_ROW) {
+            has_non_statement_metadata = true;
             const std::string cog = column_text_exact(h.get(), 0);
             const std::string obs = column_text_exact(h.get(), 1);
             record_min_ts(recipient_earliest_ts, cog, obs, fallback_observed_at);
@@ -343,14 +401,26 @@ void handle_evidence_appended(
             escaped.push_back(ch);
         }
         const std::string like_pattern = "%" + escaped + "%";
-        const char* sql =
-            "SELECT COALESCE(holder_id, ''), COALESCE(evidence_json, '[]'), "
-            "       COALESCE(perceived_by_json, '[]'), "
-            "       COALESCE(NULLIF(observed_at, ''), created_at) "
-            "FROM statements "
-            "WHERE tenant_id = ?1 AND evidence_json LIKE ?2 ESCAPE '\\' "
-            "  AND consolidation_state <> 'forgotten' "
-            "  AND review_status NOT IN ('rejected', 'pending_review')";
+        const bool has_stmt_auth =
+            starling::persistence::detail::column_exists(
+                conn.raw(), "statements", "audience_authoritative");
+        const char* sql = has_stmt_auth
+            ? "SELECT COALESCE(holder_id, ''), COALESCE(evidence_json, '[]'), "
+              "       COALESCE(perceived_by_json, '[]'), "
+              "       COALESCE(NULLIF(observed_at, ''), created_at), "
+              "       COALESCE(audience_authoritative, 0) "
+              "FROM statements "
+              "WHERE tenant_id = ?1 AND evidence_json LIKE ?2 ESCAPE '\\' "
+              "  AND consolidation_state <> 'forgotten' "
+              "  AND review_status NOT IN ('rejected', 'pending_review')"
+            : "SELECT COALESCE(holder_id, ''), COALESCE(evidence_json, '[]'), "
+              "       COALESCE(perceived_by_json, '[]'), "
+              "       COALESCE(NULLIF(observed_at, ''), created_at), "
+              "       0 "
+              "FROM statements "
+              "WHERE tenant_id = ?1 AND evidence_json LIKE ?2 ESCAPE '\\' "
+              "  AND consolidation_state <> 'forgotten' "
+              "  AND review_status NOT IN ('rejected', 'pending_review')";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
             throw starling::persistence::detail::make_sqlite_error(
@@ -363,6 +433,7 @@ void handle_evidence_appended(
             const std::string ev = column_text_exact(h.get(), 1);
             const std::string pb = column_text_exact(h.get(), 2);
             const std::string stmt_ts = column_text_exact(h.get(), 3);
+            const bool stmt_aud_auth = sqlite3_column_int(h.get(), 4) != 0;
             const auto refs = nlohmann::json::parse(
                 ev.empty() ? "[]" : ev, nullptr, /*allow_exceptions=*/false);
             bool matches_engram = false;
@@ -387,8 +458,16 @@ void handle_evidence_appended(
             const std::string_view eff_ts = !stmt_ts.empty()
                 ? std::string_view(stmt_ts)
                 : std::string_view(fallback_observed_at);
-            if (!add_json_array_recipients(pb, eff_ts)) {
-                record_min_ts(recipient_earliest_ts, holder, eff_ts, fallback_observed_at);
+            if (stmt_aud_auth) {
+                if (!add_json_array_recipients(pb, eff_ts)) {
+                    record_min_ts(recipient_earliest_ts, holder, eff_ts, fallback_observed_at);
+                }
+            } else if (!has_non_statement_metadata) {
+                bool non_empty_pb = false;
+                const bool holder_in_pb = json_array_has_member(pb, holder, &non_empty_pb);
+                if (!non_empty_pb || holder_in_pb) {
+                    record_min_ts(recipient_earliest_ts, holder, eff_ts, fallback_observed_at);
+                }
             }
         }
     }

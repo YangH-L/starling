@@ -3,6 +3,7 @@
 #include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/schema/common_ground_scope.hpp"
 
 #include <nlohmann/json.hpp>
@@ -19,6 +20,7 @@ namespace starling::tom::common_ground {
 namespace {
 using starling::persistence::StmtHandle;
 using starling::persistence::detail::bind_sv;
+using starling::persistence::detail::column_exists;
 using starling::persistence::detail::column_text_exact;
 using starling::persistence::detail::table_exists;
 
@@ -92,7 +94,145 @@ bool any_evidence_erased(sqlite3* db,
     return false;
 }
 
+bool ts_le_as_of(std::string_view ts, std::string_view as_of) {
+    if (ts.empty() || as_of.empty()) return true;
+    const auto cmp = persistence::try_compare_timestamps(ts, as_of);
+    return cmp.has_value() && *cmp <= 0;
+}
+
+bool ts_gt_as_of(std::string_view ts, std::string_view as_of) {
+    if (ts.empty() || as_of.empty()) return true;
+    const auto cmp = persistence::try_compare_timestamps(ts, as_of);
+    return cmp.has_value() && *cmp > 0;
+}
+
 }  // namespace
+
+bool statement_is_eligible_for_parties(
+    persistence::SqliteAdapter& adapter,
+    std::string_view tenant_id,
+    std::string_view statement_id,
+    const std::vector<std::string>& parties,
+    std::string_view as_of_iso8601,
+    bool include_volatile,
+    std::unordered_map<std::string, std::unordered_set<std::string>>* /*visible_cache*/)
+{
+    if (tenant_id.empty() || statement_id.empty() || parties.size() < 2) {
+        return false;
+    }
+    if (!as_of_iso8601.empty() &&
+        !persistence::canonical_utc_timestamp_key(as_of_iso8601).has_value()) {
+        return false;
+    }
+    sqlite3* db = adapter.connection().raw();
+    const bool has_auth_col = column_exists(db, "statements", "audience_authoritative");
+    const char* sql = has_auth_col
+        ? "SELECT COALESCE(holder_id, ''), consolidation_state, review_status, "
+          "       COALESCE(observed_at, ''), COALESCE(valid_from, ''), COALESCE(valid_to, ''), "
+          "       COALESCE(perceived_by_json, '[]'), COALESCE(evidence_json, '[]'), "
+          "       COALESCE(audience_authoritative, 0) "
+          "FROM statements WHERE id = ?1 AND tenant_id = ?2 LIMIT 1"
+        : "SELECT COALESCE(holder_id, ''), consolidation_state, review_status, "
+          "       COALESCE(observed_at, ''), COALESCE(valid_from, ''), COALESCE(valid_to, ''), "
+          "       COALESCE(perceived_by_json, '[]'), COALESCE(evidence_json, '[]'), "
+          "       0 "
+          "FROM statements WHERE id = ?1 AND tenant_id = ?2 LIMIT 1";
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtHandle h(raw);
+    bind_sv(h.get(), 1, statement_id);
+    bind_sv(h.get(), 2, tenant_id);
+    if (sqlite3_step(h.get()) != SQLITE_ROW) {
+        return false;
+    }
+
+    const std::string state = column_text_exact(h.get(), 1);
+    const std::string review = column_text_exact(h.get(), 2);
+    const std::string observed_at = column_text_exact(h.get(), 3);
+    const std::string valid_from = column_text_exact(h.get(), 4);
+    const std::string valid_to = column_text_exact(h.get(), 5);
+    const std::string pb_json = column_text_exact(h.get(), 6);
+    const std::string ev_json = column_text_exact(h.get(), 7);
+    const bool aud_auth = sqlite3_column_int(h.get(), 8) != 0;
+
+    if (state == "forgotten") {
+        return false;
+    }
+    if (include_volatile) {
+        if (state != "volatile" && state != "consolidated" && state != "archived") {
+            return false;
+        }
+    } else {
+        if (state != "consolidated" && state != "archived") {
+            return false;
+        }
+    }
+    if (review == "rejected" || review == "pending_review") {
+        return false;
+    }
+    if (!ts_le_as_of(observed_at, as_of_iso8601) ||
+        !ts_le_as_of(valid_from, as_of_iso8601) ||
+        !ts_gt_as_of(valid_to, as_of_iso8601)) {
+        return false;
+    }
+
+    const auto eng_refs = extract_engram_refs(ev_json);
+    if (any_evidence_erased(db, tenant_id, eng_refs)) {
+        return false;
+    }
+
+    std::unordered_set<std::string> pb_members;
+    const bool non_empty_pb = json_array_members(pb_json, pb_members);
+    if (aud_auth) {
+        if (!non_empty_pb) {
+            return false;
+        }
+        for (const auto& party : parties) {
+            if (!pb_members.contains(party)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Legacy / non-authoritative statement: never accept perceived_by_json alone as
+    // proof that non-holder parties witnessed the claim. Exclude immediately if
+    // non-empty perceived_by_json omits any party, and require timely independent
+    // witness evidence (<= as_of) on an attached engram for every party.
+    if (non_empty_pb) {
+        for (const auto& party : parties) {
+            if (!pb_members.contains(party)) {
+                return false;
+            }
+        }
+    }
+    if (eng_refs.empty()) {
+        return false;
+    }
+    for (const auto& party : parties) {
+        bool party_witnessed = false;
+        for (const auto& eng : eng_refs) {
+            const auto w = cognizer::check_non_statement_witness(db, tenant_id, party, eng);
+            if (!w.authorized) {
+                continue;
+            }
+            if (!as_of_iso8601.empty() && w.earliest_witness_ts.has_value() &&
+                !w.earliest_witness_ts->empty()) {
+                if (!ts_le_as_of(*w.earliest_witness_ts, as_of_iso8601)) {
+                    continue;
+                }
+            }
+            party_witnessed = true;
+            break;
+        }
+        if (!party_witnessed) {
+            return false;
+        }
+    }
+    return true;
+}
 
 std::vector<CommonGroundEntry> query(
     persistence::SqliteAdapter& adapter,
@@ -102,30 +242,22 @@ std::vector<CommonGroundEntry> query(
     std::string_view as_of_iso8601)
 {
     std::vector<CommonGroundEntry> out;
+    if (!as_of_iso8601.empty() &&
+        !persistence::canonical_utc_timestamp_key(as_of_iso8601).has_value()) {
+        return out;
+    }
     sqlite3* db = adapter.connection().raw();
 
-    // Verify underlying statement lifecycle, temporal bounds/observation cutoff,
-    // non-erasure, and party witnesses before returning historical common-ground IDs.
     const char* sql =
         "SELECT cg.id, cg.tenant_id, cg.statement_id, cg.status, cg.parties_json, "
-        "       cg.created_at, cg.updated_at, "
-        "       COALESCE(s.perceived_by_json, '[]'), COALESCE(s.evidence_json, '[]') "
+        "       cg.created_at, cg.updated_at "
         "FROM common_ground cg "
-        "JOIN statements s ON s.id = cg.statement_id AND s.tenant_id = cg.tenant_id "
         "WHERE cg.tenant_id = ?1 "
         "  AND cg.status IN ('grounded','asserted_unack','suspected_diverge') "
         "  AND (cg.grounded_at IS NULL OR cg.grounded_at = '' "
         "       OR ?2 = '' OR starling_ts_key(cg.grounded_at) <= starling_ts_key(?2)) "
         "  AND (cg.expired_at IS NULL OR cg.expired_at = '' "
-        "       OR ?2 = '' OR starling_ts_key(cg.expired_at) > starling_ts_key(?2)) "
-        "  AND s.consolidation_state <> 'forgotten' "
-        "  AND s.review_status NOT IN ('rejected','pending_review') "
-        "  AND (s.observed_at IS NULL OR s.observed_at = '' "
-        "       OR ?2 = '' OR starling_ts_key(s.observed_at) <= starling_ts_key(?2)) "
-        "  AND (s.valid_from IS NULL OR s.valid_from = '' "
-        "       OR ?2 = '' OR starling_ts_key(s.valid_from) <= starling_ts_key(?2)) "
-        "  AND (s.valid_to IS NULL OR s.valid_to = '' "
-        "       OR ?2 = '' OR starling_ts_key(s.valid_to) > starling_ts_key(?2))";
+        "       OR ?2 = '' OR starling_ts_key(cg.expired_at) > starling_ts_key(?2))";
 
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
@@ -137,28 +269,9 @@ std::vector<CommonGroundEntry> query(
     bind_sv(h.get(), 1, tenant_id);
     bind_sv(h.get(), 2, as_of);
 
-    cognizer::KnowledgeFrontier frontier(adapter);
     std::unordered_map<std::string, std::unordered_set<std::string>> visible_by_party;
-    auto party_sees_any = [&](const std::string& party,
-                              const std::vector<std::string>& eng_refs) -> bool {
-        if (eng_refs.empty()) {
-            return false;
-        }
-        auto it = visible_by_party.find(party);
-        if (it == visible_by_party.end()) {
-            it = visible_by_party.emplace(
-                party, frontier.visible_engrams_at(tenant_id, party, as_of)).first;
-        }
-        for (const auto& eng : eng_refs) {
-            if (it->second.contains(eng)) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    std::unordered_set<std::string> pb_members;
     while (sqlite3_step(h.get()) == SQLITE_ROW) {
+        const std::string statement_id = column_text_exact(h.get(), 2);
         const std::string parties_json = column_text_exact(h.get(), 4);
         const auto parties = schema::parse_common_ground_parties_json(parties_json);
         if (!parties ||
@@ -166,40 +279,16 @@ std::vector<CommonGroundEntry> query(
             std::find(parties->begin(), parties->end(), target_id) == parties->end()) {
             continue;
         }
-
-        const std::string pb_json = column_text_exact(h.get(), 7);
-        const std::string ev_json = column_text_exact(h.get(), 8);
-        const auto eng_refs = extract_engram_refs(ev_json);
-        if (any_evidence_erased(db, tenant_id, eng_refs)) {
-            continue;
-        }
-
-        const bool non_empty_pb = json_array_members(pb_json, pb_members);
-        bool all_witnessed = true;
-        if (non_empty_pb) {
-            for (const auto& party : *parties) {
-                if (!pb_members.contains(party)) {
-                    all_witnessed = false;
-                    break;
-                }
-            }
-        } else {
-            // No fail-open on empty perceived_by_json: require affirmative tracked frontier visibility.
-            for (const auto& party : *parties) {
-                if (!party_sees_any(party, eng_refs)) {
-                    all_witnessed = false;
-                    break;
-                }
-            }
-        }
-        if (!all_witnessed) {
+        if (!statement_is_eligible_for_parties(
+                adapter, tenant_id, statement_id, *parties, as_of,
+                /*include_volatile=*/true, &visible_by_party)) {
             continue;
         }
 
         CommonGroundEntry e;
         e.id            = column_text_exact(h.get(), 0);
         e.tenant_id     = column_text_exact(h.get(), 1);
-        e.statement_id  = column_text_exact(h.get(), 2);
+        e.statement_id  = statement_id;
         e.status        = column_text_exact(h.get(), 3);
         e.parties_json  = parties_json;
         e.created_at    = column_text_exact(h.get(), 5);

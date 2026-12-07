@@ -13,8 +13,17 @@ inline constexpr int kMaxRenegotiationChain = 3;
 struct CommitmentView {
     std::string stmt_id, state, deadline;
     std::string subject_id, predicate, object_value;
+    std::string polarity = "pos";
     bool fired = false;
 };
+
+// Shared SQL predicate fragment evaluating whether commitment table alias `c_alias`
+// is active ('ACTIVE' / 'created') at exact timestamp parameter `as_of_param` (non-empty).
+// Reconstructs from commitment_transitions when present and falls back to the legacy
+// created_at / updated_at heuristic when no transition rows exist for a statement.
+std::string active_commitment_at_sql(sqlite3* db,
+                                     std::string_view c_alias,
+                                     std::string_view as_of_param);
 
 class CommitmentEngine {
 public:
@@ -37,7 +46,8 @@ public:
     std::vector<CommitmentView> pending(persistence::Connection& conn,
             std::string_view tenant_id, std::string_view holder_id,
             std::string_view interlocutor_id,
-            std::string_view as_of_iso8601 = "");
+            std::string_view as_of_iso8601 = "",
+            bool include_volatile = true);
     persistence::Connection& connection() { return adapter_.connection(); }
 private:
     persistence::SqliteAdapter& adapter_;

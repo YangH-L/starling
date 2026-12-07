@@ -19,6 +19,7 @@
 #include "starling/schema/canonicalize.hpp"
 #include "starling/schema/normalize_theme.hpp"
 #include "starling/schema/statement_enums.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/store/episodic_event_store.hpp"
 
 #include <optional>
@@ -182,6 +183,17 @@ EpisodicExtractionResult EpisodicExtractor::persist(
     EpisodicExtractionResult result;
     if (!llm_result.ok) {
         return result;  // 镜像单体 early-return:无合法数组 → 不开事务、零写。
+    }
+    auto validate_identity = [](std::string_view value, const char* label) {
+        if (persistence::detail::has_disallowed_control_bytes(value)) {
+            throw std::invalid_argument(std::string(label) + " contains disallowed control bytes");
+        }
+    };
+    validate_identity(engram_ref, "engram_ref");
+    validate_identity(tenant, "tenant");
+    validate_identity(agent_self, "agent_self");
+    for (const auto& member : audience) {
+        validate_identity(member, "audience member");
     }
     const std::vector<std::string> explicit_audience = canonicalize_audience(audience);
 

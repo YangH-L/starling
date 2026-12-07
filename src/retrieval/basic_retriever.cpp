@@ -286,14 +286,13 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
                 + sqlite3_errmsg(db));
         }
         starling::persistence::StmtHandle cnt_h{cnt_raw};
-        sqlite3_bind_text(cnt_raw, 1, params.tenant_id.c_str(),     -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(cnt_raw, 2, params.holder_id.c_str(),     -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(cnt_raw, 3, params.subject_id.c_str(),    -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(cnt_raw, 4, params.predicate.c_str(),     -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(cnt_raw, 5, params.as_of_iso8601.c_str(), -1, SQLITE_TRANSIENT);
+        starling::persistence::detail::bind_sv(cnt_raw, 1, params.tenant_id);
+        starling::persistence::detail::bind_sv(cnt_raw, 2, params.holder_id);
+        starling::persistence::detail::bind_sv(cnt_raw, 3, params.subject_id);
+        starling::persistence::detail::bind_sv(cnt_raw, 4, params.predicate);
+        starling::persistence::detail::bind_sv(cnt_raw, 5, params.as_of_iso8601);
         if (!params.holder_perspective.empty()) {
-            sqlite3_bind_text(cnt_raw, 6, params.holder_perspective.c_str(),
-                              -1, SQLITE_TRANSIENT);
+            starling::persistence::detail::bind_sv(cnt_raw, 6, params.holder_perspective);
         }
         const int crc = sqlite3_step(cnt_raw);
         if (crc == SQLITE_ROW) {
@@ -313,14 +312,13 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
     }
     starling::persistence::StmtHandle stmt{raw};
 
-    sqlite3_bind_text(raw, 1, params.tenant_id.c_str(),     -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(raw, 2, params.holder_id.c_str(),     -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(raw, 3, params.subject_id.c_str(),    -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(raw, 4, params.predicate.c_str(),     -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(raw, 5, params.as_of_iso8601.c_str(), -1, SQLITE_TRANSIENT);
+    starling::persistence::detail::bind_sv(raw, 1, params.tenant_id);
+    starling::persistence::detail::bind_sv(raw, 2, params.holder_id);
+    starling::persistence::detail::bind_sv(raw, 3, params.subject_id);
+    starling::persistence::detail::bind_sv(raw, 4, params.predicate);
+    starling::persistence::detail::bind_sv(raw, 5, params.as_of_iso8601);
     if (!params.holder_perspective.empty()) {
-        sqlite3_bind_text(raw, 6, params.holder_perspective.c_str(),
-                          -1, SQLITE_TRANSIENT);
+        starling::persistence::detail::bind_sv(raw, 6, params.holder_perspective);
     }
 
     auto col_text = [raw](int i) {
@@ -333,7 +331,7 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
     // Future versions may move these filters to a wider SELECT + post-filter
     // if per-reason counts become observability-required.
     std::optional<std::unordered_set<std::string>> strict_tenant_visible;
-    if (params.apply_frontier_filter && params.holder_id == params.tenant_id) {
+    if (params.apply_frontier_filter) {
         strict_tenant_visible = cognizer::KnowledgeFrontier(adapter_).visible_engrams_at(
             params.tenant_id, params.holder_id, params.as_of_iso8601);
     }

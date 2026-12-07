@@ -201,4 +201,26 @@ TEST(RateLimiterTom, TenantIsolation) {
     EXPECT_TRUE(ok);
 }
 
+TEST(RateLimiterTom, FractionalOffsetTimestampsHonourWindowBoundary) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+
+    // 13:55:00.500+02:00 == 11:55:00.500Z
+    insert_raw_statement(conn,
+        "stmt-frac", "tenant-1", "alice", "bob",
+        "knows_emotion", "hash-frac",
+        "tom_inferred",
+        "2026-05-26T13:55:00.500+02:00");
+
+    // 12:00:00.500Z -> 300s later (inside 600s window) -> rejected
+    EXPECT_FALSE(allow_tom_inferred_write(
+        conn, "tenant-1", "alice", "bob", "knows_emotion", "hash-frac",
+        "2026-05-26T12:00:00.500Z"));
+
+    // 12:05:00.501Z -> 600.001s later (outside 600s window) -> allowed
+    EXPECT_TRUE(allow_tom_inferred_write(
+        conn, "tenant-1", "alice", "bob", "knows_emotion", "hash-frac",
+        "2026-05-26T12:05:00.501Z"));
+}
+
 }  // namespace starling::tom::rate_limiter

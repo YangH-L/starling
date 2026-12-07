@@ -251,6 +251,11 @@ StatementNorm read_one_statement_row(sqlite3_stmt* raw, EngramRefs& refs) {
         if (in_set(excluded_columns(), name)) {
             continue;
         }
+        if (name == "audience_authoritative" &&
+            sqlite3_column_type(raw, col) == SQLITE_INTEGER &&
+            sqlite3_column_int64(raw, col) == 0) {
+            continue;
+        }
         if (in_set(reference_columns(), name)) {
             set_field(row.refs, std::string(name), cell_to_json(raw, col));
             continue;
@@ -501,6 +506,17 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
                 continue;
             }
             Json value = cell_to_json(stmt.raw(), col);
+            if (table == "shared_source_events") {
+                if (name == "resolved_audience_json" && value.is_string() &&
+                    (value.get_ref<const std::string&>().empty() ||
+                     value.get_ref<const std::string&>() == "[]")) {
+                    continue;
+                }
+                if (name == "receipt_version" && value.is_number_integer() &&
+                    value.get<std::int64_t>() == 1) {
+                    continue;
+                }
+            }
             if ((name == "engram_ref" || name == "engram_id") && value.is_string()) {
                 engram_ref_hash = refs.ref_for(value.get_ref<const std::string&>());
                 value = engram_ref_hash;
