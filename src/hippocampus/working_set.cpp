@@ -325,7 +325,8 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
             } else {
                 const auto cg = neocortex::CommonGroundContainer(adapter).read(
                     adapter.connection(), p.tenant_id, ref,
-                    effective_as_of, p.include_volatile);
+                    p.as_of.empty() ? std::string_view() : std::string_view(effective_as_of),
+                    p.include_volatile);
                 if (cg.found && !cg.grounded.empty()) {
                     std::string s;
                     for (const auto& g : cg.grounded) {
@@ -378,11 +379,9 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
 
     // pending_commitments ← 前瞻环;fired → ⚠ DUE(B3 提醒闭环)。
     {
-        const std::string_view cmt_as_of =
-            p.as_of.empty() ? std::string_view() : std::string_view(effective_as_of);
         const auto pend = prospective::CommitmentEngine(adapter).pending(
             adapter.connection(), p.tenant_id, p.agent_id, p.interlocutor,
-            cmt_as_of, p.include_volatile);
+            effective_as_of, p.include_volatile, /*live_trigger_mode=*/p.as_of.empty());
         if (!pend.empty()) {
             std::string s;
             for (const auto& c : pend) {

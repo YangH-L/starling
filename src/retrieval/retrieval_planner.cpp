@@ -664,7 +664,9 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                 }
             }
         }
+        const int effective_max_want = std::max(max_want, 4096);
         int want = step.max_candidates;
+        int prev_raw_hits = -1;
         SemanticResult sr;
         std::vector<SemanticScored> visible_rows;
         while (true) {
@@ -691,10 +693,12 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                 }
             }
             if ((step.max_candidates >= 0 && static_cast<int>(visible_rows.size()) >= step.max_candidates) ||
-                want >= max_want || sr.raw_hits < want) {
+                want >= effective_max_want || sr.raw_hits < want || sr.raw_hits <= prev_raw_hits) {
                 break;
             }
-            const int next_want = (want > max_want / 2) ? max_want : want * 2;
+            prev_raw_hits = sr.raw_hits;
+            const int next_want =
+                (want > effective_max_want / 2) ? effective_max_want : want * 2;
             if (next_want <= want) break;
             want = next_want;
         }

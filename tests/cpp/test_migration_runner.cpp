@@ -5,10 +5,13 @@
 #include <nlohmann/json.hpp>
 #include <string>
 #include "starling/cognizer/knowledge_frontier.hpp"
+#include "starling/cognizer/perception_reconstructor.hpp"
 #include "starling/extractor/claim_contract.hpp"
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/retrieval/source_retriever.hpp"
+#include "starling/store/episodic_event_store.hpp"
+#include "starling/tom/mentalizing.hpp"
 
 namespace {
 
@@ -649,6 +652,184 @@ TEST(MigrationRunner, PhysicalV42WithOriginalChecksumMigratesWithoutDriftAndPres
         EXPECT_EQ(std::string(reinterpret_cast<const char*>(sqlite3_column_text(s, 0))),
                   "authoritative");
         sqlite3_finalize(s);
+        rw->close();
+    }
+    fs::remove_all(tmp_dir);
+}
+
+TEST(MigrationRunner, V42Round3Checksum03ae4d6UpgradesCleanlyWithoutDrift) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() /
+        ("starling-mig-03ae4d6-" + std::to_string(::getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+    const fs::path db_path = tmp_dir / "v42_03ae4d6.db";
+
+    {
+        auto rw = starling::persistence::SqliteAdapter::open(db_path);
+        auto& conn = rw->connection();
+        // Recreate exact 03ae4d6 Round 3 v42 state: request_sha256 & zvec_vectors.deleted ALREADY present,
+        // grounding_acts without 'timeout', version 42 stamped with 753aa066...
+        conn.exec(
+            "DELETE FROM schema_migrations WHERE version >= 43;"
+            "UPDATE schema_migrations "
+            "   SET checksum='753aa066328c309a3179eae4e8dcfe47cb4883e05d15533e2008612e6c34de4b' "
+            " WHERE version=42;"
+            "CREATE TABLE grounding_acts_old ("
+            "    id TEXT PRIMARY KEY, "
+            "    tenant_id TEXT NOT NULL, "
+            "    common_ground_id TEXT NOT NULL, "
+            "    act TEXT NOT NULL CHECK (act IN "
+            "        ('assert','acknowledge','repair','withdraw','supersede',"
+            "         'expire','unground')), "
+            "    actor_cognizer_id TEXT, "
+            "    statement_id TEXT, "
+            "    occurred_at TEXT NOT NULL, "
+            "    metadata_json TEXT NOT NULL DEFAULT '{}'"
+            ");"
+            "DROP TABLE grounding_acts;"
+            "ALTER TABLE grounding_acts_old RENAME TO grounding_acts;"
+            "CREATE INDEX idx_grounding_acts_cg "
+            "    ON grounding_acts(tenant_id, common_ground_id, occurred_at);");
+        rw->close();
+    }
+
+    {
+        auto rw = starling::persistence::SqliteAdapter::open(db_path);
+        auto& conn = rw->connection();
+        EXPECT_EQ(rw->schema_version(), starling::persistence::MigrationRunner::latest_embedded_version());
+        conn.exec(
+            "INSERT INTO shared_source_events(tenant_id,event_key,payload_sha256,engram_refs_json,"
+            "unit_content_ids_json,documents,turns,audience_rows,seq,created_at,"
+            "resolved_audience_json,receipt_version,request_sha256) "
+            "VALUES('default','k43-r3','sha','[]','[]',1,1,1,1,'2026-06-01T00:00:00Z','[]',2,'req-v1:r3');"
+            "INSERT INTO zvec_vectors(tenant_id,stmt_id,vector_blob,deleted) VALUES('default','s-r3',X'00',1);"
+            "INSERT INTO grounding_acts(id,tenant_id,common_ground_id,statement_id,act,actor_cognizer_id,occurred_at) "
+            "VALUES('ga-to-r3','default','cg1','s-r3','timeout','system','2026-06-02T00:00:00Z');");
+        rw->close();
+    }
+    fs::remove_all(tmp_dir);
+}
+
+TEST(MigrationRunner, PerceptionPositionCyclicPermutationHugeRowidAndEnterBystander) {
+    // 1. P1 #3 + P2 #9: 3-row cyclic permutation (0,1,2)->(1,2,0) detected & repaired,
+    //    is_common_knowledge returns latest location, and huge rowid/position does not overflow int64.
+    {
+        auto adapter = starling::persistence::SqliteAdapter::open(":memory:");
+        sqlite3* db = adapter->connection().raw();
+        starling::persistence::MigrationRunner(db).migrate_to_latest();
+        char* err = nullptr;
+        ASSERT_EQ(sqlite3_exec(
+            db,
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+            "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+            "affect_json,activation,last_accessed,provenance,evidence_json,consolidation_state,review_status,"
+            "nesting_depth,created_at,updated_at) VALUES"
+            "('cyc-0','default','alice','first_person','cognizer','alice','put','entity','ball','h0','v1','occurred','pos',0.9,'2026-06-01T00:00:01Z',0.5,'{}',0.0,'2026-06-01T00:00:01Z','user_input','[]','consolidated','approved',0,'2026-06-01T00:00:01Z','2026-06-01T00:00:01Z'),"
+            "('cyc-1','default','alice','first_person','cognizer','alice','move','entity','ball','h1','v1','occurred','pos',0.9,'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z','user_input','[]','consolidated','approved',0,'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z'),"
+            "('cyc-2','default','alice','first_person','cognizer','alice','move','entity','ball','h2','v1','occurred','pos',0.9,'2026-06-01T00:00:03Z',0.5,'{}',0.0,'2026-06-01T00:00:03Z','user_input','[]','consolidated','approved',0,'2026-06-01T00:00:03Z','2026-06-01T00:00:03Z');"
+            "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+            "('cyc-0','default',1,'box0','[\"alice\"]','put'),"
+            "('cyc-1','default',2,'box1','[\"alice\"]','move'),"
+            "('cyc-2','default',3,'box2','[\"alice\"]','move');"
+            "INSERT INTO perception_state(tenant_id,cognizer_id,theme_id,state_dim,state_value,observed_at,position,source_event_id) VALUES"
+            "('default','alice','ball','location','box0','2026-06-01T00:00:01Z',0,'cyc-0'),"
+            "('default','alice','ball','location','box1','2026-06-01T00:00:02Z',1,'cyc-1'),"
+            "('default','alice','ball','location','box2','2026-06-01T00:00:03Z',2,'cyc-2');",
+            nullptr, nullptr, &err), SQLITE_OK) << (err ? err : "");
+        starling::persistence::MigrationRunner(db).migrate_to_latest();
+
+        // Permute cyclically (0,1,2) -> (1,2,0).
+        ASSERT_EQ(sqlite3_exec(
+            db,
+            "UPDATE perception_state SET position = CASE source_event_id "
+            "WHEN 'cyc-0' THEN 1 WHEN 'cyc-1' THEN 2 WHEN 'cyc-2' THEN 0 ELSE position END;",
+            nullptr, nullptr, &err), SQLITE_OK) << (err ? err : "");
+        starling::persistence::MigrationRunner(db).migrate_to_latest();
+
+        starling::cognizer::KnowledgeFrontier frontier(*adapter);
+        const auto ck = starling::tom::mentalizing::is_common_knowledge(
+            *adapter, frontier, {"alice"}, "ball", "default", "2026-06-02T00:00:00Z");
+        EXPECT_TRUE(ck.is_ck);
+        EXPECT_EQ(ck.ck_value, "box2");
+
+        // Huge rowid & position that would overflow int64 weighted SUM in SQL.
+        ASSERT_EQ(sqlite3_exec(
+            db,
+            "INSERT INTO perception_state("
+            "rowid,tenant_id,cognizer_id,theme_id,state_dim,state_value,observed_at,position,source_event_id) VALUES"
+            "(1000000000,'t-big','bob','key','location','drawer','2026-06-01T00:00:00Z',1000000000,'big-ev');",
+            nullptr, nullptr, &err), SQLITE_OK) << (err ? err : "");
+        EXPECT_NO_THROW(starling::persistence::MigrationRunner(db).migrate_to_latest());
+    }
+
+    // 2. P2 #8: Physical bystander present at `enter` event (Bo enters -> Ann enters, 3 presence rows)
+    //    stays visible in BOTH frozen pre-0042 read AND v41->v44 upgrade!
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() /
+        ("starling-enter-by-" + std::to_string(::getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+    const fs::path enter_db = tmp_dir / "enter.db";
+    {
+        auto rw = starling::persistence::SqliteAdapter::open(enter_db);
+        auto& conn = rw->connection();
+        conn.exec(
+            "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+            "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+            "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+            "('eng-bo-ent','default','user_provided','store','standard','public','se1','facade','1','1',0,'[]',1,'hbo','keep','2026-06-01T00:00:00Z'),"
+            "('eng-ann-ent','default','user_provided','store','standard','public','se2','facade','1','1',0,'[]',1,'hann','keep','2026-06-01T00:00:00Z');"
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+            "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+            "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+            "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+            "('ev-bo-ent','default','cog','first_person','cognizer','Bo','enter','entity','room','he1','v1','occurred','pos',0.9,"
+            "'2026-06-01T00:00:01Z',0.5,'{}',0.0,'2026-06-01T00:00:01Z','user_input','[{\"engram_id\":\"eng-bo-ent\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:01Z','2026-06-01T00:00:01Z'),"
+            "('ev-ann-ent','default','cog','first_person','cognizer','Ann','enter','entity','room','he2','v1','occurred','pos',0.9,"
+            "'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z','user_input','[{\"engram_id\":\"eng-ann-ent\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z');"
+            "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+            "('ev-bo-ent','default',1,'','[\"Bo\"]','enter'),"
+            "('ev-ann-ent','default',2,'','[\"Ann\"]','enter');");
+        starling::cognizer::PerceptionReconstructor(conn, *rw).reconstruct_strict("default", {});
+        EXPECT_EQ(count_rows(conn.raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 3);
+
+        // Downgrade to pre-0042 schema (witness_provenance absent).
+        conn.exec(
+            "DROP TABLE IF EXISTS holder_read_cutoffs;"
+            "DROP TABLE IF EXISTS commitment_transitions;"
+            "DROP TABLE IF EXISTS source_unit_backfill_unresolved;"
+            "DROP TABLE IF EXISTS zvec_vectors;"
+            "ALTER TABLE shared_source_events DROP COLUMN resolved_audience_json;"
+            "ALTER TABLE shared_source_events DROP COLUMN receipt_version;"
+            "ALTER TABLE shared_source_events DROP COLUMN request_sha256;"
+            "ALTER TABLE statements DROP COLUMN audience_authoritative;"
+            "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;"
+            "ALTER TABLE commitment_triggers DROP COLUMN fired_at;"
+            "DELETE FROM schema_migrations WHERE version >= 42;");
+        rw->close();
+    }
+    {
+        auto ro = starling::persistence::SqliteAdapter::open_read_only(
+            enter_db, starling::persistence::ReadOnlyFreeze::Frozen);
+        starling::cognizer::KnowledgeFrontier frontier(*ro);
+        const auto vis = frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z");
+        EXPECT_TRUE(vis.contains("eng-bo-ent"));
+        EXPECT_TRUE(vis.contains("eng-ann-ent"));
+        EXPECT_FALSE(frontier.visible_engrams_at("default", "Carol", "2026-06-05T00:00:00Z")
+                         .contains("eng-ann-ent"));
+        ro->close();
+    }
+    {
+        auto rw = starling::persistence::SqliteAdapter::open(enter_db);
+        EXPECT_EQ(count_rows(rw->connection().raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 3);
+        EXPECT_EQ(count_rows(rw->connection().raw(),
+            "SELECT COUNT(*) FROM cognizer_presence_log WHERE witness_provenance='authoritative'"), 3);
+        starling::cognizer::KnowledgeFrontier frontier(*rw);
+        EXPECT_TRUE(frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z")
+                        .contains("eng-ann-ent"));
         rw->close();
     }
     fs::remove_all(tmp_dir);

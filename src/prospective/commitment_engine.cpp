@@ -144,11 +144,12 @@ void seed_legacy_commitment_transitions_if_missing(persistence::Connection& conn
     }
     record_commitment_transition(
         conn, tenant_id, stmt_id, "", "ACTIVE", 0, old_deadline, old_created);
-    if (!old_state.empty() && old_state != "ACTIVE" && old_state != "created" &&
-        !old_updated.empty() && old_updated != old_created) {
+    if (!old_state.empty() && old_state != "ACTIVE" && old_state != "created") {
+        const std::string& transition_ts =
+            !old_updated.empty() ? old_updated : old_created;
         record_commitment_transition(
             conn, tenant_id, stmt_id, "ACTIVE", old_state, old_broken,
-            old_deadline, old_updated);
+            old_deadline, transition_ts);
     }
 }
 
@@ -211,7 +212,7 @@ void upsert_active_commitment(persistence::Connection& conn,
         "   broken_count=excluded.broken_count,"
         "   deadline=excluded.deadline,"
         "   updated_at=excluded.updated_at"
-        " WHERE commitments.state NOT IN ('FULFILLED','WITHDRAWN')";
+        " WHERE commitments.state NOT IN ('FULFILLED','WITHDRAWN','RENEGOTIATED')";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
         throw make_sqlite_error(conn.raw(), "commitment: upsert active prepare");
@@ -442,7 +443,8 @@ void CommitmentEngine::create_from_statement(persistence::Connection& conn,
         return;
     }
 
-    const bool terminal = (old_state == "FULFILLED" || old_state == "WITHDRAWN");
+    const bool terminal = (old_state == "FULFILLED" || old_state == "WITHDRAWN" ||
+                           old_state == "RENEGOTIATED");
     if (!terminal) {
         seed_legacy_commitment_transitions_if_missing(conn, tenant_id, stmt_id);
     }
@@ -692,7 +694,7 @@ bool CommitmentEngine::renegotiate(persistence::Connection& conn,
 std::vector<CommitmentView> CommitmentEngine::pending(persistence::Connection& conn,
         std::string_view tenant_id, std::string_view holder_id,
         std::string_view interlocutor_id, std::string_view as_of_iso8601,
-        bool include_volatile) {
+        bool include_volatile, bool live_trigger_mode) {
     sqlite3* db = conn.raw();
     const bool has_fired_at = column_exists(db, "commitment_triggers", "fired_at");
     const std::string state_filter = include_volatile
@@ -705,12 +707,14 @@ std::vector<CommitmentView> CommitmentEngine::pending(persistence::Connection& c
         " AND starling_ts_key(t.created_at) <= starling_ts_key(?4)"
         " AND starling_ts_key(json_extract(t.spec_json,'$.at')) IS NOT NULL"
         " AND starling_ts_key(json_extract(t.spec_json,'$.at')) <= starling_ts_key(?4)";
-    const std::string trig_as_of_clause = has_fired_at
-        ? "AND ((t.fired_at IS NOT NULL AND t.fired_at <> ''"
-          "      AND starling_ts_key(t.fired_at) IS NOT NULL"
-          "      AND starling_ts_key(t.fired_at) <= starling_ts_key(?4))"
-          "     OR ((t.fired_at IS NULL OR t.fired_at = '') AND " + time_spec_fired_clause + "))"
-        : "AND (" + time_spec_fired_clause + ")";
+    const std::string trig_as_of_clause = live_trigger_mode
+        ? std::string()
+        : (has_fired_at
+            ? "AND ((t.fired_at IS NOT NULL AND t.fired_at <> ''"
+              "      AND starling_ts_key(t.fired_at) IS NOT NULL"
+              "      AND starling_ts_key(t.fired_at) <= starling_ts_key(?4))"
+              "     OR ((t.fired_at IS NULL OR t.fired_at = '') AND " + time_spec_fired_clause + "))"
+            : "AND (" + time_spec_fired_clause + ")");
     const std::string deadline_expr = as_of_iso8601.empty()
         ? "COALESCE(c.deadline,'')"
         : commitment_deadline_at_sql(db, "c", "?4");

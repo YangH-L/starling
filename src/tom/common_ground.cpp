@@ -374,6 +374,27 @@ CommonGroundHistoricalState resolve_state_as_of(
                 }
             }
             if (saw_act) {
+                if (hist_status == "asserted_unack" &&
+                    cur_status == "suspected_diverge" &&
+                    grounded_at.empty() &&
+                    !updated_at.empty() &&
+                    ts_le_as_of(updated_at, as_of_iso8601)) {
+                    sqlite3_stmt* latest_raw = nullptr;
+                    if (sqlite3_prepare_v2(
+                            db,
+                            "SELECT act FROM grounding_acts "
+                            "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
+                            "ORDER BY starling_ts_key(occurred_at) DESC, rowid DESC LIMIT 1",
+                            -1, &latest_raw, nullptr) == SQLITE_OK) {
+                        StmtHandle latest_h(latest_raw);
+                        bind_sv(latest_h.get(), 1, tenant_id);
+                        bind_sv(latest_h.get(), 2, cg_id);
+                        if (sqlite3_step(latest_h.get()) == SQLITE_ROW &&
+                            column_text_exact(latest_h.get(), 0) == "assert") {
+                            hist_status = "suspected_diverge";
+                        }
+                    }
+                }
                 return CommonGroundHistoricalState{std::move(hist_status), hist_superseded};
             }
 
@@ -406,6 +427,9 @@ CommonGroundHistoricalState resolve_state_as_of(
                         return CommonGroundHistoricalState{"", false};
                     }
                     if (first_future_act == "acknowledge") {
+                        if (!grounded_at.empty() && ts_le_as_of(grounded_at, as_of_iso8601)) {
+                            return CommonGroundHistoricalState{"grounded", false};
+                        }
                         return CommonGroundHistoricalState{"asserted_unack", false};
                     }
                     if (first_future_act == "expire" || first_future_act == "supersede" ||

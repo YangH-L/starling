@@ -380,3 +380,42 @@ TEST(CommonGroundWriter, Year1TimeoutSweepSkipsCleanlyWithoutCrash) {
     EXPECT_EQ(writer.sweep_timeout_downgrade(conn, "0001-01-01T00:10:00Z"), 0);
     EXPECT_EQ(scol(conn.raw(), "SELECT status FROM common_ground WHERE id='" + cg + "'"), "asserted_unack");
 }
+
+TEST(CommonGroundWriter, LegacyGroundedWithoutAckActPreservesOriginalGroundedAtAndReplays) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+    CommonGroundWriter writer(*adapter);
+    ASSERT_EQ(sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "salience,affect_json,activation,last_accessed,provenance,perceived_by_json,audience_authoritative,"
+        "created_at,updated_at) VALUES"
+        "('stmt-leg-ack','default','alice','first_person','cognizer','bob','knows','str','x','h-stmt-leg-ack',"
+        "'v1','believes','pos',0.9,'2026-05-30T00:00:00Z',0.5,'{}',0.0,'2026-05-30T00:00:00Z','user_input',"
+        "'[\"alice\",\"bob\"]',1,'2026-05-30T00:00:00Z','2026-05-30T00:00:00Z')",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO common_ground("
+        "id,tenant_id,statement_id,status,parties_json,grounded_at,last_confirmed_at,created_at,updated_at) VALUES"
+        "('cg-leg-ack','default','stmt-leg-ack','grounded','[\"alice\",\"bob\"]',"
+        "'2026-06-01T09:00:00Z','2026-06-01T09:00:00Z','2026-06-01T08:00:00Z','2026-06-01T09:00:00Z')",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    writer.acknowledge(conn, "cg-leg-ack", "bob", "2026-06-04T12:00:00Z");
+
+    EXPECT_EQ(scol(conn.raw(), "SELECT status FROM common_ground WHERE id='cg-leg-ack'"), "grounded");
+    EXPECT_EQ(scol(conn.raw(), "SELECT grounded_at FROM common_ground WHERE id='cg-leg-ack'"),
+              "2026-06-01T09:00:00Z");
+    EXPECT_EQ(scol(conn.raw(), "SELECT last_confirmed_at FROM common_ground WHERE id='cg-leg-ack'"),
+              "2026-06-04T12:00:00Z");
+    EXPECT_EQ(icol(conn.raw(),
+        "SELECT COUNT(*) FROM grounding_acts WHERE common_ground_id='cg-leg-ack' AND act='acknowledge'"), 2);
+
+    const auto d3 = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-03T00:00:00Z");
+    ASSERT_EQ(d3.size(), 1u);
+    EXPECT_EQ(d3[0].id, "cg-leg-ack");
+    EXPECT_EQ(d3[0].status, "grounded");
+}

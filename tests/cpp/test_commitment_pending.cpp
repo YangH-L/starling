@@ -201,3 +201,58 @@ TEST(CommitmentPending, LegacyRowSeedsTransitionsAndRenegotiateRejectsTerminalTa
     }
     EXPECT_FALSE(saw_b_day5);
 }
+
+TEST(CommitmentPending, SameSecondLegacyBrokenAndRenegotiatedUpsertIgnored) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    CommitmentEngine ce(*adapter);
+    starling::cognizer::KnowledgeFrontier frontier(*adapter);
+
+    // 1. P2 #4: Legacy row created and broken within identical Day-1 timestamp, then reactivated Day 4:
+    //    Day-2 historical reads (pending, who_committed, who_committed_visible) MUST NOT resurrect ACTIVE!
+    seed_commit_stmt(db, "c-same-sec", "same sec task");
+    ASSERT_EQ(sqlite3_exec(
+        db,
+        "INSERT INTO commitments(stmt_id,tenant_id,deadline,state,broken_count,created_at,updated_at) VALUES"
+        "('c-same-sec','default','2026-06-10T00:00:00Z','BROKEN',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    ce.create_from_statement(conn, "c-same-sec", "default", "2026-06-20T00:00:00Z", "2026-06-04T00:00:00Z");
+
+    EXPECT_TRUE(ce.pending(conn, "default", "alice", "bob", "2026-06-02T00:00:00Z").empty());
+    EXPECT_TRUE(starling::tom::mentalizing::who_committed(
+                    *adapter, "same sec task", "default", "2026-06-02T00:00:00Z")
+                    .empty());
+    EXPECT_TRUE(starling::tom::mentalizing::who_committed_visible(
+                    *adapter, frontier, "alice", "same sec task", "default", "2026-06-02T00:00:00Z")
+                    .empty());
+
+    const auto d5 = ce.pending(conn, "default", "alice", "bob", "2026-06-05T00:00:00Z");
+    ASSERT_EQ(d5.size(), 1u);
+    EXPECT_EQ(d5[0].stmt_id, "c-same-sec");
+    EXPECT_EQ(d5[0].deadline, "2026-06-20T00:00:00Z");
+
+    // 2. P2 #5: Re-running create_from_statement on RENEGOTIATED commitment preserves RENEGOTIATED.
+    seed_commit_stmt(db, "c-reneg-old", "old ship");
+    seed_commit_stmt(db, "c-reneg-new", "new ship");
+    ce.create_from_statement(conn, "c-reneg-old", "default", "2026-06-10T00:00:00Z", "2026-06-01T00:00:00Z");
+    ce.create_from_statement(conn, "c-reneg-new", "default", "2026-06-20T00:00:00Z", "2026-06-02T00:00:00Z");
+    ASSERT_TRUE(ce.renegotiate(conn, "c-reneg-old", "c-reneg-new", "default", "2026-06-03T00:00:00Z"));
+    ce.create_from_statement(conn, "c-reneg-old", "default", "2026-06-25T00:00:00Z", "2026-06-04T00:00:00Z");
+
+    sqlite3_stmt* chk = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(
+        db, "SELECT state FROM commitments WHERE stmt_id='c-reneg-old'", -1, &chk, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(chk), SQLITE_ROW);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(sqlite3_column_text(chk, 0))), "RENEGOTIATED");
+    sqlite3_finalize(chk);
+
+    bool saw_old = false;
+    bool saw_new = false;
+    for (const auto& r : ce.pending(conn, "default", "alice", "bob", "2026-06-05T00:00:00Z")) {
+        if (r.stmt_id == "c-reneg-old") saw_old = true;
+        if (r.stmt_id == "c-reneg-new") saw_new = true;
+    }
+    EXPECT_FALSE(saw_old);
+    EXPECT_TRUE(saw_new);
+}

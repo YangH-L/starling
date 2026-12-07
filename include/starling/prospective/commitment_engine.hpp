@@ -53,7 +53,8 @@ public:
             std::string_view tenant_id, std::string_view holder_id,
             std::string_view interlocutor_id,
             std::string_view as_of_iso8601 = "",
-            bool include_volatile = true);
+            bool include_volatile = true,
+            bool live_trigger_mode = false);
     persistence::Connection& connection() { return adapter_.connection(); }
 private:
     persistence::SqliteAdapter& adapter_;

@@ -1474,4 +1474,178 @@ TEST(SharedSourceEvents, Round5PerTurnReplayAuthorizationLegacyGroupAndIndexedRa
     }
 }
 
+TEST(SharedSourceEvents, Round6GroupReplayCombosAndDuplicateTurnIndex) {
+    // 1. P2 #1: Legacy group identity rejects singleton group:solo={ann} against committed [ann, bo].
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        cognizer::KnowledgeFrontier frontier(*adapter);
+        frontier.record_group_membership(kTenant, "ann", "solo", "2026-06-01T00:00:00Z", conn);
+
+        const Json orig = Json::array({
+            make_turn("ann", "legacy solo check", "s-r6-solo", 0, {"ann", "bo"},
+                      "2026-06-02T00:00:00Z", "source_time"),
+        });
+        const Json sha_doc = {
+            {"allow_observer_only", false},
+            {"created_at", "2026-06-03T00:00:00Z"},
+            {"epoch_iso", kEpoch},
+            {"turns", orig},
+        };
+        const std::string leg_sha = crypto::sha256_hex(sha_doc.dump());
+        ASSERT_EQ(retain_shared_source_event(
+                      *adapter, kTenant, "k-r6-solo", {"ann", "bo"}, orig.dump(),
+                      "2026-06-03T00:00:00Z", kEpoch, false, "ann").outcome,
+                  "accepted");
+        conn.exec(
+            "UPDATE shared_source_events SET receipt_version=1, resolved_audience_json='', "
+            "request_sha256='', payload_sha256='" + leg_sha + "' "
+            "WHERE tenant_id='default' AND event_key='k-r6-solo';");
+
+        const std::string retry_solo = Json::array({
+            make_turn("ann", "legacy solo check", "s-r6-solo", 0, {"group:solo"},
+                      "2026-06-02T00:00:00Z", "source_time"),
+        }).dump();
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-r6-solo", {"ann", "bo"}, retry_solo,
+                         "2026-06-03T00:00:00Z", kEpoch, false, "ann"),
+                     EventConflict);
+    }
+
+    // 2. P2 #2: Fingerprinted v2 group replay validates against committed audiences after backdated
+    //    speaker departure instead of rejecting "speaker must be listed in audience".
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        cognizer::KnowledgeFrontier frontier(*adapter);
+        frontier.record_group_membership(kTenant, "ann", "v2crew", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "bo", "v2crew", "2026-06-01T00:00:00Z", conn);
+
+        const std::string v2_turns = Json::array({
+            make_turn("ann", "speaker ann check", "s-r6-v2dep", 0, {"group:v2crew"},
+                      "2026-06-05T00:00:00Z", "source_time"),
+            make_turn("bo", "speaker bo reply", "s-r6-v2dep", 1, {"group:v2crew"},
+                      "2026-06-05T00:01:00Z", "source_time"),
+        }).dump();
+        const auto init = retain_shared_source_event(
+            *adapter, kTenant, "k-r6-v2dep", {"ann", "bo"}, v2_turns,
+            "2026-06-06T00:00:00Z", kEpoch, false, "ann");
+        ASSERT_EQ(init.outcome, "accepted");
+
+        // Backdate speaker ann's departure before 2026-06-05.
+        conn.exec(
+            "UPDATE cognizer_group_membership SET left_at='2026-06-03T00:00:00Z' "
+            "WHERE tenant_id='default' AND group_id='v2crew' AND cognizer_id='ann';");
+
+        const auto replay = retain_shared_source_event(
+            *adapter, kTenant, "k-r6-v2dep", {"ann", "bo"}, v2_turns,
+            "2026-06-06T00:00:00Z", kEpoch, false, "ann");
+        EXPECT_EQ(replay.outcome, "idempotent");
+        EXPECT_EQ(replay.resolved_audience, (std::vector<std::string>{"ann", "bo"}));
+
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-r6-v2dep", {"ann", "bo", "cy"}, v2_turns,
+                         "2026-06-06T00:00:00Z", kEpoch, false, "cy"),
+                     std::invalid_argument);
+    }
+
+    // 3. P2 #3: Bounded v1 combination search covers >= 7 ambiguous microsecond turns (3^7 = 2187 <= 4096).
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        Json stored_turns = Json::array();
+        Json retry_turns = Json::array();
+        for (int i = 0; i < 7; ++i) {
+            const std::string sec = "0" + std::to_string(i + 1);
+            stored_turns.push_back(make_turn(
+                "ann", "v1 turn " + std::to_string(i), "s-r6-7t", i, {"ann"},
+                "2026-06-15T01:02:" + sec + ".000000Z", "source_time"));
+            retry_turns.push_back(make_turn(
+                "ann", "v1 turn " + std::to_string(i), "s-r6-7t", i, {"ann"},
+                "2026-06-15T01:02:" + sec + ".0Z", "source_time"));
+        }
+        const Json sha_doc = {
+            {"allow_observer_only", false},
+            {"created_at", "2026-06-15T01:03:00Z"},
+            {"epoch_iso", kEpoch},
+            {"turns", stored_turns},
+        };
+        persistence::Stmt ins(
+            conn.raw(),
+            "INSERT INTO shared_source_events("
+            "tenant_id,event_key,payload_sha256,engram_refs_json,unit_content_ids_json,"
+            "documents,turns,audience_rows,seq,created_at,resolved_audience_json,receipt_version,request_sha256) "
+            "VALUES('default','k-v1-7t',?1,'[]','[]',1,7,7,1,'2026-06-15T01:03:00Z','[\"ann\"]',1,'')");
+        ins.bind("v2:" + crypto::sha256_hex(sha_doc.dump()));
+        ins.step_done();
+
+        const auto replay = retain_shared_source_event(
+            *adapter, kTenant, "k-v1-7t", {"ann"}, retry_turns.dump(),
+            "2026-06-15T01:03:00Z", kEpoch, false, "ann", false);
+        EXPECT_EQ(replay.outcome, "idempotent");
+    }
+
+    // 4. Actio P2 #6: Same-(session_id, turn_index) turns with distinct groups preserve each turn's
+    //    committed audience independently of lexicographical engram grouping order.
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        cognizer::KnowledgeFrontier frontier(*adapter);
+        frontier.record_group_membership(kTenant, "ann", "g_di", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "di", "g_di", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "ann", "g_bo", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "bo", "g_bo", "2026-06-01T00:00:00Z", conn);
+
+        // Input order puts [ann, di] first, [ann, bo] second while both use turn_index=0 in s-dup.
+        const std::string dup_turns = Json::array({
+            make_turn("ann", "msg strictly for di", "s-dup", 0, {"group:g_di"},
+                      "2026-06-05T00:00:00Z", "source_time"),
+            make_turn("ann", "msg strictly for bo", "s-dup", 0, {"group:g_bo"},
+                      "2026-06-05T00:01:00Z", "source_time"),
+        }).dump();
+        const auto init = retain_shared_source_event(
+            *adapter, kTenant, "k-r6-dup", {"ann", "bo", "di"}, dup_turns,
+            "2026-06-06T00:00:00Z", kEpoch, false, "ann");
+        ASSERT_EQ(init.outcome, "accepted");
+
+        // Backdate ann leaving g_di and compute legacy sha with explicit members in canonical turn order.
+        conn.exec(
+            "UPDATE cognizer_group_membership SET left_at='2026-06-03T00:00:00Z' "
+            "WHERE tenant_id='default' AND group_id='g_di' AND cognizer_id='ann';");
+
+        // v2 replay after backdated speaker departure succeeds as ann, rejects bo (outside g_di turn).
+        EXPECT_EQ(retain_shared_source_event(
+                      *adapter, kTenant, "k-r6-dup", {"ann", "bo", "di"}, dup_turns,
+                      "2026-06-06T00:00:00Z", kEpoch, false, "ann").outcome,
+                  "idempotent");
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-r6-dup", {"ann", "bo", "di"}, dup_turns,
+                         "2026-06-06T00:00:00Z", kEpoch, false, "bo"),
+                     std::invalid_argument);
+
+        // Downgrade to legacy pre-0043 receipt: per-turn speaker+text matching still maps g_di->[ann,di]
+        // and g_bo->[ann,bo] despite engram_refs having sorted [ann,bo] before [ann,di]!
+        const Json leg_turns = Json::array({
+            make_turn("ann", "msg strictly for di", "s-dup", 0, {"ann", "di"},
+                      "2026-06-05T00:00:00Z", "source_time"),
+            make_turn("ann", "msg strictly for bo", "s-dup", 0, {"ann", "bo"},
+                      "2026-06-05T00:01:00Z", "source_time"),
+        });
+        const Json sha_doc = {
+            {"allow_observer_only", false},
+            {"created_at", "2026-06-06T00:00:00Z"},
+            {"epoch_iso", kEpoch},
+            {"turns", leg_turns},
+        };
+        conn.exec(
+            "UPDATE shared_source_events SET receipt_version=1, resolved_audience_json='', "
+            "request_sha256='', payload_sha256='v2:" + crypto::sha256_hex(sha_doc.dump()) + "' "
+            "WHERE tenant_id='default' AND event_key='k-r6-dup';");
+        EXPECT_EQ(retain_shared_source_event(
+                      *adapter, kTenant, "k-r6-dup", {"ann", "bo", "di"}, dup_turns,
+                      "2026-06-06T00:00:00Z", kEpoch, false, "ann").outcome,
+                  "idempotent");
+    }
+}
+
 }  // namespace starling::memoryops

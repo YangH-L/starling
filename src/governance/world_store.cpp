@@ -724,6 +724,16 @@ std::string digest_of_file(const fs::path& db_file, const std::string& tenant,
     return digest_or_empty(conn, tenant);
 }
 
+bool digest_matches_legacy_of_file(const fs::path& db_file, const std::string& tenant,
+                                   persistence::ReadOnlyFreeze freeze,
+                                   std::string_view expected_digest) {
+    auto conn = persistence::Connection::open_read_only(db_file, freeze);
+    for (const char* table : {"statements", "statement_vectors", "events"}) {
+        if (!table_exists(conn.raw(), table)) { return false; }
+    }
+    return memoryops::matches_compatible_legacy_digest(conn, tenant, expected_digest);
+}
+
 // 向量在库文件之外的后端（zvec）拍出来的快照、复制出来的世界缺向量，不是完整的世界（spec §12）。快照、回滚、
 // 分叉共用这一个判定（裁定 R31 M4）。
 void require_sqlite_vectors(const std::string& vector_backend) {
@@ -1645,10 +1655,14 @@ RollbackResult rollback_world(const RegistryDb& reg, const std::string& world,
         //     空串，裁定 R10）；条目带 digest 时必须相等，不等说明快照文件登记之后被改过（spec §7.2）。旧条目（digest
         //     为空）不比较。
         const std::string restored = "restored " + db_file.string() + " from snapshot '" + snap.id + "'";
+        bool digest_verified = false;
         try {
             if (opts.after_replace_for_test) { opts.after_replace_for_test(); }
             // 换上之后的库已是登记的世界（引擎由调用方之后重开）：按记录选（裁定 R36）。
             result.digest = digest_of_file(db_file, entry.tenant, read_only_freeze_for(entry));
+            digest_verified = snap.digest.empty() || result.digest == snap.digest ||
+                              digest_matches_legacy_of_file(db_file, entry.tenant,
+                                                            read_only_freeze_for(entry), snap.digest);
         } catch (const WorldStoreError& replaced_err) {
             throw WorldStoreError::after_replace(replaced_err.code(), restored + ", but " +
                                                                        replaced_err.what());
@@ -1659,7 +1673,7 @@ RollbackResult rollback_world(const RegistryDb& reg, const std::string& world,
             throw WorldStoreError::after_replace("snapshot_failed",
                                                  restored + ", but cannot compute its digest");
         }
-        if (!snap.digest.empty() && result.digest != snap.digest) {
+        if (!digest_verified) {
             throw WorldStoreError::after_replace(
                 "restore_digest_mismatch",
                 restored + ", but its digest " + result.digest + " differs from the recorded " +

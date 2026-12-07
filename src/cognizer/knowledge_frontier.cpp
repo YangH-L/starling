@@ -14,6 +14,7 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace starling::cognizer {
@@ -269,7 +270,7 @@ void insert_frontier_fact(
     if (statement_id.has_value() || source_engram_id.has_value()) {
         sqlite3_stmt* sel_raw = nullptr;
         const char* sel_sql =
-            "SELECT id FROM cognizer_frontier_facts "
+            "SELECT id, COALESCE(asserted_at, '') FROM cognizer_frontier_facts "
             "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND fact_kind = ?3 "
             "  AND statement_id IS ?4 AND source_engram_id IS ?5 "
             "ORDER BY rowid ASC LIMIT 1";
@@ -287,6 +288,22 @@ void insert_frontier_fact(
         const int sel_rc = sqlite3_step(sel_h.get());
         if (sel_rc == SQLITE_ROW) {
             const std::string existing_id = column_text_exact(sel_h.get(), 0);
+            const std::string existing_ts = column_text_exact(sel_h.get(), 1);
+            std::string effective_ts = norm_ts;
+            const bool existing_valid =
+                !existing_ts.empty() &&
+                persistence::canonical_utc_timestamp_key(existing_ts).has_value();
+            const bool new_valid =
+                !norm_ts.empty() &&
+                persistence::canonical_utc_timestamp_key(norm_ts).has_value();
+            if (existing_valid && new_valid) {
+                const auto cmp = persistence::try_compare_timestamps(existing_ts, norm_ts);
+                if (cmp.has_value() && *cmp <= 0) {
+                    effective_ts = normalize_ts(existing_ts);
+                }
+            } else if (existing_valid && !new_valid) {
+                effective_ts = normalize_ts(existing_ts);
+            }
             sqlite3_stmt* upd_raw = nullptr;
             const char* upd_sql =
                 "UPDATE cognizer_frontier_facts "
@@ -296,7 +313,7 @@ void insert_frontier_fact(
                 throw make_sqlite_error(conn.raw(), "insert_frontier_fact: update prepare");
             }
             StmtHandle upd_h(upd_raw);
-            bind_sv(upd_h.get(), 1, norm_ts);
+            bind_sv(upd_h.get(), 1, effective_ts);
             bind_sv(upd_h.get(), 2, metadata_json);
             bind_sv(upd_h.get(), 3, existing_id);
             bind_sv(upd_h.get(), 4, tenant_id);
@@ -333,6 +350,112 @@ void insert_frontier_fact(
     if (sqlite3_step(h.get()) != SQLITE_DONE) {
         throw make_sqlite_error(conn.raw(), "insert_frontier_fact: step");
     }
+}
+
+bool is_episodic_leave_action(std::string_view action) {
+    return action == "leave" || action == "exit" || action == "depart";
+}
+
+bool is_episodic_enter_action(std::string_view action) {
+    return action == "enter" || action == "return" || action == "arrive";
+}
+
+bool is_episodic_close_action(std::string_view action) {
+    return action == "close";
+}
+
+bool cognizer_present_at_episodic_event(sqlite3* db,
+                                        std::string_view tenant_id,
+                                        std::string_view cognizer_id,
+                                        std::string_view target_stmt_id) {
+    if (target_stmt_id.empty()) {
+        return false;
+    }
+    sqlite3_stmt* raw = nullptr;
+    const char* sql =
+        "SELECT s.id, COALESCE(s.subject_id, ''), LOWER(COALESCE(s.predicate, '')), "
+        "       LOWER(COALESCE(e.action_raw, '')), COALESCE(s.object_value, ''), "
+        "       COALESCE(e.location, ''), COALESCE(e.participants_json, '[]') "
+        "FROM statements s "
+        "JOIN episodic_events e ON e.statement_id = s.id AND e.tenant_id = s.tenant_id "
+        "WHERE s.tenant_id = ?1 "
+        "  AND LOWER(COALESCE(s.modality, '')) = 'occurred' "
+        "  AND s.consolidation_state <> 'forgotten' "
+        "  AND s.review_status NOT IN ('rejected', 'pending_review') "
+        "ORDER BY COALESCE(starling_ts_key(COALESCE(NULLIF(s.observed_at, ''), s.created_at)), "
+        "                  COALESCE(NULLIF(s.observed_at, ''), s.created_at)) ASC, "
+        "         e.seq ASC, s.rowid ASC";
+    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtHandle h(raw);
+    bind_sv(h.get(), 1, tenant_id);
+
+    std::unordered_map<std::string, std::string> agent_room;
+    while (sqlite3_step(h.get()) == SQLITE_ROW) {
+        const std::string sid = column_text_exact(h.get(), 0);
+        const std::string subj = column_text_exact(h.get(), 1);
+        const std::string pred_l = column_text_exact(h.get(), 2);
+        const std::string act_l = column_text_exact(h.get(), 3);
+        const std::string obj = column_text_exact(h.get(), 4);
+        const std::string loc = column_text_exact(h.get(), 5);
+        const std::string participants = column_text_exact(h.get(), 6);
+        const std::string_view verb = !pred_l.empty() ? std::string_view(pred_l)
+                                                      : std::string_view(act_l);
+        const bool is_enter = is_episodic_enter_action(verb) || is_episodic_enter_action(act_l);
+        const bool is_leave = is_episodic_leave_action(verb) || is_episodic_leave_action(act_l);
+        const bool is_close = is_episodic_close_action(verb) || is_episodic_close_action(act_l);
+
+        if (sid == target_stmt_id) {
+            const auto cog_it = agent_room.find(std::string(cognizer_id));
+            if (cog_it == agent_room.end()) {
+                return false;
+            }
+            if (is_enter || is_leave) {
+                const std::string& ev_room = !loc.empty() ? loc : obj;
+                return ev_room.empty() || cog_it->second == ev_room;
+            }
+            if (is_close) {
+                const auto act_it = subj.empty() ? agent_room.end() : agent_room.find(subj);
+                return !loc.empty()
+                    ? (cog_it->second == loc)
+                    : (act_it == agent_room.end() || cog_it->second == act_it->second);
+            }
+            return false;
+        }
+
+        if (is_leave) {
+            if (!subj.empty()) {
+                agent_room.erase(subj);
+            }
+            const auto parsed =
+                nlohmann::json::parse(participants, nullptr, /*allow_exceptions=*/false);
+            if (parsed.is_array()) {
+                for (const auto& item : parsed) {
+                    if (item.is_string()) {
+                        agent_room.erase(item.get_ref<const std::string&>());
+                    }
+                }
+            }
+        } else if (is_enter) {
+            const std::string& room = !loc.empty() ? loc : obj;
+            if (!room.empty()) {
+                if (!subj.empty()) {
+                    agent_room[subj] = room;
+                }
+                const auto parsed =
+                    nlohmann::json::parse(participants, nullptr, /*allow_exceptions=*/false);
+                if (parsed.is_array()) {
+                    for (const auto& item : parsed) {
+                        if (item.is_string() && !item.get_ref<const std::string&>().empty()) {
+                            agent_room[item.get_ref<const std::string&>()] = room;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 void collect_witnesses(sqlite3* db,
@@ -510,6 +633,7 @@ void collect_witnesses(sqlite3* db,
                         !ts.empty() ? std::string_view(ts) : std::string_view(engram_created_at));
                     continue;
                 }
+                bool matched_ps = false;
                 if (has_ps && !stmt_row_id.empty()) {
                     sqlite3_stmt* ps_raw = nullptr;
                     if (sqlite3_prepare_v2(
@@ -522,6 +646,7 @@ void collect_witnesses(sqlite3* db,
                         bind_sv(ps_h.get(), 2, cognizer_id);
                         bind_sv(ps_h.get(), 3, stmt_row_id);
                         if (sqlite3_step(ps_h.get()) == SQLITE_ROW) {
+                            matched_ps = true;
                             const std::string ps_obs = column_text_exact(ps_h.get(), 0);
                             authorized_independent = true;
                             update_earliest_ts(
@@ -532,6 +657,13 @@ void collect_witnesses(sqlite3* db,
                                                    : std::string_view(engram_created_at)));
                         }
                     }
+                }
+                if (!matched_ps && !stmt_row_id.empty() &&
+                    cognizer_present_at_episodic_event(db, tenant_id, cognizer_id, stmt_row_id)) {
+                    authorized_independent = true;
+                    update_earliest_ts(
+                        earliest_independent_ts,
+                        !ts.empty() ? std::string_view(ts) : std::string_view(engram_created_at));
                 }
             }
         }

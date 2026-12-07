@@ -140,9 +140,41 @@ void CommonGroundWriter::acknowledge(persistence::Connection& conn,
                                       std::string_view now_iso) {
     sqlite3* db = conn.raw();
     SavepointGuard savepoint(conn, "cg_acknowledge");
+    std::string tenant_id;
+    std::string old_status;
+    std::string old_grounded_at;
+    std::string old_stmt_id;
+    {
+        const char* q =
+            "SELECT tenant_id, status, COALESCE(grounded_at, ''), COALESCE(statement_id, '') "
+            "FROM common_ground WHERE id=? LIMIT 1";
+        sqlite3_stmt* qraw = nullptr;
+        if (sqlite3_prepare_v2(db, q, -1, &qraw, nullptr) != SQLITE_OK)
+            throw make_sqlite_error(db, "common_ground_writer: prepare acknowledge lookup");
+        StmtHandle qh(qraw);
+        bind_sv(qh.get(), 1, cg_id);
+        if (sqlite3_step(qh.get()) != SQLITE_ROW) {
+            savepoint.release();
+            return;
+        }
+        tenant_id = persistence::detail::column_text_exact(qh.get(), 0);
+        old_status = persistence::detail::column_text_exact(qh.get(), 1);
+        old_grounded_at = persistence::detail::column_text_exact(qh.get(), 2);
+        old_stmt_id = persistence::detail::column_text_exact(qh.get(), 3);
+    }
+    if (old_status != "asserted_unack" &&
+        old_status != "suspected_diverge" &&
+        old_status != "grounded") {
+        savepoint.release();
+        return;
+    }
+
     const char* sql =
         "UPDATE common_ground"
-        " SET status='grounded', grounded_at=?, last_confirmed_at=?, updated_at=?"
+        " SET status='grounded',"
+        "     grounded_at=COALESCE(NULLIF(grounded_at, ''), ?),"
+        "     last_confirmed_at=?,"
+        "     updated_at=?"
         " WHERE id=? AND status IN ('asserted_unack','suspected_diverge','grounded')";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)
@@ -159,18 +191,20 @@ void CommonGroundWriter::acknowledge(persistence::Connection& conn,
         return;
     }
 
-    // Fetch tenant_id for the audit log.
-    std::string tenant_id;
-    {
-        const char* q = "SELECT tenant_id FROM common_ground WHERE id=?";
-        sqlite3_stmt* qraw = nullptr;
-        if (sqlite3_prepare_v2(db, q, -1, &qraw, nullptr) != SQLITE_OK)
-            throw make_sqlite_error(db, "common_ground_writer: prepare tenant_id lookup");
-        StmtHandle qh(qraw);
-        bind_sv(qh.get(), 1, cg_id);
-        if (sqlite3_step(qh.get()) == SQLITE_ROW) {
-            const auto* t = sqlite3_column_text(qh.get(), 0);
-            tenant_id = t ? reinterpret_cast<const char*>(t) : "";
+    if (old_status == "grounded" && !old_grounded_at.empty()) {
+        sqlite3_stmt* ack_chk = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT 1 FROM grounding_acts "
+                "WHERE tenant_id=? AND common_ground_id=? AND act='acknowledge' LIMIT 1",
+                -1, &ack_chk, nullptr) != SQLITE_OK) {
+            throw make_sqlite_error(db, "common_ground_writer: prepare ack check");
+        }
+        StmtHandle ah(ack_chk);
+        bind_sv(ah.get(), 1, tenant_id);
+        bind_sv(ah.get(), 2, cg_id);
+        if (sqlite3_step(ah.get()) != SQLITE_ROW) {
+            log_act(db, tenant_id, cg_id, "acknowledge", "", old_stmt_id, old_grounded_at);
         }
     }
     log_act(db, tenant_id, cg_id, "acknowledge", actor, "", now_iso);

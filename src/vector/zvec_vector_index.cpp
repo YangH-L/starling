@@ -36,6 +36,8 @@ constexpr const char* kVecField = "dense";
 // KNN over-fetch 倍数:zvec 多取候选,SQL scope 精过滤后取 k(候选被 holder/state
 // 精过滤掉时仍尽量凑足 k)。
 constexpr int kOverFetch = 4;
+// Pinned zvec v0.5.0 enforces a hard upper bound of 100,000 on SearchQuery::topk_.
+constexpr int kZvecMaxTopK = 100000;
 
 zvec::CollectionSchema make_schema(int dim) {
     zvec::CollectionSchema schema("starling_vectors");
@@ -65,6 +67,14 @@ std::unordered_set<std::string> filter_statement_ids_by_scope(
         std::size_t batch_size, const char* err_ctx) {
     std::unordered_set<std::string> passed;
     const std::string scope_tail = search_scope_sql_where("s");
+    const bool has_zvec_deleted =
+        persistence::detail::table_exists(db, "zvec_vectors") &&
+        persistence::detail::column_exists(db, "zvec_vectors", "deleted");
+    const std::string tombstone_guard = has_zvec_deleted
+        ? " AND NOT EXISTS (SELECT 1 FROM zvec_vectors zv "
+          "                 WHERE zv.tenant_id = s.tenant_id AND zv.stmt_id = s.id "
+          "                   AND COALESCE(zv.deleted, 0) = 1)"
+        : "";
     for (std::size_t off = 0; off < cand.size(); off += batch_size) {
         const std::size_t end = std::min(cand.size(), off + batch_size);
         const std::size_t count = end - off;
@@ -73,7 +83,7 @@ std::unordered_set<std::string> filter_statement_ids_by_scope(
             " WHERE s.tenant_id = ?"
             "   AND s.id IN (";
         for (std::size_t i = 0; i < count; ++i) sql += (i ? ",?" : "?");
-        sql += ")" + scope_tail;
+        sql += ")" + scope_tail + tombstone_guard;
 
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
@@ -186,7 +196,7 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
 
     // P2 #7 + P2 #6: 当被排除的候选占满初始 over-fetch 窗口时,加倍 fetch_k 重试,
     // 若到达 max_fetch_k_ 上限仍未凑足 k 个且库中仍有候选,则退回 authoritative zvec_vectors 合格全集完成精排。
-    const int cap = std::max(1, max_fetch_k_);
+    const int cap = std::clamp(max_fetch_k_, 1, kZvecMaxTopK);
     int fetch_k = std::min(cap, std::max(k * kOverFetch, 16));
     constexpr std::size_t kSqlBatch = 500;
 
@@ -194,7 +204,7 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
     bool hit_fetch_cap = false;
     for (;;) {
         zvec::SearchQuery q;
-        q.topk_ = fetch_k;
+        q.topk_ = std::min(fetch_k, kZvecMaxTopK);
         q.target_.field_name_ = kVecField;
         q.target_.set_vector(q_bytes);
         q.filter_ = filter;
@@ -209,7 +219,9 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
         cand.reserve(docs.size());
         for (const auto& d : docs) {
             auto stmt_id = detail::decode_zvec_statement_id(d->pk(), scope.tenant_id);
-            if (stmt_id) cand.push_back({std::move(*stmt_id), d->score()});
+            if (stmt_id) {
+                cand.push_back({std::move(*stmt_id), 1.0 - static_cast<double>(d->score())});
+            }
         }
         if (cand.empty()) {
             if (static_cast<int>(docs.size()) < fetch_k) return {};
@@ -326,13 +338,13 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
         // Also scan the external zvec collection beyond `cap` so external-only
         // vectors without SQL mirror rows remain searchable (while zvec_vectors
         // tombstones still suppress resurrected deletions).
-        constexpr int kMaxExternalScanK = 1 << 20;
+        constexpr int kMaxExternalScanK = kZvecMaxTopK;
         const int doubled_cap = (cap > kMaxExternalScanK / 2) ? kMaxExternalScanK : (cap * 2);
         int ext_k = std::min(kMaxExternalScanK, std::max(doubled_cap, 1024));
         std::unordered_map<std::string, double> ext_candidates;
         for (;;) {
             zvec::SearchQuery eq;
-            eq.topk_ = ext_k;
+            eq.topk_ = std::min(ext_k, kZvecMaxTopK);
             eq.target_.field_name_ = kVecField;
             eq.target_.set_vector(q_bytes);
             eq.filter_ = filter;
@@ -349,7 +361,7 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
                     exact_ids.contains(*stmt_id)) {
                     continue;
                 }
-                const double score = static_cast<double>(d->score());
+                const double score = 1.0 - static_cast<double>(d->score());
                 auto [it, inserted] = ext_candidates.emplace(*stmt_id, score);
                 if (!inserted && score > it->second) {
                     it->second = score;
@@ -399,10 +411,11 @@ std::size_t ZvecVectorIndex::clear_tenant_external(std::string_view tenant_id) {
 
     std::size_t removed = 0;
     std::unordered_set<std::string> attempted_pks;
-    constexpr int kClearBatch = 4096;
+    std::unordered_set<std::string> failed_keys;
+    int batch_k = 4096;
     for (;;) {
         zvec::SearchQuery q;
-        q.topk_ = kClearBatch;
+        q.topk_ = std::min(batch_k, kZvecMaxTopK);
         q.target_.field_name_ = kVecField;
         q.target_.set_vector(q_bytes);
         q.filter_ = filter;
@@ -417,16 +430,29 @@ std::size_t ZvecVectorIndex::clear_tenant_external(std::string_view tenant_id) {
         pks.reserve(docs.size());
         for (const auto& d : docs) {
             std::string pk(d->pk());
-            if (attempted_pks.insert(pk).second) {
+            if (!failed_keys.contains(pk) && attempted_pks.insert(pk).second) {
                 pks.push_back(std::move(pk));
             }
         }
-        if (pks.empty()) break;
+        if (pks.empty()) {
+            if (static_cast<int>(docs.size()) >= batch_k && batch_k < kZvecMaxTopK) {
+                batch_k = (batch_k > kZvecMaxTopK / 2) ? kZvecMaxTopK : (batch_k * 2);
+                continue;
+            }
+            break;
+        }
         auto del = coll_->Delete(pks);
         if (!del.has_value())
             throw std::runtime_error("ZvecVectorIndex::clear_tenant_external delete: " +
                                      del.error().message());
-        removed += pks.size();
+        const auto& statuses = del.value();
+        for (std::size_t i = 0; i < pks.size(); ++i) {
+            if (i < statuses.size() && statuses[i].ok()) {
+                ++removed;
+            } else {
+                failed_keys.insert(pks[i]);
+            }
+        }
     }
     return removed;
 }

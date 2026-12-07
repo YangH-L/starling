@@ -326,5 +326,54 @@ TEST(KnowledgeFrontierVisible, GroupPrefixedMembersRejectedAndColonIdentityNoCol
                           "  AND fact_kind='explicit_told' AND statement_id='s-leg-1'"),
               "1");
     EXPECT_EQ(scalar_text("SELECT asserted_at FROM cognizer_frontier_facts WHERE id='legacy-uuid-fact'"),
-              "2026-06-10T00:00:00Z");
+              "2026-06-01T00:00:00Z");
+}
+
+TEST(KnowledgeFrontierVisible, RepeatingEarlierToldOrAccessiblePreservesJune1Visibility) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    auto& conn = adapter->connection();
+    KnowledgeFrontier frontier(*adapter);
+
+    conn.exec(
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-p210-told','default','user_provided','store','standard','public',"
+        "'src-t','facade','1','1',0,'[]',1,'ht','keep','2026-06-01T00:00:00Z'),"
+        "('eng-p210-acc','default','user_provided','store','standard','public',"
+        "'src-a','facade','1','1',0,'[]',1,'ha','keep','2026-06-01T00:00:00Z'),"
+        "('eng-p210-leg','default','user_provided','store','standard','public',"
+        "'src-l','facade','1','1',0,'[]',1,'hl','keep','2026-06-01T00:00:00Z');"
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+        "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+        "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+        "('s-p210','default','alice','first_person','cognizer','bob','likes','str','tea','hp210','v1','believes','pos',0.9,"
+        "'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[{\"engram_ref\":\"eng-p210-told\"}]',"
+        "'[\"alice\",\"bob\"]',1,'consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+        "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) VALUES"
+        "('default','bob','eng-p210-acc','2026-06-01T00:00:00Z'),"
+        "('default','bob','eng-p210-leg','2026-06-01T00:00:00Z');"
+        "INSERT INTO cognizer_frontier_facts(id,tenant_id,cognizer_id,statement_id,source_engram_id,"
+        "fact_kind,asserted_at,metadata_json) VALUES"
+        "('legacy-acc-id','default','bob',NULL,'eng-p210-leg','accessible_source','2026-06-01T00:00:00Z','{}');");
+
+    frontier.record_explicit_told("default", {"bob"}, "s-p210", "eng-p210-told", "2026-06-01T00:00:00Z", conn);
+    frontier.record_accessible_source("default", "bob", "slack", "eng-p210-acc", "2026-06-01T00:00:00Z", conn);
+
+    auto v_before = frontier.visible_engrams_at("default", "bob", "2026-06-03T00:00:00Z");
+    EXPECT_TRUE(v_before.contains("eng-p210-told"));
+    EXPECT_TRUE(v_before.contains("eng-p210-acc"));
+    EXPECT_TRUE(v_before.contains("eng-p210-leg"));
+
+    // Repeat both explicit_told and accessible_source on June 5: June 1 visibility must NOT regress!
+    frontier.record_explicit_told("default", {"bob"}, "s-p210", "eng-p210-told", "2026-06-05T00:00:00Z", conn);
+    frontier.record_accessible_source("default", "bob", "slack", "eng-p210-acc", "2026-06-05T00:00:00Z", conn);
+    frontier.record_accessible_source("default", "bob", "slack", "eng-p210-leg", "2026-06-05T00:00:00Z", conn);
+
+    auto v_after = frontier.visible_engrams_at("default", "bob", "2026-06-03T00:00:00Z");
+    EXPECT_TRUE(v_after.contains("eng-p210-told"));
+    EXPECT_TRUE(v_after.contains("eng-p210-acc"));
+    EXPECT_TRUE(v_after.contains("eng-p210-leg"));
 }

@@ -1459,4 +1459,109 @@ TEST(RetrievalPlanner, ZvecMaxWantRefillAndGroundPerceivedByOwnerGuard) {
     EXPECT_EQ(ground_detail, "common=0 todo=1 conflict=0");
 }
 
+TEST(RetrievalPlanner, ExternalOnlyVectorIndexRefillsWithEmptySqlVectorTables) {
+    class ExternalOnlyTestIndex final : public vector::VectorIndex {
+    public:
+        struct Entry {
+            std::string stmt_id;
+            std::string tenant_id;
+            std::vector<float> vec;
+        };
+        void insert(persistence::Connection&, std::string_view stmt_id,
+                    std::string_view tenant_id, const std::vector<float>& vec) override {
+            entries_.push_back({std::string(stmt_id), std::string(tenant_id), vec});
+        }
+        std::vector<vector::ScoredId> search_topk(persistence::Connection& conn,
+                                                  const std::vector<float>& query, int k,
+                                                  const vector::SearchScope& scope) override {
+            if (k <= 0) return {};
+            const std::string sql =
+                "SELECT 1 FROM statements s WHERE s.id = :sid AND s.tenant_id = :scope_tenant" +
+                vector::search_scope_sql_where("s");
+            sqlite3_stmt* raw = nullptr;
+            EXPECT_EQ(sqlite3_prepare_v2(conn.raw(), sql.c_str(), -1, &raw, nullptr), SQLITE_OK);
+            persistence::StmtHandle h(raw);
+            std::vector<vector::ScoredId> out;
+            for (const auto& entry : entries_) {
+                if (entry.tenant_id != scope.tenant_id) continue;
+                sqlite3_reset(h.get());
+                sqlite3_clear_bindings(h.get());
+                const int sidx = sqlite3_bind_parameter_index(h.get(), ":sid");
+                const int tidx = sqlite3_bind_parameter_index(h.get(), ":scope_tenant");
+                persistence::detail::bind_sv(h.get(), sidx, entry.stmt_id);
+                persistence::detail::bind_sv(h.get(), tidx, scope.tenant_id);
+                vector::bind_search_scope_where(h.get(), scope);
+                if (sqlite3_step(h.get()) == SQLITE_ROW) {
+                    out.push_back({entry.stmt_id, vector::cosine(query, entry.vec)});
+                }
+            }
+            std::sort(out.begin(), out.end(),
+                      [](const vector::ScoredId& a, const vector::ScoredId& b) { return a.score > b.score; });
+            if (static_cast<int>(out.size()) > k) out.resize(static_cast<std::size_t>(k));
+            return out;
+        }
+        void remove(persistence::Connection&, std::string_view, std::string_view) override {}
+
+    private:
+        std::vector<Entry> entries_;
+    };
+
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    embedding::StubEmbeddingAdapter emb{8};
+    ExternalOnlyTestIndex ext_idx;
+    SemanticRetriever sem(*adapter, emb, ext_idx);
+    RetrievalPlanner planner(*adapter, sem);
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    conn.exec(
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-ext','default','user_provided','store','standard','public','ext','facade','1','1',0,'[]',1,'hext','keep','2026-06-01T00:00:00Z');");
+    frontier.record_presence_from_statement("default", {"alice"}, "eng-ext", "2026-06-01T00:00:00Z", conn);
+
+    const auto qv = emb.embed("ext_probe").vector;
+    for (int i = 0; i < 25; ++i) {
+        const std::string id = "s-ext-bad-" + std::to_string(i);
+        insert_statement(conn, id.c_str(), "alice", "NoMatchSub", "prefers", "ext_probe",
+                         "consolidated", 0.5, "2026-06-05T00:00:00Z", R"(["alice"])");
+        conn.exec(("UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-ext\"}]', "
+                   "semantic_claim_json='{\"broken\":true}' WHERE id='" + id + "'").c_str());
+        ext_idx.insert(conn, id, "default", qv);
+    }
+    insert_statement(conn, "s-ext-good", "alice", "Pier", "likes", "ext_probe",
+                     "consolidated", 0.8, "2026-06-01T00:00:00Z", R"(["alice"])");
+    conn.exec("UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-ext\"}]' WHERE id='s-ext-good'");
+    auto lower_vec = qv;
+    lower_vec[0] += 0.2f;
+    ext_idx.insert(conn, "s-ext-good", "default", lower_vec);
+
+    auto count_sql = [&](const char* sql) {
+        sqlite3_stmt* s = nullptr;
+        EXPECT_EQ(sqlite3_prepare_v2(conn.raw(), sql, -1, &s, nullptr), SQLITE_OK);
+        persistence::StmtHandle sh(s);
+        EXPECT_EQ(sqlite3_step(s), SQLITE_ROW);
+        return sqlite3_column_int(s, 0);
+    };
+    ASSERT_EQ(count_sql("SELECT COUNT(*) FROM statement_vectors"), 0);
+    ASSERT_EQ(count_sql("SELECT COUNT(*) FROM zvec_vectors"), 0);
+
+    PlannerQuery q;
+    q.tenant_id = "default";
+    q.querier = "alice";
+    q.perspective = "alice";
+    q.intent = QueryIntent::FACT_LOOKUP;
+    q.subject_id = "NoMatchSub";
+    q.predicate = "prefers";
+    q.text = "ext_probe";
+    q.as_of_iso8601 = kNow;
+    q.k = 1;
+    q.trace_id = "tr-ext";
+    q.query_id = "qy-ext";
+    const auto res = planner.run(q);
+    ASSERT_FALSE(res.abstained);
+    ASSERT_EQ(res.entries.size(), 1u);
+    EXPECT_EQ(res.entries[0].row.id, "s-ext-good");
+}
+
 }  // namespace starling::retrieval

@@ -4319,5 +4319,118 @@ TEST(WorldStats, StatErrorFailsLoudWithSnapshotFailedInsteadOfReturningZeroes) {
               "snapshot_failed");
 }
 
+TEST(WorldStoreDigest, LegacyV40V41AndV42SnapshotsRollbackWithoutFalseCorruption) {
+    // 1. v40 baseline (156face5) snapshot with source_unit_meta rows had a 3-key digest.
+    {
+        const TempDir tmp;
+        auto reg = registry_with_world(tmp, "sim-1");
+        const auto world = reg.get("sim-1");
+        seed_world_db(world.db_path, "sim-1", 1);
+        insert_statement(world.db_path, "sim-1", "st-v40");
+        // Compute the exact 3-key baseline digest before inserting source_unit_meta.
+        const std::string v40_three_key_digest = library_digest(world.db_path, "sim-1");
+        exec_sql_unmigrated(
+            world.db_path,
+            "INSERT INTO engrams(id,tenant_id,content_hash,source_kind,ingest_policy,"
+            "ingest_mode,privacy_class,retention_mode,payload_inline,created_at) VALUES"
+            "('eng-v40','sim-1','ch-v40','user_input','store','whole_record','internal','audit_retain',"
+            "X'7b7d','2026-01-01T00:00:00Z');"
+            "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+            "audience_json,turn_index,observed_at,provenance,content_id) VALUES"
+            "('sim-1','eng-v40','c0','alice','s0','[\"alice\"]',0,'2026-01-01T00:00:00Z','source_time','');"
+            "DELETE FROM schema_migrations WHERE version >= 41;");
+        const auto snap = take_snapshot(reg, "sim-1", SnapshotOptions{});
+        ASSERT_NE(snap.digest, v40_three_key_digest);
+        set_snapshot_column(reg, "sim-1", snap.id, "digest", v40_three_key_digest);
+
+        const auto restored = rollback_world(reg, "sim-1", snap.id, RollbackOptions{});
+        EXPECT_EQ(restored.digest, library_digest(world.db_path, "sim-1"));
+
+        // Tampering statements MUST still fail restore_digest_mismatch.
+        exec_sql_unmigrated(snap.path, "UPDATE statements SET object_value='tampered' WHERE id='st-v40'");
+        EXPECT_EQ(code_of([&] { (void)rollback_world(reg, "sim-1", snap.id, RollbackOptions{}); }),
+                  "restore_digest_mismatch");
+    }
+
+    // 2. v41 snapshot with empty source_unit_meta.content_id and payload allowing canonical backfill.
+    {
+        const TempDir tmp;
+        auto reg = registry_with_world(tmp, "sim-1");
+        const auto world = reg.get("sim-1");
+        seed_world_db(world.db_path, "sim-1", 1);
+        insert_statement(world.db_path, "sim-1", "st-v41");
+        exec_sql_unmigrated(
+            world.db_path,
+            "INSERT INTO engrams(id,tenant_id,content_hash,source_kind,ingest_policy,"
+            "ingest_mode,privacy_class,retention_mode,payload_inline,created_at) VALUES"
+            "('eng-v41','sim-1','ch-v41','user_input','store','whole_record','internal','audit_retain',"
+            "CAST('@starling/source-turn-v3 "
+            "{\"speaker\":\"alice\",\"text\":\"hi\",\"audience\":[\"alice\"],\"session_id\":\"s1\","
+            "\"turn_index\":0,\"provenance\":\"source_time\",\"turn_id\":null,"
+            "\"observed_at\":\"2026-01-01T00:00:00Z\"}' AS BLOB),'2026-01-01T00:00:00Z');"
+            "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+            "audience_json,turn_index,observed_at,provenance,content_id) VALUES"
+            "('sim-1','eng-v41','c0','alice','s1','[\"alice\"]',0,'2026-01-01T00:00:00Z','source_time','');"
+            "DELETE FROM schema_migrations WHERE version >= 42;");
+        const auto snap = take_snapshot(reg, "sim-1", SnapshotOptions{});
+        // Capture what v41 would have recorded when content_id stayed empty by comparing against
+        // a clone of the clean snapshot whose engram payload cannot backfill (forcing computed_cid == "").
+        const fs::path probe_copy = tmp.path() / "v41_raw_probe.db";
+        fs::copy_file(snap.path, probe_copy);
+        exec_sql_unmigrated(probe_copy, "UPDATE engrams SET payload_inline=NULL WHERE id='eng-v41'");
+        const std::string v41_raw_digest = library_digest(probe_copy, "sim-1");
+
+        ASSERT_NE(snap.digest, v41_raw_digest);
+        set_snapshot_column(reg, "sim-1", snap.id, "digest", v41_raw_digest);
+        const auto restored = rollback_world(reg, "sim-1", snap.id, RollbackOptions{});
+        EXPECT_EQ(restored.digest, library_digest(world.db_path, "sim-1"));
+
+        // On v44 (latest), a legacy v41 digest MUST NOT be accepted.
+        exec_sql_unmigrated(
+            snap.path,
+            "INSERT OR REPLACE INTO schema_migrations(version,name,checksum,applied_at) "
+            "VALUES(44,'0044_m5_grounding_acts_timeout.sql','dummy','2026-01-01T00:00:00Z');");
+        EXPECT_EQ(code_of([&] { (void)rollback_world(reg, "sim-1", snap.id, RollbackOptions{}); }),
+                  "restore_digest_mismatch");
+    }
+
+    // 3. Round 3 (9c701693) v42 snapshot (without holder_read_cutoffs in digest) rolls back cleanly,
+    //    and Round 4 (03ae4d6, checksum 753aa066...) rejects tampered digests while honoring canonical.
+    {
+        const TempDir tmp;
+        auto reg = registry_with_world(tmp, "sim-1");
+        const auto world = reg.get("sim-1");
+        seed_world_db(world.db_path, "sim-1", 1);
+        insert_statement(world.db_path, "sim-1", "st-r3");
+        exec_sql_unmigrated(
+            world.db_path,
+            "INSERT INTO engrams(id,tenant_id,content_hash,source_kind,ingest_policy,"
+            "ingest_mode,privacy_class,retention_mode,payload_inline,created_at) VALUES"
+            "('eng-r3','sim-1','ch-r3','user_input','store','whole_record','internal','audit_retain',"
+            "X'7b7d','2026-01-01T00:00:00Z');"
+            "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+            "audience_json,turn_index,observed_at,provenance,content_id) VALUES"
+            "('sim-1','eng-r3','c0','alice','s3','[\"alice\"]',0,'2026-01-01T00:00:00Z','source_time','cid-r3');"
+            "DELETE FROM schema_migrations WHERE version >= 43;");
+        // Capture Round 3 (9c701693) digest before holder_read_cutoffs existed in the digest.
+        const std::string r3_no_cutoff_digest = library_digest(world.db_path, "sim-1");
+        exec_sql_unmigrated(
+            world.db_path,
+            "INSERT INTO holder_read_cutoffs(tenant_id,holder_id,cutoff_ts) VALUES"
+            "('sim-1','alice','2026-06-01T00:00:00Z');");
+        const auto snap = take_snapshot(reg, "sim-1", SnapshotOptions{});
+        ASSERT_NE(snap.digest, r3_no_cutoff_digest);
+        set_snapshot_column(reg, "sim-1", snap.id, "digest", r3_no_cutoff_digest);
+
+        const auto ok = rollback_world(reg, "sim-1", snap.id, RollbackOptions{});
+        EXPECT_EQ(ok.digest, library_digest(world.db_path, "sim-1"));
+
+        // Tampering any statement MUST fail restore_digest_mismatch.
+        exec_sql_unmigrated(snap.path, "UPDATE statements SET object_value='tampered' WHERE id='st-r3'");
+        EXPECT_EQ(code_of([&] { (void)rollback_world(reg, "sim-1", snap.id, RollbackOptions{}); }),
+                  "restore_digest_mismatch");
+    }
+}
+
 }  // namespace
 }  // namespace starling::governance

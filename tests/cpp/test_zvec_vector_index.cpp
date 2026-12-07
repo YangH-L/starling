@@ -12,6 +12,7 @@
 #include <sqlite3.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -499,6 +500,84 @@ TEST(ZvecVectorIndex, ExternalOnlyVectorsFoundBeyondCapAndClearedByClearTenant) 
     seed_stmt(conn, "ext-only-hit", "alice", "consolidated");
     zvp->set_max_fetch_k_for_test(64);
     EXPECT_TRUE(zvp->search_topk(conn, exact, 2, scope).empty());
+
+    zvp.reset();
+    std::filesystem::remove_all(coll);
+}
+
+TEST(ZvecVectorIndex, NormalAndFallbackReturnCosineSimilarityAndSuppressExternalTombstones) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    const std::string coll = temp_coll("cosine_sim_tomb");
+    std::filesystem::remove_all(coll);
+    auto zvp = std::make_unique<ZvecVectorIndex>(coll, 4);
+
+    const std::vector<float> q{1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> mid{0.8f, 0.6f, 0.0f, 0.0f};
+    const std::vector<float> orth{0.0f, 1.0f, 0.0f, 0.0f};
+
+    // 1. P2 #13: Normal search returns cosine similarity (~1.0 exact, ~0.0 orthogonal), NOT cosine distance.
+    seed_stmt(conn, "norm-exact", "alice", "consolidated");
+    seed_stmt(conn, "norm-orth", "alice", "consolidated");
+    seed_stmt(conn, "tomb-ext", "alice", "consolidated");
+    zvp->insert(conn, "norm-exact", "default", q);
+    zvp->insert(conn, "norm-orth", "default", orth);
+    zvp->insert(conn, "tomb-ext", "default", q);
+
+    // P2 #14: SQL tombstone in zvec_vectors suppresses external zvec hit in NORMAL search_topk.
+    ASSERT_EQ(sqlite3_exec(
+        conn.raw(),
+        "UPDATE zvec_vectors SET deleted=1 WHERE tenant_id='default' AND stmt_id='tomb-ext'",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    SearchScope scope;
+    scope.tenant_id = "default";
+    scope.holder_id = "alice";
+    scope.visible_only = true;
+    const auto norm_hits = zvp->search_topk(conn, q, 10, scope);
+    ASSERT_EQ(norm_hits.size(), 2u);
+    EXPECT_EQ(norm_hits[0].stmt_id, "norm-exact");
+    EXPECT_GT(norm_hits[0].score, 0.99);
+    EXPECT_EQ(norm_hits[1].stmt_id, "norm-orth");
+    EXPECT_LT(std::abs(norm_hits[1].score), 0.01);
+
+    // 2. P2 #13: Fallback merge converts external zvec cosine distance to similarity before sorting
+    //    together with SQL statement_vectors cosine scores (1.0 ext > 0.8 sql > 0.0 ext).
+    zvp->set_max_fetch_k_for_test(4);
+    for (int i = 0; i < 6; ++i) {
+        const std::string id = "tom-sim-" + std::to_string(i);
+        seed_stmt(conn, id.c_str(), "bob", "consolidated");
+        ASSERT_EQ(sqlite3_exec(conn.raw(),
+            ("UPDATE statements SET provenance='tom_inferred', object_kind='statement' "
+             "WHERE id='" + id + "'").c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+        zvp->insert(conn, id, "default", q);
+    }
+    SqliteBlobVectorIndex blob_idx;
+    seed_stmt(conn, "sql-mid", "bob", "consolidated");
+    blob_idx.insert(conn, "sql-mid", "default", mid);
+
+    seed_stmt(conn, "ext-best", "bob", "consolidated");
+    zvp->insert(conn, "ext-best", "default", q);
+    seed_stmt(conn, "ext-worst", "bob", "consolidated");
+    zvp->insert(conn, "ext-worst", "default", orth);
+    ASSERT_EQ(sqlite3_exec(conn.raw(),
+        "DELETE FROM zvec_vectors WHERE tenant_id='default' AND stmt_id IN ('ext-best','ext-worst')",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    SearchScope bob_scope;
+    bob_scope.tenant_id = "default";
+    bob_scope.holder_id = "bob";
+    bob_scope.visible_only = true;
+    bob_scope.exclude_tom_inferred = true;
+    bob_scope.exclude_statement_objects = true;
+    const auto fb_hits = zvp->search_topk(conn, q, 3, bob_scope);
+    ASSERT_EQ(fb_hits.size(), 3u);
+    EXPECT_EQ(fb_hits[0].stmt_id, "ext-best");
+    EXPECT_GT(fb_hits[0].score, 0.99);
+    EXPECT_EQ(fb_hits[1].stmt_id, "sql-mid");
+    EXPECT_NEAR(fb_hits[1].score, 0.8, 0.01);
+    EXPECT_EQ(fb_hits[2].stmt_id, "ext-worst");
+    EXPECT_LT(std::abs(fb_hits[2].score), 0.01);
 
     zvp.reset();
     std::filesystem::remove_all(coll);

@@ -280,7 +280,8 @@ StatementNorm read_one_statement_row(sqlite3_stmt* raw, EngramRefs& refs) {
 std::vector<StatementNorm> read_statements(persistence::Connection& conn,
                                            std::string_view tenant,
                                            EngramRefs& refs,
-                                           const std::optional<std::vector<std::string>>& ids) {
+                                           const std::optional<std::vector<std::string>>& ids,
+                                           bool normalize_statement_objects = true) {
     std::vector<StatementNorm> out;
     // SELECT * 的结果列名就是 PRAGMA table_info 的列名(表声明的那些列,声明顺序),
     // 所以新加的列自动进摘要,无需在这里登记。
@@ -350,7 +351,8 @@ std::vector<StatementNorm> read_statements(persistence::Connection& conn,
             return std::string(kMissingRef);
         }
         auto& content = it->second.content;
-        if (content.value("object_kind", std::string()) == "statement" &&
+        if (normalize_statement_objects &&
+            content.value("object_kind", std::string()) == "statement" &&
             content.contains("object_value") && content["object_value"].is_string()) {
             const std::string target_id = content["object_value"].get<std::string>();
             const std::string mapped_cid = resolve(target_id);
@@ -477,9 +479,18 @@ enum class LeftBrainSort : std::uint8_t {
     kHolderCutoff,
 };
 
+enum class DigestMode : std::uint8_t {
+    kCanonical,
+    kLegacyV40ThreeKey,
+    kLegacyV41RawContentId,
+    kLegacyV42WithCutoffsRawContentId,
+    kLegacyV42OmitContentId,
+};
+
 Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant,
                           std::string_view table, const char* sql,
-                          LeftBrainSort sort_mode, EngramRefs& refs) {
+                          LeftBrainSort sort_mode, EngramRefs& refs,
+                          DigestMode mode = DigestMode::kCanonical) {
     SortedRows rows;
     if (!table_exists(conn.raw(), table)) {
         return finish(rows);
@@ -559,6 +570,10 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
                  value.get_ref<const std::string&>() == "authoritative")) {
                 continue;
             }
+            if (mode == DigestMode::kLegacyV42OmitContentId &&
+                table == "source_unit_meta" && name == "content_id") {
+                continue;
+            }
             if ((name == "engram_ref" || name == "engram_id") && value.is_string()) {
                 engram_ref_hash = refs.ref_for(value.get_ref<const std::string&>());
                 value = engram_ref_hash;
@@ -568,7 +583,8 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
             }
             set_field(entry, std::string(name), std::move(value));
         }
-        if (table == "source_unit_meta" && stored_content_id.empty()) {
+        if (mode == DigestMode::kCanonical &&
+            table == "source_unit_meta" && stored_content_id.empty()) {
             std::string computed_cid;
             if (!raw_engram_ref.empty() && !clause_id.empty()) {
                 auto cache_it = clause_text_cache.find(raw_engram_ref);
@@ -648,13 +664,14 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
     return finish(rows);
 }
 
-}  // namespace
-
-std::string digest(persistence::Connection& conn, std::string_view tenant) {
+std::string digest_with_mode(persistence::Connection& conn,
+                             std::string_view tenant,
+                             DigestMode mode) {
     EngramRefs refs(conn, tenant);
 
     // ① 语句行:先全部算出内容 id,引用列才有东西可指。
-    auto statements = read_statements(conn, tenant, refs, std::nullopt);
+    const bool normalize_stmt_objects = (mode != DigestMode::kLegacyV40ThreeKey);
+    auto statements = read_statements(conn, tenant, refs, std::nullopt, normalize_stmt_objects);
     std::map<std::string, std::string> content_by_id;
     for (const auto& row : statements) {
         content_by_id.emplace(row.id, row.content_id);
@@ -757,9 +774,18 @@ std::string digest(persistence::Connection& conn, std::string_view tenant) {
 
     // ⑤ 兼容门控: 仅当 shared_source_events、source_unit_meta 与 holder_read_cutoffs 均为空时
     // 维持 3 键格式, 保证全部 per_holder / 历史世界摘要逐字节零变化(不以 cognizer_presence_log 门控)。
+    if (mode == DigestMode::kLegacyV40ThreeKey) {
+        const Json library = {
+            {"events", finish(event_rows)},
+            {"statements", finish(statement_rows)},
+            {"statement_vectors", finish(vector_rows)},
+        };
+        return crypto::sha256_hex(library.dump());
+    }
+    const bool include_cutoffs = (mode != DigestMode::kLegacyV41RawContentId);
     const bool has_shared_events = has_tenant_rows(conn, "shared_source_events", tenant);
     const bool has_source_units = has_tenant_rows(conn, "source_unit_meta", tenant);
-    const bool has_cutoffs = has_tenant_rows(conn, "holder_read_cutoffs", tenant);
+    const bool has_cutoffs = include_cutoffs && has_tenant_rows(conn, "holder_read_cutoffs", tenant);
     if (!has_shared_events && !has_source_units && !has_cutoffs) {
         const Json library = {
             {"events", finish(event_rows)},
@@ -774,7 +800,7 @@ std::string digest(persistence::Connection& conn, std::string_view tenant) {
         {"shared_source_events",
          read_left_brain_rows(conn, tenant, "shared_source_events",
                               "SELECT * FROM shared_source_events WHERE tenant_id=?1",
-                              LeftBrainSort::kEventKey, refs)},
+                              LeftBrainSort::kEventKey, refs, mode)},
         {"source_presence",
          table_exists(conn.raw(), "source_unit_meta")
              ? read_left_brain_rows(
@@ -783,16 +809,16 @@ std::string digest(persistence::Connection& conn, std::string_view tenant) {
                    "WHERE tenant_id=?1 "
                    "AND engram_id IN (SELECT DISTINCT engram_ref FROM source_unit_meta "
                    "WHERE tenant_id=?1)",
-                   LeftBrainSort::kPresence, refs)
+                   LeftBrainSort::kPresence, refs, mode)
              : Json::array()},
         {"source_units",
          read_left_brain_rows(conn, tenant, "source_unit_meta",
                               "SELECT * FROM source_unit_meta WHERE tenant_id=?1",
-                              LeftBrainSort::kEngramClause, refs)},
+                              LeftBrainSort::kEngramClause, refs, mode)},
         {"source_vectors",
          read_left_brain_rows(conn, tenant, "source_unit_vectors",
                               "SELECT * FROM source_unit_vectors WHERE tenant_id=?1",
-                              LeftBrainSort::kEngramClause, refs)},
+                              LeftBrainSort::kEngramClause, refs, mode)},
         {"statements", finish(statement_rows)},
         {"statement_vectors", finish(vector_rows)},
     };
@@ -800,9 +826,60 @@ std::string digest(persistence::Connection& conn, std::string_view tenant) {
         set_field(library, "holder_read_cutoffs",
                   read_left_brain_rows(conn, tenant, "holder_read_cutoffs",
                                        "SELECT * FROM holder_read_cutoffs WHERE tenant_id=?1",
-                                       LeftBrainSort::kHolderCutoff, refs));
+                                       LeftBrainSort::kHolderCutoff, refs, mode));
     }
     return crypto::sha256_hex(library.dump());
+}
+
+}  // namespace
+
+std::string digest(persistence::Connection& conn, std::string_view tenant) {
+    return digest_with_mode(conn, tenant, DigestMode::kCanonical);
+}
+
+bool matches_compatible_legacy_digest(persistence::Connection& conn,
+                                      std::string_view tenant,
+                                      std::string_view expected_digest) {
+    if (expected_digest.empty() || !table_exists(conn.raw(), "schema_migrations")) {
+        return false;
+    }
+    int max_version = 0;
+    {
+        persistence::Stmt q(conn.raw(), "SELECT COALESCE(MAX(version), 0) FROM schema_migrations");
+        if (q.step_row()) {
+            max_version = sqlite3_column_int(q.raw(), 0);
+        }
+    }
+    if (max_version >= 43) {
+        return false;
+    }
+    if (max_version <= 40) {
+        return digest_with_mode(conn, tenant, DigestMode::kLegacyV40ThreeKey) == expected_digest;
+    }
+    if (max_version == 41) {
+        return digest_with_mode(conn, tenant, DigestMode::kLegacyV41RawContentId) == expected_digest;
+    }
+    // max_version == 42
+    std::string v42_checksum;
+    {
+        persistence::Stmt q(
+            conn.raw(),
+            "SELECT COALESCE(checksum, '') FROM schema_migrations WHERE version=42 LIMIT 1");
+        if (q.step_row()) {
+            v42_checksum = column_text(q.raw(), 0);
+        }
+    }
+    constexpr std::string_view kRound4V42Checksum =
+        "753aa066328c309a3179eae4e8dcfe47cb4883e05d15533e2008612e6c34de4b";
+    if (v42_checksum == kRound4V42Checksum &&
+        digest_with_mode(conn, tenant, DigestMode::kLegacyV42OmitContentId) == expected_digest) {
+        return true;
+    }
+    if (digest_with_mode(conn, tenant, DigestMode::kLegacyV41RawContentId) == expected_digest) {
+        return true;
+    }
+    return digest_with_mode(conn, tenant, DigestMode::kLegacyV42WithCutoffsRawContentId) ==
+           expected_digest;
 }
 
 std::map<std::string, std::string> content_ids(persistence::Connection& conn,

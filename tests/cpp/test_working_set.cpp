@@ -13,6 +13,7 @@
 #include "starling/persistence/stmt.hpp"
 #include "starling/prospective/commitment_engine.hpp"
 #include "starling/schema/common_ground_scope.hpp"
+#include "starling/tom/common_ground_writer.hpp"
 #include "starling/vector/vector_index.hpp"
 
 #include <gtest/gtest.h>
@@ -627,6 +628,61 @@ TEST(WorkingSet, NonStrictFiltersMaterializedCgAndStrictIgnoresFutureRepairAndMi
     const std::string live_rendered = build_working_set(*adapter, retriever, live_p).render();
     EXPECT_NE(live_rendered.find("DUE:"), std::string::npos) << live_rendered;
     EXPECT_NE(live_rendered.find("live_legacy_task"), std::string::npos) << live_rendered;
+
+    // P2 #11: Omitting as_of still excludes expired (valid_to < now) and future (valid_from > now)
+    // commitments in BOTH strict and non-strict working sets, while keeping valid DUE reminders!
+    conn.exec(
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "valid_from,valid_to,salience,affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,"
+        "audience_authoritative,consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+        "('c-ws-exp-live','default','bob','first_person','cognizer','bob','promises','str','expired_live_task',"
+        "'h-cexp','v1','COMMITS','pos',0.9,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z','2026-06-02T00:00:00Z',"
+        "0.8,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[]','[\"bob\"]',1,'consolidated','approved',0,"
+        "'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('c-ws-fut-live','default','bob','first_person','cognizer','bob','promises','str','future_live_task',"
+        "'h-cfut','v1','COMMITS','pos',0.9,'2026-06-01T00:00:00Z','2099-01-01T00:00:00Z',NULL,"
+        "0.8,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[]','[\"bob\"]',1,'consolidated','approved',0,"
+        "'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');");
+    ce.create_from_statement(conn, "c-ws-exp-live", "default", "2026-06-03T00:00:00Z", "2026-06-01T00:00:00Z");
+    ce.create_from_statement(conn, "c-ws-fut-live", "default", "2099-02-01T00:00:00Z", "2026-06-01T00:00:00Z");
+    for (bool strict : {false, true}) {
+        WorkingSetParams lp = live_p;
+        lp.strict_holder_scope = strict;
+        const std::string out_live = build_working_set(*adapter, retriever, lp).render();
+        EXPECT_NE(out_live.find("DUE: bob promises live_legacy_task"), std::string::npos) << out_live;
+        EXPECT_EQ(out_live.find("expired_live_task"), std::string::npos) << out_live;
+        EXPECT_EQ(out_live.find("future_live_task"), std::string::npos) << out_live;
+    }
+
+    // P1 #4: Non-strict working_set with day-4 assert, day-5 ack + rebuild omits on day-2,
+    // and after day-6 withdrawal + rebuild STILL includes on day-5!
+    conn.exec(
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "salience,affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,"
+        "audience_authoritative,consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+        "('s-ws-hist-cg','default','alice','first_person','cognizer','port','opens','str','round6_hist_pier',"
+        "'h-hcg','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.8,'{}',0.0,"
+        "'2026-06-01T00:00:00Z','user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,"
+        "'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');");
+    tom::CommonGroundWriter cgw(*adapter);
+    const std::string hist_cg_id = cgw.assert_(
+        conn, "default", "s-ws-hist-cg", {"alice", "bob"}, "2026-06-04T00:00:00Z");
+    cgw.acknowledge(conn, hist_cg_id, "bob", "2026-06-05T00:00:00Z");
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+
+    non_strict_p.as_of = "2026-06-02T00:00:00Z";
+    EXPECT_EQ(build_working_set(*adapter, retriever, non_strict_p).render().find("round6_hist_pier"),
+              std::string::npos);
+
+    cgw.withdraw(conn, hist_cg_id, "alice", "2026-06-06T00:00:00Z");
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-06T00:00:00Z");
+    non_strict_p.as_of = "2026-06-05T12:00:00Z";
+    EXPECT_NE(build_working_set(*adapter, retriever, non_strict_p).render().find("round6_hist_pier"),
+              std::string::npos);
 }
 
 }  // namespace starling::hippocampus

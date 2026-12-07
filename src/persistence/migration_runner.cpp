@@ -10,9 +10,11 @@
 #include "starling/retrieval/source_retriever.hpp"
 
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
@@ -701,26 +703,80 @@ void reconcile_legacy_perception_positions(sqlite3* db) {
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(
                 db,
-                "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(position), 0), "
-                "       COALESCE(SUM(rowid * (position + 1)), 0), "
-                "       COALESCE(SUM(((rowid % 1000003) * 131) * (position + 1)), 0) "
-                "FROM perception_state",
+                "SELECT rowid, tenant_id, cognizer_id, source_event_id, observed_at, position "
+                "FROM perception_state ORDER BY rowid ASC",
                 -1, &raw, nullptr) != SQLITE_OK) {
             return {0, {}};
         }
         StmtHandle h(raw);
-        if (!step_row_or_throw(h.get(), "reconcile_legacy_perception_positions: sig step")) {
+
+        EVP_MD_CTX* const raw_ctx = EVP_MD_CTX_new();
+        if (raw_ctx == nullptr) {
+            throw std::runtime_error(
+                "reconcile_legacy_perception_positions: EVP_MD_CTX_new failed");
+        }
+        struct CtxGuard {
+            EVP_MD_CTX* ctx;
+            ~CtxGuard() { EVP_MD_CTX_free(ctx); }
+        } guard{raw_ctx};
+        if (EVP_DigestInit_ex(guard.ctx, EVP_sha256(), nullptr) != 1) {
+            throw std::runtime_error(
+                "reconcile_legacy_perception_positions: EVP_DigestInit_ex failed");
+        }
+
+        auto feed_bytes = [&](const void* ptr, std::size_t n) {
+            if (n > 0U && EVP_DigestUpdate(guard.ctx, ptr, n) != 1) {
+                throw std::runtime_error(
+                    "reconcile_legacy_perception_positions: EVP_DigestUpdate failed");
+            }
+        };
+        auto feed_u64 = [&](std::uint64_t val) {
+            unsigned char buf[8];
+            for (unsigned int i = 0; i < 8U; ++i) {
+                buf[i] = static_cast<unsigned char>((val >> (i * 8U)) & 0xFFU);
+            }
+            feed_bytes(buf, sizeof(buf));
+        };
+        auto feed_str = [&](std::string_view sv) {
+            feed_u64(static_cast<std::uint64_t>(sv.size()));
+            feed_bytes(sv.data(), sv.size());
+        };
+
+        sqlite3_int64 cnt = 0;
+        while (step_row_or_throw(h.get(), "reconcile_legacy_perception_positions: sig step")) {
+            const sqlite3_int64 rid = sqlite3_column_int64(h.get(), 0);
+            const std::string tid = column_text_exact(h.get(), 1);
+            const std::string cid = column_text_exact(h.get(), 2);
+            const std::string eid = column_text_exact(h.get(), 3);
+            const std::string obs = column_text_exact(h.get(), 4);
+            const sqlite3_int64 pos = sqlite3_column_int64(h.get(), 5);
+            feed_u64(static_cast<std::uint64_t>(rid));
+            feed_str(tid);
+            feed_str(cid);
+            feed_str(eid);
+            feed_str(obs);
+            feed_u64(static_cast<std::uint64_t>(pos));
+            ++cnt;
+        }
+        if (cnt == 0) {
             return {0, {}};
         }
-        const sqlite3_int64 cnt = sqlite3_column_int64(h.get(), 0);
-        const sqlite3_int64 max_rid = sqlite3_column_int64(h.get(), 1);
-        const sqlite3_int64 sum_pos = sqlite3_column_int64(h.get(), 2);
-        const sqlite3_int64 wsum1 = sqlite3_column_int64(h.get(), 3);
-        const sqlite3_int64 wsum2 = sqlite3_column_int64(h.get(), 4);
-        return {cnt,
-                std::to_string(cnt) + "|" + std::to_string(max_rid) + "|" +
-                    std::to_string(sum_pos) + "|" + std::to_string(wsum1) + "|" +
-                    std::to_string(wsum2)};
+
+        unsigned char digest[EVP_MAX_MD_SIZE];
+        unsigned int digest_len = 0;
+        if (EVP_DigestFinal_ex(guard.ctx, digest, &digest_len) != 1) {
+            throw std::runtime_error(
+                "reconcile_legacy_perception_positions: EVP_DigestFinal_ex failed");
+        }
+        constexpr char kHexDigits[] = "0123456789abcdef";
+        std::string hex;
+        hex.resize(static_cast<std::size_t>(digest_len) * 2U);
+        for (unsigned int i = 0; i < digest_len; ++i) {
+            const unsigned char byte = digest[i];
+            hex[static_cast<std::size_t>(i) * 2U] = kHexDigits[byte >> 4U];
+            hex[static_cast<std::size_t>(i) * 2U + 1U] = kHexDigits[byte & 0x0FU];
+        }
+        return {cnt, std::move(hex)};
     };
 
     constexpr std::string_view kPerceptionOrderMark = "reconcile_perception_positions_v2";
@@ -888,7 +944,11 @@ void MigrationRunner::migrate_to_latest() {
         if (rc == SQLITE_ROW) {
             const std::string recorded = column_text_exact(stmt, 0);
             sqlite3_finalize(stmt);
-            if (recorded != expected) {
+            constexpr std::string_view kLegacy0042ChecksumRound3 =
+                "753aa066328c309a3179eae4e8dcfe47cb4883e05d15533e2008612e6c34de4b";
+            const bool checksum_ok = (recorded == expected) ||
+                (mig.version == 42 && recorded == kLegacy0042ChecksumRound3);
+            if (!checksum_ok) {
                 throw MigrationDriftError(
                     "migration drift: version " + std::to_string(mig.version) +
                     " recorded=" + recorded + " expected=" + expected);
@@ -899,7 +959,22 @@ void MigrationRunner::migrate_to_latest() {
 
         exec_or_throw(db_, "BEGIN IMMEDIATE");
         try {
-            exec_or_throw(db_, mig.sql);
+            if (mig.version == 43) {
+                if (detail::table_exists(db_, "shared_source_events") &&
+                    !detail::column_exists(db_, "shared_source_events", "request_sha256")) {
+                    exec_or_throw(db_,
+                        "ALTER TABLE shared_source_events "
+                        "ADD COLUMN request_sha256 TEXT NOT NULL DEFAULT '';");
+                }
+                if (detail::table_exists(db_, "zvec_vectors") &&
+                    !detail::column_exists(db_, "zvec_vectors", "deleted")) {
+                    exec_or_throw(db_,
+                        "ALTER TABLE zvec_vectors "
+                        "ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;");
+                }
+            } else {
+                exec_or_throw(db_, mig.sql);
+            }
             sqlite3_stmt* ins = nullptr;
             sqlite3_prepare_v2(db_,
                 "INSERT INTO schema_migrations(version,name,applied_at,checksum) "
