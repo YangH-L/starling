@@ -1,3 +1,4 @@
+#include "starling/extractor/extractor.hpp"
 #include "starling/extractor/fake_llm_adapter.hpp"
 #include "starling/memory/memory_digest.hpp"
 #include "starling/memory/memory_events.hpp"
@@ -5,12 +6,17 @@
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/retrieval/source_retriever.hpp"
 #include "starling/tom/belief_tracker.hpp"
 #include "starling/tom/mentalizing.hpp"
+#include "starling/tom/second_order.hpp"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
+
+#include <algorithm>
+#include <cstdint>
 
 #include <memory>
 #include <set>
@@ -63,6 +69,29 @@ public:
         return {.raw_xml = "", .ok = false, .error = "forced failure"};
     }
 };
+
+class EpisodicChannelLLMAdapter final : public extractor::LLMAdapter {
+public:
+    extractor::LLMResponse extract(std::string_view prompt, std::string_view) override {
+        if (prompt.find("[episodic extractor") != std::string_view::npos) {
+            return {.raw_xml = R"JSON([{"actor":"alice","actor_kind":"cognizer","action":"placed","theme":"keys"}])JSON",
+                    .ok = true};
+        }
+        return {.raw_xml = "[]", .ok = true};
+    }
+};
+
+std::vector<std::string> query_strings(persistence::Connection& conn, const std::string& sql) {
+    std::vector<std::string> out;
+    persistence::Stmt st(conn.raw(), sql.c_str());
+    while (st.step_row()) {
+        const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(st.raw(), 0));
+        if (txt != nullptr) {
+            out.emplace_back(txt);
+        }
+    }
+    return out;
+}
 
 }  // namespace
 
@@ -251,6 +280,158 @@ TEST(SecondOrderMulti, EngramBoundStatementWithEmptyPerceivedByNeverFallsBackToS
     EXPECT_EQ(stats.second_order_written, 0);
     EXPECT_EQ(count_rows(
         conn, "SELECT COUNT(*) FROM statements WHERE holder_id='cog-self'"), 0);
+
+    // Sub-case: legacy "engram_id" key WITH a real seeded engrams row and perceived_by_json='[]'
+    // must hit the engram_exists guard and never fall back to kind='self'.
+    {
+        persistence::Stmt eng(
+            conn.raw(),
+            "INSERT INTO engrams(id,tenant_id,content_hash,source_kind,ingest_policy,"
+            "ingest_mode,privacy_class,retention_mode,created_at) "
+            "VALUES('eng-db','default','hash-eng-db','user_input','store','whole_record',"
+            "'internal','audit_retain','2026-06-12T09:00:00Z')");
+        eng.step_done();
+    }
+    {
+        persistence::Stmt ins(
+            conn.raw(),
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,"
+            "predicate,object_kind,object_value,canonical_object_hash,"
+            "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "salience,affect_json,activation,last_accessed,provenance,evidence_json,"
+            "perceived_by_json,consolidation_state,review_status,nesting_depth,"
+            "created_at,updated_at) VALUES("
+            "'eng-id-stmt','default','alice','FIRST_PERSON','entity','proj','status',"
+            "'str','secret2','h-eng-id-stmt','v1','believes','pos',0.8,"
+            "'2026-06-12T09:00:00Z',0.5,'{}',0.0,'2026-06-12T09:00:00Z',"
+            "'user_input','[{\"engram_id\":\"eng-db\"}]','[]',"
+            "'consolidated','approved',0,'2026-06-12T09:00:00Z','2026-06-12T09:00:00Z')");
+        ins.step_done();
+    }
+    {
+        persistence::Stmt ev(
+            conn.raw(),
+            "INSERT INTO bus_events(event_id,tenant_id,event_type,primary_id,"
+            "aggregate_id,outbox_sequence,idempotency_key,payload_json,created_at) "
+            "VALUES('ev-eng-2','default','statement.written','eng-id-stmt','eng-id-stmt',900002,"
+            "'ik-eng-2','{\"stmt_id\":\"eng-id-stmt\",\"engram_ref_id\":\"eng-db\"}',"
+            "'2026-06-12T09:00:00Z')");
+        ev.step_done();
+    }
+
+    const auto stats_db = belief_tracker::tick_one_batch(*adapter);
+    EXPECT_EQ(stats_db.events_processed, 1);
+    EXPECT_EQ(stats_db.second_order_written, 0);
+    EXPECT_EQ(count_rows(
+        conn, "SELECT COUNT(*) FROM statements WHERE holder_id='cog-self'"), 0);
+    {
+        const auto direct = second_order::maybe_persist_second_order(
+            conn, kTenant, "eng-id-stmt");
+        EXPECT_FALSE(direct.persisted);
+        EXPECT_EQ(direct.reason, "skip_empty_perceived_by");
+    }
+}
+
+TEST(SecondOrderMulti, SourceAudienceTriggersSymmetricSecondOrderWithoutSelfLeak) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    // Absent cognizer with kind='self' MUST NEVER receive statements from shared source turns.
+    insert_self_cognizer(conn, "dave");
+
+    const std::string turns_json = nlohmann::json::array({{
+        {"speaker", "alice"},
+        {"text", "the launch is on track"},
+        {"session_id", "scene-1"},
+        {"turn_index", 0},
+        {"audience", {"alice", "bob", "carol"}},
+        {"turn_id", nullptr},
+        {"observed_at", kEpoch},
+        {"provenance", "source_time"},
+    }}).dump();
+    const auto retained = nlohmann::json::parse(retrieval::retain_source_turns(
+        *adapter, kTenant, {"alice", "bob", "carol"}, turns_json, kEpoch));
+    const std::string engram = retained["engram_refs"].at(0).get<std::string>();
+
+    extractor::FakeLLMAdapter llm;
+    llm.set_default_response(extractor::LLMResponse{.raw_xml = kBeliefJson, .ok = true});
+    extractor::Extractor extr(conn, llm);
+    const std::string payload_str = "alice: the launch is on track";
+    const std::vector<std::uint8_t> payload_bytes(payload_str.begin(), payload_str.end());
+    // Both explicit audience and interlocutor are empty: perceived_by comes strictly from source_unit_meta.
+    const auto run_res = extr.run(engram, payload_bytes, "alice", kTenant, {}, "", {});
+    ASSERT_EQ(run_res.status, extractor::ExtractionRunResult::Status::SUCCESS);
+    ASSERT_EQ(run_res.accepted_statement_ids.size(), 1U);
+    const std::string& src_stmt_id = run_res.accepted_statement_ids[0];
+    EXPECT_EQ(text_col(conn, "SELECT perceived_by_json FROM statements WHERE id='" + src_stmt_id + "'"),
+              R"(["alice","bob","carol"])");
+
+    const auto stats = belief_tracker::tick_one_batch(*adapter);
+    EXPECT_GE(stats.events_processed, 1);
+    EXPECT_EQ(stats.second_order_written, 2);
+
+    for (const std::string& observer : {"bob", "carol"}) {
+        const auto nested = mentalizing::what_does_X_think_Y_believes(
+            *adapter, observer, "alice", kTenant, "2026-01-01T01:00:00Z",
+            /*max_unwrap=*/4, /*include_volatile=*/true);
+        ASSERT_EQ(nested.size(), 1U) << "observer=" << observer;
+        EXPECT_EQ(nested[0].outer.holder_id, observer);
+        EXPECT_EQ(nested[0].outer.subject_id, "alice");
+        EXPECT_EQ(nested[0].outer.object_value, src_stmt_id);
+        EXPECT_EQ(nested[0].inner.id, src_stmt_id);
+    }
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM statements WHERE holder_id='dave'"), 0);
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM cognizer_presence_log WHERE cognizer_id='dave'"), 0);
+}
+
+TEST(RememberEventAudience, EpisodicExtractorPropagatesAudienceAndSkipsSecondOrder) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    insert_self_cognizer(conn, "dave");
+
+    EpisodicChannelLLMAdapter llm;
+    memoryops::RememberParams params;
+    params.tenant_id = kTenant;
+    params.holder_id = "alice";
+    params.interlocutor = "bob";
+    params.adapter_name = "facade";
+    params.source_prefix = "mem-";
+    params.audience = {"carol", "alice", "bob"};
+
+    const auto res = memoryops::remember_event(
+        *adapter, llm, params, memoryops::RememberPrompts{},
+        "turn-ep-1", "alice placed the keys on the desk", kEpoch);
+    ASSERT_EQ(res.outcome, "accepted");
+    ASSERT_FALSE(res.extraction_failed);
+    ASSERT_EQ(res.statement_ids.size(), 1U);
+    const std::string& ep_stmt_id = res.statement_ids[0];
+
+    EXPECT_EQ(text_col(conn, "SELECT modality FROM statements WHERE id='" + ep_stmt_id + "'"),
+              "occurred");
+    EXPECT_EQ(text_col(conn, "SELECT perceived_by_json FROM statements WHERE id='" + ep_stmt_id + "'"),
+              R"(["alice","bob","carol"])");
+
+    auto presence = query_strings(
+        conn,
+        "SELECT cognizer_id FROM cognizer_presence_log WHERE tenant_id='default' "
+        "AND engram_id='" + res.engram_ref + "'");
+    std::sort(presence.begin(), presence.end());
+    EXPECT_EQ(presence, (std::vector<std::string>{"alice", "bob", "carol"}));
+
+    auto told = query_strings(
+        conn,
+        "SELECT cognizer_id FROM cognizer_frontier_facts WHERE tenant_id='default' "
+        "AND fact_kind='explicit_told' AND statement_id='" + ep_stmt_id + "'");
+    std::sort(told.begin(), told.end());
+    EXPECT_EQ(told, (std::vector<std::string>{"alice", "bob", "carol"}));
+
+    // OCCURRED rows must NEVER trigger second-order meta-belief emission.
+    EXPECT_EQ(count_rows(
+        conn, "SELECT COUNT(*) FROM statements WHERE provenance='tom_inferred'"), 0);
+    const auto direct = second_order::maybe_persist_second_order(
+        conn, kTenant, ep_stmt_id, /*audience_authoritative=*/true);
+    EXPECT_FALSE(direct.persisted);
+    EXPECT_EQ(direct.reason, "skip_event");
 }
 
 TEST(RememberEventAudience, ConflictOnPendingRetryAndHolderCheck) {

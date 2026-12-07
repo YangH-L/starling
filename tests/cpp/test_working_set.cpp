@@ -101,7 +101,9 @@ TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
                            const std::string& subject, const std::string& predicate,
                            const std::string& obj, const std::string& consolidation,
                            const std::string& review, const std::string& valid_to_sql,
-                           double salience, const std::string& observed_at) {
+                           double salience, const std::string& observed_at,
+                           const std::string& object_kind = "str",
+                           const std::string& provenance = "user_input") {
         const std::string sql =
             "INSERT INTO statements("
             "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,"
@@ -110,11 +112,11 @@ TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
             "valid_to,salience,affect_json,activation,last_accessed,provenance,"
             "evidence_json,consolidation_state,review_status,nesting_depth,"
             "created_at,updated_at) VALUES(?1,'default',?2,'first_person',"
-            "'cognizer',?3,?4,'str',?5,?6,'v1','BELIEVES','POS',0.9,?7," +
-            valid_to_sql + ",?8,'{\"joy\":0.8}',0.0,?7,'user_input','[]',?9,?10,0,?7,?7)";
+            "'cognizer',?3,?4,?11,?5,?6,'v1','BELIEVES','POS',0.9,?7," +
+            valid_to_sql + ",?8,'{\"joy\":0.8}',0.0,?7,?12,'[]',?9,?10,0,?7,?7)";
         persistence::Stmt st(conn.raw(), sql.c_str());
         st.bind(id, holder, subject, predicate, obj, "h-" + id, observed_at,
-                salience, consolidation, review);
+                salience, consolidation, review, object_kind, provenance);
         st.step_done();
     };
 
@@ -137,6 +139,11 @@ TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
                 "2026-06-01T06:00:00Z");
     insert_stmt("s-alice-dave", "alice", "dave", "role", "dave_marker",
                 "consolidated", "approved", "NULL", 0.9, "2026-06-01T07:00:00Z");
+    // Second-order tom_inferred / object_kind='statement' row about carol: must NEVER
+    // appear as raw UUID ("believes: <uuid>") inside ## About carol.
+    insert_stmt("s-alice-tom2", "alice", "carol", "believes", "raw-stmt-uuid-999",
+                "volatile", "approved", "NULL", 0.99, "2026-06-01T08:00:00Z",
+                "statement", "tom_inferred");
 
     embedding::StubEmbeddingAdapter embedder(8);
     vector::SqliteBlobVectorIndex index;
@@ -168,6 +175,8 @@ TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
     EXPECT_EQ(rendered.find("pending_marker"), std::string::npos) << rendered;
     EXPECT_EQ(rendered.find("expired_marker"), std::string::npos) << rendered;
     EXPECT_EQ(rendered.find("dave_marker"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("raw-stmt-uuid-999"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("believes:"), std::string::npos) << rendered;
 
     bool found_persona_title = false;
     for (const auto& blk : strict_cb.blocks) {

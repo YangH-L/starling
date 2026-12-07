@@ -117,7 +117,9 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                 : "  AND consolidation_state IN ('consolidated','archived') ";
             const std::string sql = std::string(
                 "SELECT predicate, object_value FROM statements "
-                "WHERE tenant_id = ?1 AND holder_id = ?2 AND subject_id = ?3 ") +
+                "WHERE tenant_id = ?1 AND holder_id = ?2 AND subject_id = ?3 "
+                "  AND object_kind <> 'statement' "
+                "  AND provenance <> 'tom_inferred' ") +
                 state_clause +
                 "  AND review_status NOT IN ('rejected','pending_review') "
                 "  AND (valid_to IS NULL OR valid_to = '') "
