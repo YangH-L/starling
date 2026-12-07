@@ -236,5 +236,51 @@ TEST(CommonGroundRead, ExplicitNotToldErasureFutureActsAndUndatedWitness) {
             *adapter4, "alice", "bob", "default", "2026-06-05T00:00:00Z");
         ASSERT_EQ(at_d5.size(), 1u);
         EXPECT_EQ(at_d5[0].status, "suspected_diverge");
+
+        // P2 #3: Empty/unconfirmed grounded_at with a future repair act must stay asserted_unack, NOT grounded!
+        seed_stmt(db4, "s-unack-fut", "harbor_draft", R"(["alice","bob"])", /*audience_authoritative=*/1);
+        sqlite3_exec(db4,
+            "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,grounded_at,created_at,updated_at) VALUES"
+            "('cg-unack-fut','default','s-unack-fut','suspected_diverge','[\"alice\",\"bob\"]',"
+            "NULL,'2026-06-01T09:00:00Z','2026-06-04T00:00:00Z');"
+            "INSERT INTO grounding_acts(id,tenant_id,common_ground_id,statement_id,act,actor_cognizer_id,occurred_at) VALUES"
+            "('ga-unack-rep','default','cg-unack-fut','s-unack-fut','repair','bob','2026-06-04T00:00:00Z');",
+            nullptr, nullptr, nullptr);
+        const auto unack_d3 = starling::tom::common_ground::query(
+            *adapter4, "alice", "bob", "default", "2026-06-03T00:00:00Z");
+        ASSERT_EQ(unack_d3.size(), 2u);
+        for (const auto& row : unack_d3) {
+            if (row.statement_id == "s-unack-fut") {
+                EXPECT_EQ(row.status, "asserted_unack");
+            }
+        }
+    }
+
+    // 5. P1 #4: Materialized CommonGroundContainer::read filters expired valid_to & respects include_volatile!
+    {
+        auto adapter5 = SqliteAdapter::open(":memory:");
+        Connection& conn5 = adapter5->connection();
+        sqlite3* db5 = conn5.raw();
+        seed_stmt(db5, "s-exp-pub", "temp_harbor_pass", R"(["alice","bob"])", /*audience_authoritative=*/1);
+        seed_stmt(db5, "s-vol-pub", "volatile_signal", R"(["alice","bob"])", /*audience_authoritative=*/1);
+        sqlite3_exec(db5,
+            "UPDATE statements SET valid_to='2026-06-04T00:00:00Z' WHERE id='s-exp-pub';"
+            "UPDATE statements SET consolidation_state='volatile' WHERE id='s-vol-pub';",
+            nullptr, nullptr, nullptr);
+        seed_cg(db5, "s-exp-pub", "grounded");
+        seed_cg(db5, "s-vol-pub", "grounded");
+
+        CommonGroundContainer cg5(*adapter5);
+        cg5.rebuild(conn5, "default", "alice::bob", "2026-06-02T00:00:00Z");
+
+        const auto v_valid = cg5.read(conn5, "default", "alice::bob", "2026-06-03T00:00:00Z", true);
+        ASSERT_EQ(v_valid.grounded.size(), 2u);
+
+        const auto v_expired = cg5.read(conn5, "default", "alice::bob", "2026-06-05T00:00:00Z", true);
+        ASSERT_EQ(v_expired.grounded.size(), 1u);
+        EXPECT_NE(v_expired.grounded[0].find("volatile_signal"), std::string::npos);
+
+        const auto v_no_vol = cg5.read(conn5, "default", "alice::bob", "2026-06-05T00:00:00Z", false);
+        EXPECT_TRUE(v_no_vol.grounded.empty());
     }
 }

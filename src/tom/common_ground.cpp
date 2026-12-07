@@ -363,7 +363,7 @@ CommonGroundHistoricalState resolve_state_as_of(
                     hist_status = "asserted_unack";
                 } else if (act == "acknowledge") {
                     hist_status = "grounded";
-                } else if (act == "repair" || act == "unground") {
+                } else if (act == "repair" || act == "unground" || act == "timeout") {
                     hist_status = "suspected_diverge";
                 } else if (act == "withdraw") {
                     hist_status = "recanted";
@@ -410,11 +410,12 @@ CommonGroundHistoricalState resolve_state_as_of(
                     }
                     if (first_future_act == "expire" || first_future_act == "supersede" ||
                         first_future_act == "unground" || first_future_act == "repair" ||
-                        first_future_act == "withdraw") {
-                        if (ts_le_as_of(grounded_at, as_of_iso8601)) {
+                        first_future_act == "withdraw" || first_future_act == "timeout") {
+                        if (!grounded_at.empty() && ts_le_as_of(grounded_at, as_of_iso8601)) {
                             return CommonGroundHistoricalState{"grounded", false};
                         }
-                        if (first_future_act == "repair" || first_future_act == "withdraw") {
+                        if (first_future_act == "repair" || first_future_act == "withdraw" ||
+                            first_future_act == "timeout") {
                             return CommonGroundHistoricalState{"asserted_unack", false};
                         }
                         return CommonGroundHistoricalState{"", false};

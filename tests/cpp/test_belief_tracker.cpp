@@ -522,5 +522,46 @@ TEST(BeliefTracker, EvidenceAppendedNeverReinstatesRejectedInferredAudienceOrBac
               "2026-06-15T00:00:00Z");
 }
 
+TEST(BeliefTracker, StatementWrittenRejectsUndatedIndependentWitnessForAuthoritativePresence) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+
+    insert_engram(conn, "eng-undated-sub", "default", "source_turns");
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "UPDATE engrams SET created_at='' WHERE id='eng-undated-sub';"
+        "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) VALUES"
+        "('default','alice','eng-undated-sub',''),"
+        "('default','bob','eng-undated-sub','');",
+        nullptr, nullptr, nullptr));
+
+    insert_statement_row(conn, "s-ud-sub", "default", "alice", "eng-undated-sub",
+                         R"(["alice","bob"])");
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-undated-sub\"}]', "
+        "audience_authoritative=0, observed_at='2026-06-05T00:00:00Z' WHERE id='s-ud-sub'",
+        nullptr, nullptr, nullptr));
+
+    append_bus_event(conn, "statement.written", "s-ud-sub", "default",
+                     R"({"stmt_id":"s-ud-sub","tenant_id":"default","holder_id":"alice","engram_ref_id":"eng-undated-sub","observed_at":"2026-06-05T00:00:00Z","audience_authoritative":false})",
+                     "ikey-ud-sub");
+    const auto stats = tick_one_batch(*adapter);
+    EXPECT_EQ(stats.events_processed, 1);
+
+    // P1 #3: Undated witness must NOT be stamped with statement.observed_at as authoritative.
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_presence_log "
+        "WHERE cognizer_id='bob' AND engram_id='eng-undated-sub' AND witness_provenance='authoritative'"),
+        0);
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_frontier_facts "
+        "WHERE cognizer_id='bob' AND source_engram_id='eng-undated-sub'"),
+        0);
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    EXPECT_FALSE(frontier.visible_engrams_at("default", "bob", "2026-06-05T00:00:00Z")
+                     .contains("eng-undated-sub"));
+}
+
 }  // namespace
 }  // namespace starling::tom::belief_tracker

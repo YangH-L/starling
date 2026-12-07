@@ -20,8 +20,11 @@
 #include <nlohmann/json.hpp>
 
 #include "starling/crypto/sha256.hpp"
+#include "starling/extractor/claim_contract.hpp"
+#include "starling/extractor/extractor.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/retrieval/source_retriever.hpp"
 #include "starling/schema/canonicalize.hpp"
 
 namespace starling::memoryops {
@@ -481,13 +484,21 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
     if (!table_exists(conn.raw(), table)) {
         return finish(rows);
     }
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> clause_text_cache;
     persistence::Stmt stmt(conn.raw(), sql);
     stmt.bind(tenant);
     while (stmt.step_row()) {
         Json entry = Json::object();
         std::string event_key;
+        std::string raw_engram_ref;
         std::string engram_ref_hash;
         std::string clause_id;
+        std::string speaker;
+        std::string session_id;
+        std::string audience_json = "[]";
+        std::int64_t turn_index = -1;
+        std::string provenance = "source_time";
+        std::string stored_content_id;
         std::string cognizer_id;
         std::string observed_at;
         std::string holder_id;
@@ -497,8 +508,25 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
             const std::string_view name = raw_name != nullptr ? raw_name : "";
             if (name == "event_key") {
                 event_key = column_text(stmt.raw(), col);
+            } else if (name == "engram_ref") {
+                raw_engram_ref = column_text(stmt.raw(), col);
             } else if (name == "clause_id") {
                 clause_id = column_text(stmt.raw(), col);
+            } else if (name == "speaker") {
+                speaker = column_text(stmt.raw(), col);
+            } else if (name == "session_id") {
+                session_id = column_text(stmt.raw(), col);
+            } else if (name == "audience_json" &&
+                       sqlite3_column_type(stmt.raw(), col) != SQLITE_NULL) {
+                audience_json = column_text(stmt.raw(), col);
+            } else if (name == "turn_index" &&
+                       sqlite3_column_type(stmt.raw(), col) == SQLITE_INTEGER) {
+                turn_index = sqlite3_column_int64(stmt.raw(), col);
+            } else if (name == "provenance" &&
+                       sqlite3_column_type(stmt.raw(), col) != SQLITE_NULL) {
+                provenance = column_text(stmt.raw(), col);
+            } else if (name == "content_id") {
+                stored_content_id = column_text(stmt.raw(), col);
             } else if (name == "cognizer_id") {
                 cognizer_id = column_text(stmt.raw(), col);
             } else if (name == "observed_at") {
@@ -531,9 +559,6 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
                  value.get_ref<const std::string&>() == "authoritative")) {
                 continue;
             }
-            if (table == "source_unit_meta" && name == "content_id") {
-                continue;
-            }
             if ((name == "engram_ref" || name == "engram_id") && value.is_string()) {
                 engram_ref_hash = refs.ref_for(value.get_ref<const std::string&>());
                 value = engram_ref_hash;
@@ -542,6 +567,65 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
                 value = map_engram_ref_array(value, refs);
             }
             set_field(entry, std::string(name), std::move(value));
+        }
+        if (table == "source_unit_meta" && stored_content_id.empty()) {
+            std::string computed_cid;
+            if (!raw_engram_ref.empty() && !clause_id.empty()) {
+                auto cache_it = clause_text_cache.find(raw_engram_ref);
+                if (cache_it == clause_text_cache.end()) {
+                    std::unordered_map<std::string, std::string> decoded;
+                    persistence::Stmt pq(
+                        conn.raw(),
+                        "SELECT payload_inline FROM engrams WHERE tenant_id=?1 AND id=?2 LIMIT 1");
+                    pq.bind(tenant, raw_engram_ref);
+                    if (pq.step_row()) {
+                        const void* bytes = sqlite3_column_blob(pq.raw(), 0);
+                        const int nbytes = sqlite3_column_bytes(pq.raw(), 0);
+                        if (bytes != nullptr && nbytes > 0) {
+                            const std::string payload(
+                                static_cast<const char*>(bytes),
+                                static_cast<std::size_t>(nbytes));
+                            try {
+                                const auto parsed =
+                                    Json::parse(extractor::claim_source_units(payload));
+                                if (parsed.is_array()) {
+                                    for (const auto& u : parsed) {
+                                        if (!u.is_object()) continue;
+                                        const std::string cid_key =
+                                            u.value("clause_id", std::string());
+                                        if (cid_key.empty()) continue;
+                                        std::string txt = u.value("utterance", std::string());
+                                        if (txt.empty()) {
+                                            txt = u.value("text", std::string());
+                                        }
+                                        decoded.emplace(cid_key, std::move(txt));
+                                    }
+                                }
+                            } catch (...) {
+                            }
+                        }
+                    }
+                    cache_it = clause_text_cache.emplace(raw_engram_ref, std::move(decoded)).first;
+                }
+                if (const auto txt_it = cache_it->second.find(clause_id);
+                    txt_it != cache_it->second.end()) {
+                    std::vector<std::string> raw_aud;
+                    const auto parsed_aud =
+                        Json::parse(audience_json, nullptr, /*allow_exceptions=*/false);
+                    if (parsed_aud.is_array()) {
+                        for (const auto& item : parsed_aud) {
+                            if (item.is_string()) {
+                                raw_aud.push_back(item.get<std::string>());
+                            }
+                        }
+                    }
+                    const auto sorted_aud = extractor::canonicalize_audience(raw_aud);
+                    computed_cid = retrieval::legacy_raw_source_unit_content_id(
+                        session_id, turn_index, speaker, txt_it->second, sorted_aud,
+                        observed_at, provenance);
+                }
+            }
+            set_field(entry, "content_id", std::move(computed_cid));
         }
         std::array<std::string, 3> keys;
         switch (sort_mode) {

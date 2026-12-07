@@ -98,22 +98,32 @@ void drop_newest_migration_row(Connection& conn) {
 int make_library(const fs::path& db, bool schema_behind) {
     auto writer = SqliteAdapter::open(db);
     if (schema_behind) {
-        // 下面撤销的是 0042 的形状。将来再加迁移时这里要跟着改，否则造出的库形状与记录的版本对不上，测试却照样绿
-        // （C2 审查 M2）：最新迁移不是 42 就直接失败。
-        if (max_applied_version(writer->connection()) != 42) {
-            throw std::logic_error("make_library undoes migration 0042 only; update it for the newest migration");
+        // 下面撤销的是 0044 的形状。将来再加迁移时这里要跟着改，否则造出的库形状与记录的版本对不上，测试却照样绿
+        // （C2 审查 M2）：最新迁移不是 44 就直接失败。
+        if (max_applied_version(writer->connection()) != 44) {
+            throw std::logic_error("make_library undoes migration 0044 only; update it for the newest migration");
         }
         drop_newest_migration_row(writer->connection());
-        writer->connection().exec("DROP TABLE IF EXISTS holder_read_cutoffs");
-        writer->connection().exec("DROP TABLE IF EXISTS commitment_transitions");
-        writer->connection().exec("DROP TABLE IF EXISTS source_unit_backfill_unresolved");
-        writer->connection().exec("DROP TABLE IF EXISTS zvec_vectors");
-        writer->connection().exec("ALTER TABLE shared_source_events DROP COLUMN resolved_audience_json");
-        writer->connection().exec("ALTER TABLE shared_source_events DROP COLUMN receipt_version");
-        writer->connection().exec("ALTER TABLE shared_source_events DROP COLUMN request_sha256");
-        writer->connection().exec("ALTER TABLE statements DROP COLUMN audience_authoritative");
-        writer->connection().exec("ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance");
-        writer->connection().exec("ALTER TABLE commitment_triggers DROP COLUMN fired_at");
+        writer->connection().exec(
+            "CREATE TABLE grounding_acts_old ("
+            "    id TEXT PRIMARY KEY, "
+            "    tenant_id TEXT NOT NULL, "
+            "    common_ground_id TEXT NOT NULL, "
+            "    act TEXT NOT NULL CHECK (act IN "
+            "        ('assert','acknowledge','repair','withdraw','supersede',"
+            "         'expire','unground')), "
+            "    actor_cognizer_id TEXT, "
+            "    statement_id TEXT, "
+            "    occurred_at TEXT NOT NULL, "
+            "    metadata_json TEXT NOT NULL DEFAULT '{}'"
+            "); "
+            "INSERT INTO grounding_acts_old "
+            "    SELECT id, tenant_id, common_ground_id, act, actor_cognizer_id, "
+            "           statement_id, occurred_at, metadata_json FROM grounding_acts; "
+            "DROP TABLE grounding_acts; "
+            "ALTER TABLE grounding_acts_old RENAME TO grounding_acts; "
+            "CREATE INDEX idx_grounding_acts_cg "
+            "    ON grounding_acts(tenant_id, common_ground_id, occurred_at);");
     }
     const int version = max_applied_version(writer->connection());
     writer->close();

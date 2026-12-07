@@ -636,13 +636,26 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         }
         int max_want = step.max_candidates;
         {
-            sqlite3_stmt* cnt_raw = nullptr;
-            if (sqlite3_prepare_v2(
-                    db,
+            const bool has_zv = persistence::detail::table_exists(db, "zvec_vectors");
+            const bool has_zv_deleted = has_zv &&
+                persistence::detail::column_exists(db, "zvec_vectors", "deleted");
+            const std::string cnt_sql = has_zv
+                ? (std::string("SELECT COUNT(*) FROM ("
+                               "SELECT v.stmt_id FROM statement_vectors v "
+                               "JOIN statements s ON s.id=v.stmt_id AND s.tenant_id=v.tenant_id "
+                               "WHERE v.tenant_id=?1 AND v.status='embedded' AND s.holder_id=?2 "
+                               "UNION "
+                               "SELECT zv.stmt_id FROM zvec_vectors zv "
+                               "JOIN statements s ON s.id=zv.stmt_id AND s.tenant_id=zv.tenant_id "
+                               "WHERE zv.tenant_id=?1 AND s.holder_id=?2") +
+                   (has_zv_deleted ? " AND COALESCE(zv.deleted, 0)=0" : "") + ")")
+                : std::string(
                     "SELECT COUNT(*) FROM statement_vectors v "
                     "JOIN statements s ON s.id=v.stmt_id AND s.tenant_id=v.tenant_id "
-                    "WHERE v.tenant_id=?1 AND v.status='embedded' AND s.holder_id=?2",
-                    -1, &cnt_raw, nullptr) == SQLITE_OK) {
+                    "WHERE v.tenant_id=?1 AND v.status='embedded' AND s.holder_id=?2");
+            sqlite3_stmt* cnt_raw = nullptr;
+            if (sqlite3_prepare_v2(
+                    db, cnt_sql.c_str(), -1, &cnt_raw, nullptr) == SQLITE_OK) {
                 StmtHandle ch(cnt_raw);
                 bind_sv(ch.get(), 1, q.tenant_id);
                 bind_sv(ch.get(), 2, step.holder_scope);
@@ -1036,7 +1049,8 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                     claim_evidence_error(conn, f.row).empty()) {
                     bool non_empty_pb = false;
                     const bool in_pb = json_array_has_member_exact(pb_json, perspective, &non_empty_pb);
-                    if (!non_empty_pb || in_pb) {
+                    const bool owner_in_pb = json_array_has_member_exact(pb_json, f.row.holder_id);
+                    if (!non_empty_pb || (in_pb && owner_in_pb)) {
                         if (f.row.holder_id == perspective && f.row.holder_id != q.tenant_id) {
                             ok = true;
                         } else {

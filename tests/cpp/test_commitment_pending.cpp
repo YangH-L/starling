@@ -1,6 +1,8 @@
 // test_commitment_pending.cpp -- P2.e CommitmentEngine.pending
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/prospective/commitment_engine.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
+#include "starling/tom/mentalizing.hpp"
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 #include <string>
@@ -126,4 +128,76 @@ TEST(CommitmentPending, ReactivationHistoricalDeadlineAndPre42NullFiredNonTimeTr
         }
     }
     EXPECT_TRUE(saw_nontime);
+}
+
+TEST(CommitmentPending, LegacyRowSeedsTransitionsAndRenegotiateRejectsTerminalTarget) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    CommitmentEngine ce(*adapter);
+
+    // 1. P2 #1a: Legacy commitments row (created before commitment_transitions existed) that transitions
+    //    Day 1 create -> Day 3 break -> Day 4 reactivate must preserve Day 2/3.5/5 history!
+    seed_commit_stmt(db, "c-v41-brk", "v41 legacy task");
+    sqlite3_exec(db,
+        "INSERT INTO commitments(stmt_id,tenant_id,deadline,state,broken_count,created_at,updated_at) VALUES"
+        "('c-v41-brk','default','2026-06-10T00:00:00Z','ACTIVE',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');",
+        nullptr, nullptr, nullptr);
+    ce.on_deadline_expired(conn, "c-v41-brk", "default", "2026-06-03T00:00:00Z");
+    ce.create_from_statement(conn, "c-v41-brk", "default", "2026-06-20T00:00:00Z", "2026-06-04T00:00:00Z");
+
+    EXPECT_EQ(ce.pending(conn, "default", "alice", "bob", "2026-06-02T00:00:00Z").size(), 1u);
+    EXPECT_TRUE(ce.pending(conn, "default", "alice", "bob", "2026-06-03T12:00:00Z").empty());
+    EXPECT_EQ(ce.pending(conn, "default", "alice", "bob", "2026-06-05T00:00:00Z").size(), 1u);
+
+    // 2. P2 #1b: Legacy v41 row with deadline June 13 edited on Day 4 to June 23 ->
+    //    Day 2 pending, who_committed, and who_committed_visible ALL still report June 13!
+    seed_commit_stmt(db, "c-v41-dl", "june edit target");
+    sqlite3_exec(db,
+        "INSERT INTO commitments(stmt_id,tenant_id,deadline,state,broken_count,created_at,updated_at) VALUES"
+        "('c-v41-dl','default','2026-06-13T00:00:00Z','ACTIVE',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');",
+        nullptr, nullptr, nullptr);
+    ce.create_from_statement(conn, "c-v41-dl", "default", "2026-06-23T00:00:00Z", "2026-06-04T00:00:00Z");
+
+    std::string d2_pending_dl;
+    for (const auto& r : ce.pending(conn, "default", "alice", "bob", "2026-06-02T00:00:00Z")) {
+        if (r.stmt_id == "c-v41-dl") d2_pending_dl = r.deadline;
+    }
+    EXPECT_EQ(d2_pending_dl, "2026-06-13T00:00:00Z");
+
+    std::string d2_who_dl;
+    for (const auto& f : starling::tom::mentalizing::who_committed(
+             *adapter, "june edit target", "default", "2026-06-02T00:00:00Z")) {
+        if (f.stmt.id == "c-v41-dl") d2_who_dl = f.deadline;
+    }
+    EXPECT_EQ(d2_who_dl, "2026-06-13T00:00:00Z");
+
+    starling::cognizer::KnowledgeFrontier frontier(*adapter);
+    std::string d2_vis_dl;
+    for (const auto& f : starling::tom::mentalizing::who_committed_visible(
+             *adapter, frontier, "alice", "june edit target", "default", "2026-06-02T00:00:00Z")) {
+        if (f.stmt.id == "c-v41-dl") d2_vis_dl = f.deadline;
+    }
+    EXPECT_EQ(d2_vis_dl, "2026-06-13T00:00:00Z");
+
+    // 3. P2 #2: renegotiate onto an already-FULFILLED target commitment B returns false and preserves FULFILLED!
+    seed_commit_stmt(db, "c-term-a", "old obligation");
+    seed_commit_stmt(db, "c-term-b", "fulfilled target");
+    ce.create_from_statement(conn, "c-term-a", "default", "2026-06-10T00:00:00Z", "2026-06-01T00:00:00Z");
+    ce.create_from_statement(conn, "c-term-b", "default", "2026-06-10T00:00:00Z", "2026-06-01T00:00:00Z");
+    ASSERT_TRUE(ce.fulfill(conn, "c-term-b", "default", "2026-06-02T00:00:00Z"));
+
+    EXPECT_FALSE(ce.renegotiate(conn, "c-term-a", "c-term-b", "default", "2026-06-03T00:00:00Z"));
+    sqlite3_stmt* chk = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT state FROM commitments WHERE stmt_id='c-term-b'",
+                                 -1, &chk, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(chk), SQLITE_ROW);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(sqlite3_column_text(chk, 0))), "FULFILLED");
+    sqlite3_finalize(chk);
+
+    bool saw_b_day5 = false;
+    for (const auto& r : ce.pending(conn, "default", "alice", "bob", "2026-06-05T00:00:00Z")) {
+        if (r.stmt_id == "c-term-b") saw_b_day5 = true;
+    }
+    EXPECT_FALSE(saw_b_day5);
 }

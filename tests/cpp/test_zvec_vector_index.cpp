@@ -454,6 +454,54 @@ TEST(ZvecVectorIndex, LowCapFallbackUnionsStatementVectorsSuppressesTombstonesAn
     std::filesystem::remove_all(coll);
 }
 
-}  // namespace starling::vector
+TEST(ZvecVectorIndex, ExternalOnlyVectorsFoundBeyondCapAndClearedByClearTenant) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    const std::string coll = temp_coll("external_only");
+    std::filesystem::remove_all(coll);
+    auto zvp = std::make_unique<ZvecVectorIndex>(coll, 4);
+    zvp->set_max_fetch_k_for_test(4);
+
+    const std::vector<float> exact{1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> eligible{0.6f, 0.8f, 0.0f, 0.0f};
+    for (int i = 0; i < 6; ++i) {
+        const std::string id = "tom-ext-" + std::to_string(i);
+        seed_stmt(conn, id.c_str(), "alice", "consolidated");
+        ASSERT_EQ(sqlite3_exec(conn.raw(),
+            ("UPDATE statements SET provenance='tom_inferred', object_kind='statement' "
+             "WHERE id='" + id + "'").c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+        zvp->insert(conn, id, "default", exact);
+    }
+
+    seed_stmt(conn, "ext-only-hit", "alice", "consolidated");
+    zvp->insert(conn, "ext-only-hit", "default", eligible);
+    // Simulate external-only zvec entry (e.g. pre-0042 zvec store) by dropping SQL mirror row.
+    ASSERT_EQ(sqlite3_exec(conn.raw(),
+        "DELETE FROM zvec_vectors WHERE tenant_id='default' AND stmt_id='ext-only-hit'",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    SearchScope scope;
+    scope.tenant_id = "default";
+    scope.holder_id = "alice";
+    scope.visible_only = true;
+    scope.exclude_tom_inferred = true;
+    scope.exclude_statement_objects = true;
+
+    const auto hits = zvp->search_topk(conn, exact, 2, scope);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].stmt_id, "ext-only-hit");
+
+    // clear_tenant purges even the external-only vector missing from zvec_vectors/statement_vectors.
+    const auto outcome = memoryops::clear_tenant(*a, "default", zvp.get());
+    EXPECT_GE(outcome.vectors_removed, 7);
+
+    // Re-seeding the SQL statement row alone must NOT resurrect the deleted external vector.
+    seed_stmt(conn, "ext-only-hit", "alice", "consolidated");
+    zvp->set_max_fetch_k_for_test(64);
+    EXPECT_TRUE(zvp->search_topk(conn, exact, 2, scope).empty());
+
+    zvp.reset();
+    std::filesystem::remove_all(coll);
+}
 
 }  // namespace starling::vector

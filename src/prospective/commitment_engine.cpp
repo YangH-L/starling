@@ -90,6 +90,68 @@ void record_commitment_transition(persistence::Connection& conn,
         throw make_sqlite_error(db, "commitment: record transition step");
 }
 
+void seed_legacy_commitment_transitions_if_missing(persistence::Connection& conn,
+                                                 std::string_view tenant_id,
+                                                 std::string_view stmt_id) {
+    sqlite3* db = conn.raw();
+    if (!table_exists(db, "commitment_transitions")) {
+        return;
+    }
+    {
+        sqlite3_stmt* chk = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT 1 FROM commitment_transitions WHERE tenant_id=?1 AND stmt_id=?2 LIMIT 1",
+                -1, &chk, nullptr) != SQLITE_OK) {
+            return;
+        }
+        StmtHandle ch(chk);
+        bind_sv(ch.get(), 1, tenant_id);
+        bind_sv(ch.get(), 2, stmt_id);
+        if (sqlite3_step(ch.get()) == SQLITE_ROW) {
+            return;
+        }
+    }
+    std::string old_state;
+    int old_broken = 0;
+    std::string old_deadline;
+    std::string old_created;
+    std::string old_updated;
+    {
+        sqlite3_stmt* sel = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT state, broken_count, COALESCE(deadline,''), "
+                "       COALESCE(created_at,''), COALESCE(updated_at,'') "
+                "FROM commitments WHERE tenant_id=?1 AND stmt_id=?2 LIMIT 1",
+                -1, &sel, nullptr) != SQLITE_OK) {
+            throw make_sqlite_error(db, "commitment: seed legacy read prepare");
+        }
+        StmtHandle sh(sel);
+        bind_sv(sh.get(), 1, tenant_id);
+        bind_sv(sh.get(), 2, stmt_id);
+        if (sqlite3_step(sh.get()) != SQLITE_ROW) {
+            return;
+        }
+        old_state = persistence::detail::column_text_exact(sh.get(), 0);
+        old_broken = sqlite3_column_int(sh.get(), 1);
+        old_deadline = persistence::detail::column_text_exact(sh.get(), 2);
+        old_created = persistence::detail::column_text_exact(sh.get(), 3);
+        old_updated = persistence::detail::column_text_exact(sh.get(), 4);
+    }
+    if (old_created.empty()) {
+        return;
+    }
+    record_commitment_transition(
+        conn, tenant_id, stmt_id, "", "ACTIVE", 0, old_deadline, old_created);
+    if (!old_state.empty() && old_state != "ACTIVE" && old_state != "created" &&
+        !old_updated.empty() && old_updated != old_created) {
+        record_commitment_transition(
+            conn, tenant_id, stmt_id, "ACTIVE", old_state, old_broken,
+            old_deadline, old_updated);
+    }
+}
+
 // emit_event helper (copied from projection_maintainer.cpp pattern).
 void emit_event(
     persistence::Connection& conn,
@@ -381,22 +443,8 @@ void CommitmentEngine::create_from_statement(persistence::Connection& conn,
     }
 
     const bool terminal = (old_state == "FULFILLED" || old_state == "WITHDRAWN");
-    if (!terminal && table_exists(conn.raw(), "commitment_transitions")) {
-        sqlite3_stmt* chk = nullptr;
-        bool has_any_tx = false;
-        if (sqlite3_prepare_v2(
-                conn.raw(),
-                "SELECT 1 FROM commitment_transitions WHERE tenant_id=?1 AND stmt_id=?2 LIMIT 1",
-                -1, &chk, nullptr) == SQLITE_OK) {
-            StmtHandle ch(chk);
-            bind_sv(ch.get(), 1, tenant_id);
-            bind_sv(ch.get(), 2, stmt_id);
-            has_any_tx = (sqlite3_step(ch.get()) == SQLITE_ROW);
-        }
-        if (!has_any_tx && !old_created_at.empty()) {
-            record_commitment_transition(
-                conn, tenant_id, stmt_id, "", old_state, 0, old_deadline, old_created_at);
-        }
+    if (!terminal) {
+        seed_legacy_commitment_transitions_if_missing(conn, tenant_id, stmt_id);
     }
     upsert_active_commitment(conn, stmt_id, tenant_id, deadline, /*broken_count=*/0,
                              now_iso);
@@ -418,6 +466,21 @@ bool CommitmentEngine::fulfill(persistence::Connection& conn,
                                std::string_view tenant_id,
                                std::string_view now_iso) {
     governance::require_write_admission(adapter_);   // 门前抛 = 零 DB 写(用类成员 adapter_ 的钩子)
+    {
+        sqlite3_stmt* chk = nullptr;
+        if (sqlite3_prepare_v2(
+                conn.raw(),
+                "SELECT state FROM commitments WHERE tenant_id=?1 AND stmt_id=?2 LIMIT 1",
+                -1, &chk, nullptr) == SQLITE_OK) {
+            StmtHandle ch(chk);
+            bind_sv(ch.get(), 1, tenant_id);
+            bind_sv(ch.get(), 2, stmt_id);
+            if (sqlite3_step(ch.get()) == SQLITE_ROW &&
+                persistence::detail::column_text_exact(ch.get(), 0) == "ACTIVE") {
+                seed_legacy_commitment_transitions_if_missing(conn, tenant_id, stmt_id);
+            }
+        }
+    }
     if (!update_state_if_active(conn, stmt_id, tenant_id, "FULFILLED", now_iso)) {
         return false;
     }
@@ -437,6 +500,21 @@ bool CommitmentEngine::withdraw(persistence::Connection& conn,
                                 std::string_view tenant_id,
                                 std::string_view now_iso) {
     governance::require_write_admission(adapter_);   // 门前抛 = 零 DB 写(用类成员 adapter_ 的钩子)
+    {
+        sqlite3_stmt* chk = nullptr;
+        if (sqlite3_prepare_v2(
+                conn.raw(),
+                "SELECT state FROM commitments WHERE tenant_id=?1 AND stmt_id=?2 LIMIT 1",
+                -1, &chk, nullptr) == SQLITE_OK) {
+            StmtHandle ch(chk);
+            bind_sv(ch.get(), 1, tenant_id);
+            bind_sv(ch.get(), 2, stmt_id);
+            if (sqlite3_step(ch.get()) == SQLITE_ROW &&
+                persistence::detail::column_text_exact(ch.get(), 0) == "ACTIVE") {
+                seed_legacy_commitment_transitions_if_missing(conn, tenant_id, stmt_id);
+            }
+        }
+    }
     if (!update_state_if_active(conn, stmt_id, tenant_id, "WITHDRAWN", now_iso)) {
         return false;
     }
@@ -479,6 +557,8 @@ void CommitmentEngine::on_deadline_expired(persistence::Connection& conn,
     // after the commitment was already fulfilled) must not transition.
     if (!found || state != "ACTIVE")
         return;
+
+    seed_legacy_commitment_transitions_if_missing(conn, tenant_id, stmt_id);
 
     if (broken_count >= kMaxBrokenCount) {
         // Chronic failure → auto WITHDRAWN.
@@ -544,6 +624,27 @@ bool CommitmentEngine::renegotiate(persistence::Connection& conn,
     if (!found || (old_state != "ACTIVE" && old_state != "BROKEN"))
         return false;
 
+    if (old_stmt_id == new_stmt_id) {
+        return false;
+    }
+    {
+        const char* sql =
+            "SELECT state FROM commitments WHERE tenant_id=?1 AND stmt_id=?2 LIMIT 1";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw make_sqlite_error(conn.raw(), "commitment: renegotiate read new prepare");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        bind_sv(h.get(), 2, new_stmt_id);
+        if (sqlite3_step(h.get()) == SQLITE_ROW) {
+            const std::string new_state = persistence::detail::column_text_exact(h.get(), 0);
+            if (new_state == "FULFILLED" || new_state == "WITHDRAWN" ||
+                new_state == "RENEGOTIATED") {
+                return false;
+            }
+        }
+    }
+
     const int chain_len = supersedes_chain_length(conn, old_stmt_id, tenant_id);
     if (chain_len >= kMaxRenegotiationChain) {
         emit_event(conn, "commitment.renegotiation_blocked", old_stmt_id, old_stmt_id,
@@ -551,6 +652,9 @@ bool CommitmentEngine::renegotiate(persistence::Connection& conn,
                    std::string(R"({"chain_len":)") + std::to_string(chain_len) + "}");
         return false;
     }
+
+    seed_legacy_commitment_transitions_if_missing(conn, tenant_id, old_stmt_id);
+    seed_legacy_commitment_transitions_if_missing(conn, tenant_id, new_stmt_id);
 
     // INSERT supersedes edge: src=new, dst=old ("new supersedes old").
     // P3.b1 phase 4:边写收编进 GraphStore::insert_edge(同 conn 同事务,created_at

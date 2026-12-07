@@ -313,4 +313,18 @@ TEST(KnowledgeFrontierVisible, GroupPrefixedMembersRejectedAndColonIdentityNoCol
                           "WHERE tenant_id='t2' AND cognizer_id='a:b' AND engram_id='c'"),
               "authoritative@2026-06-03T00:00:00Z");
     EXPECT_EQ(scalar_text("SELECT CAST(COUNT(*) AS TEXT) FROM cognizer_frontier_facts"), "2");
+
+    // P3 #1: Pre-existing legacy-ID explicit_told row updates asserted_at in place without inserting duplicates.
+    conn.exec(
+        "INSERT INTO cognizer_frontier_facts(id,tenant_id,cognizer_id,statement_id,"
+        "source_engram_id,fact_kind,asserted_at,metadata_json) VALUES"
+        "('legacy-uuid-fact','default','bob','s-leg-1','eng-leg-1','explicit_told','2026-06-01T00:00:00Z','{}')");
+    frontier.record_explicit_told("default", {"bob"}, "s-leg-1", "eng-leg-1", "2026-06-05T00:00:00Z", conn);
+    frontier.record_explicit_told("default", {"bob"}, "s-leg-1", "eng-leg-1", "2026-06-10T00:00:00Z", conn);
+    EXPECT_EQ(scalar_text("SELECT CAST(COUNT(*) AS TEXT) FROM cognizer_frontier_facts "
+                          "WHERE tenant_id='default' AND cognizer_id='bob' "
+                          "  AND fact_kind='explicit_told' AND statement_id='s-leg-1'"),
+              "1");
+    EXPECT_EQ(scalar_text("SELECT asserted_at FROM cognizer_frontier_facts WHERE id='legacy-uuid-fact'"),
+              "2026-06-10T00:00:00Z");
 }

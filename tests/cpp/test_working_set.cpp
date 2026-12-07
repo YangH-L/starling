@@ -580,6 +580,53 @@ TEST(WorkingSet, NonStrictFiltersMaterializedCgAndStrictIgnoresFutureRepairAndMi
     non_strict_p.as_of = "2026-06-03T00:00:00Z";
     const std::string rendered = build_working_set(*adapter, retriever, non_strict_p).render();
     EXPECT_EQ(rendered.find("stale_cg_secret"), std::string::npos) << rendered;
+
+    // P1 #4: Non-strict build_working_set omits materialized common-ground entries once valid_to expires!
+    conn.exec(
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "valid_to,salience,affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,"
+        "audience_authoritative,consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+        "('s-ws-exp','default','alice','first_person','cognizer','port','opens','str','expired_schedule',"
+        "'h-exp','v1','believes','pos',0.9,'2026-06-01T00:00:00Z','2026-06-04T00:00:00Z',0.8,'{}',0.0,"
+        "'2026-06-01T00:00:00Z','user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,"
+        "'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+        "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,grounded_at,created_at,updated_at) VALUES"
+        "('cg-ws-exp','default','s-ws-exp','grounded','[\"alice\",\"bob\"]',"
+        "'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');");
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+    non_strict_p.as_of = "2026-06-03T00:00:00Z";
+    EXPECT_NE(build_working_set(*adapter, retriever, non_strict_p).render().find("expired_schedule"),
+              std::string::npos);
+    non_strict_p.as_of = "2026-06-05T00:00:00Z";
+    EXPECT_EQ(build_working_set(*adapter, retriever, non_strict_p).render().find("expired_schedule"),
+              std::string::npos);
+
+    // P2 #13: Live mode (empty p.as_of) still shows DUE for legacy fired trigger without fired_at/at.
+    conn.exec(
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "salience,affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,"
+        "audience_authoritative,consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+        "('c-ws-live','default','bob','first_person','cognizer','bob','promises','str','live_legacy_task',"
+        "'h-clive','v1','COMMITS','pos',0.9,'2026-06-01T00:00:00Z',0.8,'{}',0.0,"
+        "'2026-06-01T00:00:00Z','user_input','[]','[\"bob\"]',1,'consolidated','approved',0,"
+        "'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');");
+    prospective::CommitmentEngine ce(*adapter);
+    ce.create_from_statement(conn, "c-ws-live", "default", "2026-06-02T00:00:00Z", "2026-06-01T00:00:00Z");
+    conn.exec(
+        "INSERT INTO commitment_triggers(id,commitment_stmt_id,tenant_id,kind,spec_json,status,fired_at,created_at) "
+        "VALUES('tr-ws-live','c-ws-live','default','time','{}','fired',NULL,'2026-06-01T00:00:00Z')");
+    WorkingSetParams live_p;
+    live_p.tenant_id = "default";
+    live_p.agent_id = "bob";
+    live_p.goal = "live_legacy_task";
+    live_p.as_of = "";
+    const std::string live_rendered = build_working_set(*adapter, retriever, live_p).render();
+    EXPECT_NE(live_rendered.find("DUE:"), std::string::npos) << live_rendered;
+    EXPECT_NE(live_rendered.find("live_legacy_task"), std::string::npos) << live_rendered;
 }
 
 }  // namespace starling::hippocampus

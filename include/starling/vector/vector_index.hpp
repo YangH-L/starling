@@ -1,5 +1,6 @@
 // include/starling/vector/vector_index.hpp
 #pragma once
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -41,6 +42,10 @@ public:
                         const std::vector<float>& query, int k, const SearchScope&) = 0;
     virtual void remove(persistence::Connection&, std::string_view stmt_id,
                         std::string_view tenant_id) = 0;
+    // Purge any tenant-scoped vectors held purely in an external store (outside SQL tables).
+    virtual std::size_t clear_tenant_external(std::string_view /*tenant_id*/) {
+        return 0;
+    }
 };
 
 // 后端 = statement_vectors.index_vector (BLOB) + 暴力 cosine。

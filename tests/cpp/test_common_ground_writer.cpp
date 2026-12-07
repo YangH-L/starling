@@ -9,6 +9,7 @@
 
 #include "starling/tom/common_ground_writer.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
+#include "starling/tom/common_ground.hpp"
 
 #include <gtest/gtest.h>
 #include <sqlite3.h>
@@ -225,6 +226,42 @@ TEST(CommonGroundWriter, TimeoutDowngrades) {
         "SELECT status FROM common_ground WHERE id='" + fresh_cg + "'");
     EXPECT_EQ(fresh_status, "asserted_unack")
         << "Fresh row should NOT be downgraded";
+}
+
+TEST(CommonGroundWriter, TimeoutSweepRecordsAuditActAndHistoricalReplay) {
+    auto adapter = open_fresh();
+    auto& conn   = adapter->connection();
+    CommonGroundWriter writer(*adapter);
+
+    const std::string t_assert = "2026-05-29T10:00:00Z";
+    const std::string t_before = "2026-05-30T09:00:00Z";
+    const std::string t_sweep  = "2026-05-30T12:00:00Z";
+    ASSERT_EQ(sqlite3_exec(conn.raw(),
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,"
+        "subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,"
+        "confidence,observed_at,salience,affect_json,activation,last_accessed,"
+        "provenance,perceived_by_json,audience_authoritative,created_at,updated_at) "
+        "VALUES('stmt-to-hist','default','alice','first_person','cognizer','bob','knows',"
+        "'str','x','h-stmt-to-hist','v1','believes','pos',0.9,'2026-05-29T10:00:00Z',0.5,"
+        "'{}',0.0,'2026-05-29T10:00:00Z','user_input','[\"alice\",\"bob\"]',1,"
+        "'2026-05-29T10:00:00Z','2026-05-29T10:00:00Z')",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    const std::string cg_id = writer.assert_(conn, "default", "stmt-to-hist", {"alice", "bob"}, t_assert);
+
+    ASSERT_EQ(writer.sweep_timeout_downgrade(conn, t_sweep), 1);
+
+    EXPECT_EQ(icol(conn.raw(),
+        "SELECT COUNT(*) FROM grounding_acts WHERE common_ground_id='" + cg_id + "' AND act='timeout'"), 1);
+
+    // P2 #4: Historical read BEFORE timeout sweep stays 'asserted_unack'; AT/AFTER sweep sees 'suspected_diverge'.
+    const auto before_rows = common_ground::query(*adapter, "alice", "bob", "default", t_before);
+    ASSERT_EQ(before_rows.size(), 1u);
+    EXPECT_EQ(before_rows[0].status, "asserted_unack");
+
+    const auto at_rows = common_ground::query(*adapter, "alice", "bob", "default", t_sweep);
+    ASSERT_EQ(at_rows.size(), 1u);
+    EXPECT_EQ(at_rows[0].status, "suspected_diverge");
 }
 
 // ── P3.a2: 七幕补全(expire / unground / 人工确认) ───────────────────────────

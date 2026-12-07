@@ -1295,4 +1295,183 @@ TEST(SharedSourceEvents, FullAndPrefixIdsSelectIdenticalRepresentativeAndSpaceTi
     (void)p_a;
 }
 
+TEST(SharedSourceEvents, Round5PerTurnReplayAuthorizationLegacyGroupAndIndexedRanking) {
+    // 1. P1 #5: Legacy receipt without request_sha256 on same-session multi-turn group batch
+    //    reconstructs per-(session_id, turn_index) audience; unrelated group:other raises EventConflict!
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        cognizer::KnowledgeFrontier frontier(*adapter);
+        frontier.record_group_membership(kTenant, "ann", "team", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "bo", "team", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "ann", "other", "2026-06-01T00:00:00Z", conn);
+        frontier.record_group_membership(kTenant, "zoe", "other", "2026-06-01T00:00:00Z", conn);
+
+        const Json orig_turns = Json::array({
+            make_turn("ann", "turn zero brief", "s-grp-leg", 0, {"ann", "bo"},
+                      "2026-06-02T00:00:00Z", "source_time"),
+            make_turn("ann", "turn one brief", "s-grp-leg", 1, {"ann", "di"},
+                      "2026-06-10T00:00:00Z", "source_time"),
+        });
+        const Json sha_doc = {
+            {"allow_observer_only", false},
+            {"created_at", "2026-06-11T00:00:00Z"},
+            {"epoch_iso", kEpoch},
+            {"turns", orig_turns},
+        };
+        const std::string leg_sha = crypto::sha256_hex(sha_doc.dump());
+
+        const auto init_res = retain_shared_source_event(
+            *adapter, kTenant, "k-leg-multi-grp", {"ann", "bo", "di"}, orig_turns.dump(),
+            "2026-06-11T00:00:00Z", kEpoch, false, "ann");
+        ASSERT_EQ(init_res.outcome, "accepted");
+        // Strip request_sha256 and receipt_version to simulate pre-0043 legacy group receipt.
+        conn.exec(
+            "UPDATE shared_source_events SET receipt_version=1, resolved_audience_json='', "
+            "request_sha256='', payload_sha256='" + leg_sha + "' "
+            "WHERE tenant_id='default' AND event_key='k-leg-multi-grp';");
+
+        // Now team has {ann, bo} on T0 and suppose di joined later or team={ann, bo, di} (backdated fix).
+        frontier.record_group_membership(kTenant, "di", "team", "2026-06-01T00:00:00Z", conn);
+        const Json retry_team = Json::array({
+            make_turn("ann", "turn zero brief", "s-grp-leg", 0, {"group:team"},
+                      "2026-06-02T00:00:00Z", "source_time"),
+            make_turn("ann", "turn one brief", "s-grp-leg", 1, {"group:team"},
+                      "2026-06-10T00:00:00Z", "source_time"),
+        });
+        const auto ok_retry = retain_shared_source_event(
+            *adapter, kTenant, "k-leg-multi-grp", {"ann", "bo", "di"}, retry_team.dump(),
+            "2026-06-11T00:00:00Z", kEpoch, false, "ann");
+        EXPECT_EQ(ok_retry.outcome, "idempotent");
+        EXPECT_EQ(ok_retry.resolved_audience, (std::vector<std::string>{"ann", "bo", "di"}));
+
+        // Unrelated group:other ({ann, zoe}) overlaps only on ann, missing bo/di -> must throw EventConflict!
+        const Json retry_other = Json::array({
+            make_turn("ann", "turn zero brief", "s-grp-leg", 0, {"group:other"},
+                      "2026-06-02T00:00:00Z", "source_time"),
+            make_turn("ann", "turn one brief", "s-grp-leg", 1, {"group:other"},
+                      "2026-06-10T00:00:00Z", "source_time"),
+        });
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-leg-multi-grp", {"ann", "bo", "di", "zoe"},
+                         retry_other.dump(), "2026-06-11T00:00:00Z", kEpoch, false, "ann"),
+                     EventConflict);
+    }
+
+    // 2. P1 #6: Replay enforces per-turn required_holder AND allowed_holders (not just union!).
+    {
+        auto adapter = make_adapter();
+        const std::string two_turns = Json::array({
+            make_turn("ann", "shared ab", "s-p1-6", 0, {"ann", "bo"},
+                      "2026-06-02T00:00:00Z", "source_time"),
+            make_turn("ann", "shared ad", "s-p1-6", 1, {"ann", "di"},
+                      "2026-06-03T00:00:00Z", "source_time"),
+        }).dump();
+        const auto r = retain_shared_source_event(
+            *adapter, kTenant, "k-p1-6", {"ann", "bo", "di"}, two_turns,
+            "2026-06-04T00:00:00Z", kEpoch, false, "ann");
+        ASSERT_EQ(r.outcome, "accepted");
+
+        // Replay as 'bo' fails because 'bo' is outside turn 1's audience ["ann","di"].
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-p1-6", {"ann", "bo", "di"}, two_turns,
+                         "2026-06-04T00:00:00Z", kEpoch, false, "bo"),
+                     std::invalid_argument);
+
+        // Replay as 'ann' with allowed_holders omitting 'di' fails because committed turn 1 has 'di'.
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-p1-6", {"ann", "bo"}, two_turns,
+                         "2026-06-04T00:00:00Z", kEpoch, false, "ann"),
+                     std::invalid_argument);
+    }
+
+    // 3. P2 #5: Mixed-spelling v1 microsecond turns (turn 0 '.000000Z', turn 1 'Z') retry with '.0Z' + 'Z'.
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        const Json stored_turns = Json::array({
+            make_turn("ann", "mixed turn 0", "s-mix-v1", 0, {"ann"},
+                      "2026-06-15T01:02:03.000000Z", "source_time"),
+            make_turn("ann", "mixed turn 1", "s-mix-v1", 1, {"ann"},
+                      "2026-06-15T01:02:04Z", "source_time"),
+        });
+        const Json sha_doc = {
+            {"allow_observer_only", false},
+            {"created_at", "2026-06-15T01:02:05Z"},
+            {"epoch_iso", kEpoch},
+            {"turns", stored_turns},
+        };
+        persistence::Stmt ins(
+            conn.raw(),
+            "INSERT INTO shared_source_events("
+            "tenant_id,event_key,payload_sha256,engram_refs_json,unit_content_ids_json,"
+            "documents,turns,audience_rows,seq,created_at,resolved_audience_json,receipt_version,request_sha256) "
+            "VALUES('default','k-v1-mixed',?1,'[]','[]',1,2,2,1,'2026-06-15T01:02:05Z','[\"ann\"]',1,'')");
+        ins.bind("v2:" + crypto::sha256_hex(sha_doc.dump()));
+        ins.step_done();
+
+        const Json retry_mixed = Json::array({
+            make_turn("ann", "mixed turn 0", "s-mix-v1", 0, {"ann"},
+                      "2026-06-15T01:02:03.0Z", "source_time"),
+            make_turn("ann", "mixed turn 1", "s-mix-v1", 1, {"ann"},
+                      "2026-06-15T01:02:04Z", "source_time"),
+        });
+        const auto replay = retain_shared_source_event(
+            *adapter, kTenant, "k-v1-mixed", {"ann"}, retry_mixed.dump(),
+            "2026-06-15T01:02:05Z", kEpoch, false, "ann", false);
+        EXPECT_EQ(replay.outcome, "idempotent");
+    }
+
+    // 4. P2 #6: Full hash, full+missing batch, and 12-char prefix all pick identical indexed canonical row.
+    {
+        auto adapter = make_adapter();
+        auto& conn = adapter->connection();
+        cognizer::KnowledgeFrontier frontier(*adapter);
+        const std::string norm_cid = retrieval::source_unit_content_id(
+            "s-rank", 0, "ann", "ranked duplicate unit", {"ann"},
+            "2026-06-01T00:00:00Z", "source_time");
+        const std::string pfx = norm_cid.substr(0, 12);
+        const std::string payload =
+            "@starling/source-turn-v3 {\"speaker\":\"ann\",\"text\":\"ranked duplicate unit\","
+            "\"audience\":[\"ann\"],\"session_id\":\"s-rank\",\"turn_index\":0,"
+            "\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-06-01T00:00:00Z\"}";
+
+        auto seed_dup = [&](const char* eid, const char* cid_val) {
+            persistence::Stmt eng(
+                conn.raw(),
+                "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+                "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+                "declared_transformations_json,byte_preserving,content_hash,retention_mode,payload_inline,created_at) "
+                "VALUES(?1,'default','user_provided','store','standard','internal',?1,'source_turns','1','1',0,'[]',1,?1,'audit_retain',?2,'2026-06-01T00:00:00Z')");
+            eng.bind(eid, payload);
+            eng.step_done();
+            persistence::Stmt meta(
+                conn.raw(),
+                "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+                "audience_json,turn_index,observed_at,provenance,content_id) "
+                "VALUES('default',?1,'c0','ann','s-rank','[\"ann\"]',0,'2026-06-01T00:00:00Z','source_time',?2)");
+            meta.bind(eid, cid_val);
+            meta.step_done();
+            frontier.record_presence_from_statement("default", {"ann"}, eid, "2026-06-01T00:00:00Z", conn);
+        };
+        // Lexicographically earlier unindexed row vs later indexed row -> indexed canonical row must win in ALL modes!
+        seed_dup("eng-00-unindexed", "");
+        seed_dup("eng-zz-indexed", norm_cid.c_str());
+
+        const auto res_full = resolve_source_units(
+            *adapter, frontier, kTenant, "ann", {norm_cid}, "2026-06-02T00:00:00Z");
+        const auto res_mixed = resolve_source_units(
+            *adapter, frontier, kTenant, "ann", {norm_cid, "nonexistent-unit"}, "2026-06-02T00:00:00Z");
+        const auto res_pfx = resolve_source_units(
+            *adapter, frontier, kTenant, "ann", {pfx}, "2026-06-02T00:00:00Z");
+
+        ASSERT_TRUE(res_full.at(norm_cid).has_value());
+        ASSERT_TRUE(res_mixed.at(norm_cid).has_value());
+        ASSERT_TRUE(res_pfx.at(pfx).has_value());
+        EXPECT_EQ(res_full.at(norm_cid)->engram_ref, "eng-zz-indexed");
+        EXPECT_EQ(res_mixed.at(norm_cid)->engram_ref, "eng-zz-indexed");
+        EXPECT_EQ(res_pfx.at(pfx)->engram_ref, "eng-zz-indexed");
+    }
+}
+
 }  // namespace starling::memoryops

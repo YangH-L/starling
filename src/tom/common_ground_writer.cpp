@@ -402,6 +402,37 @@ int CommonGroundWriter::sweep_timeout_downgrade(persistence::Connection& conn,
     }
 
     sqlite3* db = conn.raw();
+    SavepointGuard savepoint(conn, "cg_timeout_sweep");
+    struct TimedOutRow {
+        std::string id;
+        std::string tenant_id;
+        std::string statement_id;
+    };
+    std::vector<TimedOutRow> downgraded_rows;
+    {
+        const char* sel_sql =
+            "SELECT id, tenant_id, COALESCE(statement_id, '') FROM common_ground "
+            "WHERE status='asserted_unack' "
+            "  AND starling_ts_key(created_at) IS NOT NULL "
+            "  AND starling_ts_key(created_at) < starling_ts_key(?)";
+        sqlite3_stmt* sel_raw = nullptr;
+        if (sqlite3_prepare_v2(db, sel_sql, -1, &sel_raw, nullptr) != SQLITE_OK)
+            throw make_sqlite_error(db, "sweep_timeout_downgrade select prepare");
+        StmtHandle sel_h(sel_raw);
+        bind_sv(sel_h.get(), 1, cutoff_iso);
+        while (sqlite3_step(sel_h.get()) == SQLITE_ROW) {
+            downgraded_rows.push_back(TimedOutRow{
+                .id = persistence::detail::column_text_exact(sel_h.get(), 0),
+                .tenant_id = persistence::detail::column_text_exact(sel_h.get(), 1),
+                .statement_id = persistence::detail::column_text_exact(sel_h.get(), 2),
+            });
+        }
+    }
+    if (downgraded_rows.empty()) {
+        savepoint.release();
+        return 0;
+    }
+
     const char* sql =
         "UPDATE common_ground"
         " SET status='suspected_diverge', updated_at=?"
@@ -417,7 +448,12 @@ int CommonGroundWriter::sweep_timeout_downgrade(persistence::Connection& conn,
     if (sqlite3_step(h.get()) != SQLITE_DONE)
         throw make_sqlite_error(db, "sweep_timeout_downgrade step");
 
-    return sqlite3_changes(db);
+    const int downgraded = sqlite3_changes(db);
+    for (const auto& row : downgraded_rows) {
+        log_act(db, row.tenant_id, row.id, "timeout", "system", row.statement_id, now_iso);
+    }
+    savepoint.release();
+    return downgraded;
 }
 
 }  // namespace starling::tom

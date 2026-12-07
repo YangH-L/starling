@@ -122,6 +122,18 @@ void clear_data_migration_mark(sqlite3* db, std::string_view name) {
     StmtHandle h(raw);
     detail::bind_sv(h.get(), 1, name);
     step_done_or_throw(h.get(), "clear_data_migration_mark step");
+    sqlite3_stmt* chk_raw = nullptr;
+    if (sqlite3_prepare_v2(
+            db, "SELECT 1 FROM migration_data_state WHERE name = ?1 LIMIT 1",
+            -1, &chk_raw, nullptr) != SQLITE_OK) {
+        throw std::runtime_error(
+            std::string("clear_data_migration_mark verify prepare failed: ") + sqlite3_errmsg(db));
+    }
+    StmtHandle chk_h(chk_raw);
+    detail::bind_sv(chk_h.get(), 1, name);
+    if (step_row_or_throw(chk_h.get(), "clear_data_migration_mark verify step")) {
+        throw std::runtime_error("migration_runner: failed to clear backfill completion marker");
+    }
 }
 
 std::unordered_map<std::string, std::string> decode_clause_texts(std::string_view payload) {
@@ -689,7 +701,9 @@ void reconcile_legacy_perception_positions(sqlite3* db) {
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(
                 db,
-                "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(position), 0) "
+                "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(position), 0), "
+                "       COALESCE(SUM(rowid * (position + 1)), 0), "
+                "       COALESCE(SUM(((rowid % 1000003) * 131) * (position + 1)), 0) "
                 "FROM perception_state",
                 -1, &raw, nullptr) != SQLITE_OK) {
             return {0, {}};
@@ -701,7 +715,12 @@ void reconcile_legacy_perception_positions(sqlite3* db) {
         const sqlite3_int64 cnt = sqlite3_column_int64(h.get(), 0);
         const sqlite3_int64 max_rid = sqlite3_column_int64(h.get(), 1);
         const sqlite3_int64 sum_pos = sqlite3_column_int64(h.get(), 2);
-        return {cnt, std::to_string(cnt) + "|" + std::to_string(max_rid) + "|" + std::to_string(sum_pos)};
+        const sqlite3_int64 wsum1 = sqlite3_column_int64(h.get(), 3);
+        const sqlite3_int64 wsum2 = sqlite3_column_int64(h.get(), 4);
+        return {cnt,
+                std::to_string(cnt) + "|" + std::to_string(max_rid) + "|" +
+                    std::to_string(sum_pos) + "|" + std::to_string(wsum1) + "|" +
+                    std::to_string(wsum2)};
     };
 
     constexpr std::string_view kPerceptionOrderMark = "reconcile_perception_positions_v2";

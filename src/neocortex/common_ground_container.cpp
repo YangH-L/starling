@@ -4,11 +4,13 @@
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/schema/common_ground_scope.hpp"
 #include "starling/tom/common_ground.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -190,10 +192,16 @@ void CommonGroundContainer::rebuild(
 }
 
 CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
-        std::string_view tenant_id, std::string_view cg_ref) {
+        std::string_view tenant_id, std::string_view cg_ref,
+        std::string_view as_of_iso8601, bool include_volatile) {
     CommonGroundView v;
     v.tenant_id = std::string(tenant_id);
     v.cg_ref = std::string(cg_ref);
+    const std::string effective_as_of = as_of_iso8601.empty()
+        ? persistence::detail::iso8601_utc(std::chrono::system_clock::now())
+        : std::string(as_of_iso8601);
+    const bool valid_as_of =
+        persistence::canonical_utc_timestamp_key(effective_as_of).has_value();
     sqlite3* db = conn.raw();
     const char* sql =
         "SELECT content_json, version FROM containers"
@@ -292,7 +300,7 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
 
     auto render_if_eligible = [&](const std::string& sid, std::string_view expected_status)
         -> std::optional<std::string> {
-        if (sid.empty()) return std::nullopt;
+        if (sid.empty() || !valid_as_of) return std::nullopt;
         std::vector<std::vector<std::string>> row_party_sets;
         bool saw_cg_row = false;
         if (!cg_row_allows(sid, expected_status, row_party_sets, &saw_cg_row)) {
@@ -300,14 +308,15 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
         }
         if (scoped_parties) {
             if (!tom::common_ground::statement_is_eligible_for_parties(
-                    adapter_, tenant_id, sid, *scoped_parties, "", /*include_volatile=*/true,
-                    &vis_cache)) {
+                    adapter_, tenant_id, sid, *scoped_parties, effective_as_of,
+                    include_volatile, &vis_cache)) {
                 return std::nullopt;
             }
         }
         const char* q =
             "SELECT subject_id, predicate, object_value, consolidation_state, review_status, "
-            "       COALESCE(evidence_json, '[]') "
+            "       COALESCE(evidence_json, '[]'), COALESCE(observed_at, ''), "
+            "       COALESCE(valid_from, ''), COALESCE(valid_to, '') "
             "FROM statements WHERE id=?1 AND tenant_id=?2 LIMIT 1";
         sqlite3_stmt* sr = nullptr;
         if (sqlite3_prepare_v2(db, q, -1, &sr, nullptr) != SQLITE_OK) return std::nullopt;
@@ -321,16 +330,35 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
         const std::string cstate = t(3);
         const std::string rstatus = t(4);
         const std::string ev_json = t(5);
-        if ((cstate != "volatile" && cstate != "consolidated" && cstate != "archived") ||
+        const std::string observed_at = t(6);
+        const std::string valid_from = t(7);
+        const std::string valid_to = t(8);
+        const bool state_ok =
+            (cstate == "consolidated" || cstate == "archived" ||
+             (include_volatile && cstate == "volatile"));
+        if (!state_ok ||
             rstatus == "rejected" || rstatus == "pending_review" ||
             any_evidence_erased(ev_json)) {
             return std::nullopt;
+        }
+        if (!observed_at.empty()) {
+            const auto cmp = persistence::try_compare_timestamps(observed_at, effective_as_of);
+            if (!cmp.has_value() || *cmp > 0) return std::nullopt;
+        }
+        if (!valid_from.empty()) {
+            const auto cmp = persistence::try_compare_timestamps(valid_from, effective_as_of);
+            if (!cmp.has_value() || *cmp > 0) return std::nullopt;
+        }
+        if (!valid_to.empty()) {
+            const auto cmp = persistence::try_compare_timestamps(valid_to, effective_as_of);
+            if (!cmp.has_value() || *cmp <= 0) return std::nullopt;
         }
         if (!scoped_parties && !row_party_sets.empty()) {
             bool any_eligible = false;
             for (const auto& rp : row_party_sets) {
                 if (tom::common_ground::statement_is_eligible_for_parties(
-                        adapter_, tenant_id, sid, rp, "", /*include_volatile=*/true, &vis_cache)) {
+                        adapter_, tenant_id, sid, rp, effective_as_of,
+                        include_volatile, &vis_cache)) {
                     any_eligible = true;
                     break;
                 }

@@ -59,7 +59,14 @@ std::string add_minutes_to_iso(const std::string& iso, int minutes) {
             *norm, static_cast<std::int64_t>(minutes) * 60, /*require_tz=*/false)) {
         return *shifted;
     }
-    return minutes >= 0 ? "9999-12-31T23:59:59.999999999Z" : "0001-01-01T00:00:00Z";
+    if (minutes >= 0) {
+        constexpr std::string_view kMaxUtc = "9999-12-31T23:59:59.999999999Z";
+        if (persistence::try_compare_timestamps(*norm, kMaxUtc).value_or(0) >= 0) {
+            return {};
+        }
+        return std::string(kMaxUtc);
+    }
+    return "0001-01-01T00:00:00Z";
 }
 
 // 32 random hex chars for new trigger ids (mirrors arbitration.cpp).

@@ -1048,6 +1048,10 @@ SharedSourceEventOutcome retain_shared_source_event(
     nlohmann::json micro_pad_turns = nlohmann::json::array();
     std::vector<bool> turn_has_group;
     std::vector<std::optional<std::string>> turn_norm_obs;
+    std::vector<std::optional<std::string>> turn_raw_obs;
+    std::vector<std::set<std::string>> turn_incoming_members;
+    std::vector<std::set<std::string>> turn_explicit_members;
+    std::vector<std::vector<std::string>> turn_group_ids;
     std::set<std::string> union_audience;
     std::map<std::string, std::string> incoming_holder_max_ts;
     bool any_turn_has_group = false;
@@ -1081,6 +1085,8 @@ SharedSourceEventOutcome retain_shared_source_event(
         }
         std::set<std::string> raw_tokens;
         std::set<std::string> members;
+        std::set<std::string> explicit_members;
+        std::vector<std::string> group_ids;
         bool has_group = false;
         for (const auto& raw_member : turn.at("audience")) {
             if (!raw_member.is_string()) {
@@ -1106,11 +1112,13 @@ SharedSourceEventOutcome retain_shared_source_event(
                 if (group_id.empty()) {
                     throw std::invalid_argument("audience group token must be nonempty");
                 }
+                group_ids.push_back(group_id);
                 for (const auto& member : frontier.group_members_at(tenant_id, group_id, when)) {
                     members.insert(member);
                 }
             } else {
                 members.insert(who);
+                explicit_members.insert(who);
             }
         }
         if (deferred_expansion_error.empty()) {
@@ -1155,6 +1163,10 @@ SharedSourceEventOutcome retain_shared_source_event(
         request_turns.push_back(std::move(req_turn));
         turn_has_group.push_back(has_group);
         turn_norm_obs.push_back(norm_obs);
+        turn_raw_obs.push_back(raw_obs_str);
+        turn_incoming_members.push_back(members);
+        turn_explicit_members.push_back(std::move(explicit_members));
+        turn_group_ids.push_back(std::move(group_ids));
 
         nlohmann::json canonical = turn;
         canonical["audience"] = std::vector<std::string>(members.begin(), members.end());
@@ -1221,15 +1233,19 @@ SharedSourceEventOutcome retain_shared_source_event(
                 : std::vector<std::string>(union_audience.begin(), union_audience.end());
         }
 
-        // Collect per-session committed audiences when substituting group:* tokens on legacy
-        // v1 receipts (which lack stored request_sha256).
-        std::map<std::string, std::vector<std::string>> session_committed_audience;
-        if (any_turn_has_group && existing.request_sha256.empty() && !engram_refs.empty() &&
+        // Collect per-(session_id, turn_index) committed audiences for both replay
+        // authorization checks and legacy group:* retry reconstruction.
+        std::map<std::pair<std::string, std::int64_t>, std::vector<std::string>>
+            turn_committed_audience;
+        std::vector<std::vector<std::string>> all_committed_turn_audiences;
+        if (!engram_refs.empty() &&
             persistence::detail::table_exists(conn.raw(), "source_unit_meta")) {
             persistence::Stmt sq(
                 conn.raw(),
-                "SELECT COALESCE(session_id,''), COALESCE(audience_json,'[]') "
-                "FROM source_unit_meta WHERE tenant_id=?1 AND engram_ref=?2");
+                "SELECT COALESCE(session_id,''), COALESCE(turn_index, -1), "
+                "       COALESCE(audience_json,'[]') "
+                "FROM source_unit_meta WHERE tenant_id=?1 AND engram_ref=?2 "
+                "ORDER BY rowid ASC");
             for (const auto& eng : engram_refs) {
                 if (eng.empty()) continue;
                 sqlite3_reset(sq.raw());
@@ -1237,10 +1253,104 @@ SharedSourceEventOutcome retain_shared_source_event(
                 sq.bind(tenant_id, eng);
                 while (sq.step_row()) {
                     const std::string sess = column_string(sq.raw(), 0);
-                    const auto aud = parse_audience_json(column_string(sq.raw(), 1));
-                    if (!sess.empty() && !aud.empty() && !session_committed_audience.contains(sess)) {
-                        session_committed_audience.emplace(sess, aud);
+                    const std::int64_t tidx = sqlite3_column_int64(sq.raw(), 1);
+                    auto aud = parse_audience_json(column_string(sq.raw(), 2));
+                    if (!aud.empty()) {
+                        all_committed_turn_audiences.push_back(aud);
+                        if (!sess.empty()) {
+                            turn_committed_audience.try_emplace({sess, tidx}, std::move(aud));
+                        }
                     }
+                }
+            }
+        }
+
+        auto lookup_committed_turn_audience =
+            [&](const nlohmann::json& turn_obj) -> const std::vector<std::string>* {
+            const std::string sess = turn_obj.value("session_id", std::string());
+            const std::int64_t tidx =
+                (turn_obj.contains("turn_index") && turn_obj["turn_index"].is_number_integer())
+                    ? turn_obj["turn_index"].get<std::int64_t>()
+                    : -1;
+            if (!sess.empty()) {
+                if (const auto it = turn_committed_audience.find({sess, tidx});
+                    it != turn_committed_audience.end() && !it->second.empty()) {
+                    return &it->second;
+                }
+            }
+            if (!engram_refs.empty() && !turn_committed_audience.empty()) {
+                return nullptr;
+            }
+            return committed_audience.empty() ? nullptr : &committed_audience;
+        };
+
+        auto is_compatible_legacy_group_turn = [&](std::size_t idx,
+                                                   const std::vector<std::string>& comm_aud) -> bool {
+            if (idx >= turn_incoming_members.size() || comm_aud.empty()) {
+                return false;
+            }
+            const auto& inc = turn_incoming_members[idx];
+            if (inc.empty()) {
+                return false;
+            }
+            const std::set<std::string> comm_set(comm_aud.begin(), comm_aud.end());
+            for (const auto& exp_m : turn_explicit_members[idx]) {
+                if (!comm_set.contains(exp_m)) {
+                    return false;
+                }
+            }
+            const bool comm_subset_inc =
+                std::ranges::all_of(comm_set, [&](const std::string& m) { return inc.contains(m); });
+            if (comm_subset_inc) {
+                return true;
+            }
+            const bool inc_subset_comm =
+                std::ranges::all_of(inc, [&](const std::string& m) { return comm_set.contains(m); });
+            if (inc_subset_comm) {
+                return true;
+            }
+            if (idx < turn_group_ids.size() && !turn_group_ids[idx].empty() &&
+                persistence::detail::table_exists(conn.raw(), "cognizer_group_membership")) {
+                std::set<std::string> hist_members = turn_explicit_members[idx];
+                persistence::Stmt mq(
+                    conn.raw(),
+                    "SELECT cognizer_id FROM cognizer_group_membership "
+                    "WHERE tenant_id=?1 AND group_id=?2");
+                for (const auto& gid : turn_group_ids[idx]) {
+                    sqlite3_reset(mq.raw());
+                    sqlite3_clear_bindings(mq.raw());
+                    mq.bind(tenant_id, gid);
+                    while (mq.step_row()) {
+                        const std::string m = column_string(mq.raw(), 0);
+                        if (!m.empty()) {
+                            hist_members.insert(m);
+                        }
+                    }
+                }
+                const bool has_overlap =
+                    std::ranges::any_of(inc, [&](const std::string& m) { return comm_set.contains(m); });
+                const bool hist_covers_comm =
+                    std::ranges::all_of(comm_set, [&](const std::string& m) {
+                        return hist_members.contains(m);
+                    });
+                if (has_overlap && hist_covers_comm) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        bool can_substitute_legacy_groups =
+            any_turn_has_group && existing.request_sha256.empty() && !committed_audience.empty();
+        if (can_substitute_legacy_groups) {
+            for (std::size_t i = 0; i < canonical_turns.size(); ++i) {
+                if (i >= turn_has_group.size() || !turn_has_group[i]) {
+                    continue;
+                }
+                const auto* comm_turn = lookup_committed_turn_audience(canonical_turns[i]);
+                if (comm_turn == nullptr || !is_compatible_legacy_group_turn(i, *comm_turn)) {
+                    can_substitute_legacy_groups = false;
+                    break;
                 }
             }
         }
@@ -1251,12 +1361,8 @@ SharedSourceEventOutcome retain_shared_source_event(
                 if (i >= turn_has_group.size() || !turn_has_group[i]) {
                     continue;
                 }
-                const std::string sess = sub[i].value("session_id", std::string());
-                const auto it = session_committed_audience.find(sess);
-                if (it != session_committed_audience.end() && !it->second.empty()) {
-                    sub[i]["audience"] = it->second;
-                } else if (!committed_audience.empty()) {
-                    sub[i]["audience"] = committed_audience;
+                if (const auto* comm_turn = lookup_committed_turn_audience(sub[i])) {
+                    sub[i]["audience"] = *comm_turn;
                 }
             }
             return sub;
@@ -1312,7 +1418,7 @@ SharedSourceEventOutcome retain_shared_source_event(
                 return false;
             };
 
-            if (!hash_matches && any_turn_has_group && !committed_audience.empty()) {
+            if (!hash_matches && can_substitute_legacy_groups) {
                 hash_matches = matches_doc_variants(
                     build_substituted_turns(canonical_turns), existing.receipt_version == 1);
             }
@@ -1320,7 +1426,7 @@ SharedSourceEventOutcome retain_shared_source_event(
                 std::vector<nlohmann::json> candidate_turns = {
                     legacy_turns, canonical_turns, micro_trim_turns, micro_pad_turns
                 };
-                if (any_turn_has_group && !committed_audience.empty()) {
+                if (can_substitute_legacy_groups) {
                     candidate_turns.push_back(build_substituted_turns(legacy_turns));
                     candidate_turns.push_back(build_substituted_turns(micro_trim_turns));
                     candidate_turns.push_back(build_substituted_turns(micro_pad_turns));
@@ -1329,6 +1435,74 @@ SharedSourceEventOutcome retain_shared_source_event(
                     if (matches_doc_variants(t_arr, /*v1_ts_variants=*/true)) {
                         hash_matches = true;
                         break;
+                    }
+                }
+                if (!hash_matches) {
+                    std::vector<std::vector<std::string>> per_turn_obs(canonical_turns.size());
+                    std::size_t combo_count = 1U;
+                    for (std::size_t i = 0; i < canonical_turns.size(); ++i) {
+                        auto push_obs = [&](const std::string& val) {
+                            if (std::ranges::find(per_turn_obs[i], val) == per_turn_obs[i].end()) {
+                                per_turn_obs[i].push_back(val);
+                            }
+                        };
+                        if (i < turn_norm_obs.size() && turn_norm_obs[i].has_value()) {
+                            push_obs(*turn_norm_obs[i]);
+                            if (i < turn_raw_obs.size() && turn_raw_obs[i].has_value()) {
+                                push_obs(*turn_raw_obs[i]);
+                            }
+                            push_obs(truncate_utc_to_microseconds(*turn_norm_obs[i], false));
+                            push_obs(truncate_utc_to_microseconds(*turn_norm_obs[i], true));
+                        }
+                        if (!per_turn_obs[i].empty()) {
+                            if (combo_count > 64U / per_turn_obs[i].size()) {
+                                combo_count = 65U;
+                                break;
+                            }
+                            combo_count *= per_turn_obs[i].size();
+                        }
+                    }
+                    if (combo_count > 1U && combo_count <= 64U) {
+                        auto check_obs_combos = [&](const nlohmann::json& base_turns) {
+                            nlohmann::json work = base_turns;
+                            std::vector<std::size_t> active_indices;
+                            for (std::size_t i = 0; i < per_turn_obs.size(); ++i) {
+                                if (!per_turn_obs[i].empty()) {
+                                    active_indices.push_back(i);
+                                }
+                            }
+                            std::vector<std::size_t> choices(active_indices.size(), 0U);
+                            for (;;) {
+                                for (std::size_t k = 0; k < active_indices.size(); ++k) {
+                                    const std::size_t tidx = active_indices[k];
+                                    work[tidx]["observed_at"] = per_turn_obs[tidx][choices[k]];
+                                }
+                                if (matches_doc_variants(work, /*v1_ts_variants=*/true)) {
+                                    return true;
+                                }
+                                std::size_t pos = active_indices.size();
+                                while (pos > 0U) {
+                                    --pos;
+                                    const std::size_t tidx = active_indices[pos];
+                                    if (choices[pos] + 1U < per_turn_obs[tidx].size()) {
+                                        ++choices[pos];
+                                        break;
+                                    }
+                                    choices[pos] = 0U;
+                                }
+                                if (pos == 0U &&
+                                    (active_indices.empty() || choices[0] == 0U)) {
+                                    break;
+                                }
+                            }
+                            return false;
+                        };
+                        if (can_substitute_legacy_groups &&
+                            check_obs_combos(build_substituted_turns(canonical_turns))) {
+                            hash_matches = true;
+                        } else if (check_obs_combos(canonical_turns)) {
+                            hash_matches = true;
+                        }
                     }
                 }
             }
@@ -1340,7 +1514,7 @@ SharedSourceEventOutcome retain_shared_source_event(
         }
 
         const nlohmann::json validation_turns =
-            any_turn_has_group && !committed_audience.empty()
+            can_substitute_legacy_groups
                 ? build_substituted_turns(canonical_turns)
                 : canonical_turns;
         try {
@@ -1351,8 +1525,49 @@ SharedSourceEventOutcome retain_shared_source_event(
             throw std::invalid_argument(err.what());
         }
 
+        // P1 #6: Replay must enforce BOTH allowed_holders AND per-turn required_holder
+        // against every committed turn's audience (not just the event-wide union).
+        std::vector<std::vector<std::string>> effective_turn_audiences = all_committed_turn_audiences;
+        if (effective_turn_audiences.empty()) {
+            for (const auto& vt : validation_turns) {
+                if (vt.contains("audience") && vt["audience"].is_array()) {
+                    std::vector<std::string> turn_aud;
+                    for (const auto& m : vt["audience"]) {
+                        if (m.is_string()) {
+                            turn_aud.push_back(m.get<std::string>());
+                        }
+                    }
+                    if (!turn_aud.empty()) {
+                        effective_turn_audiences.push_back(std::move(turn_aud));
+                    }
+                }
+            }
+            if (effective_turn_audiences.empty() && !committed_audience.empty()) {
+                effective_turn_audiences.push_back(committed_audience);
+            }
+        }
+        for (const auto& member : committed_audience) {
+            if (!allowed.contains(member)) {
+                throw std::invalid_argument(
+                    "retain_shared_source_event: committed audience member outside allowed_holders");
+            }
+        }
+        for (const auto& turn_aud : effective_turn_audiences) {
+            for (const auto& member : turn_aud) {
+                if (!allowed.contains(member)) {
+                    throw std::invalid_argument(
+                        "retain_shared_source_event: committed audience member outside allowed_holders");
+                }
+            }
+            if (!required_holder.empty() &&
+                std::ranges::find(turn_aud, std::string(required_holder)) == turn_aud.end()) {
+                throw std::invalid_argument(
+                    "retain_shared_source_event: handle holder outside committed turn audience");
+            }
+        }
         if (!required_holder.empty() && !committed_audience.empty() &&
-            !std::ranges::binary_search(committed_audience, std::string(required_holder))) {
+            std::ranges::find(committed_audience, std::string(required_holder)) ==
+                committed_audience.end()) {
             throw std::invalid_argument(
                 "retain_shared_source_event: handle holder outside committed audience");
         }
@@ -1710,11 +1925,19 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
                 int rank = 1;
                 if (id_matches(canonical_cid)) {
                     matched_hash = canonical_cid;
-                    rank = (stored_cid == canonical_cid || stored_cid.empty()) ? 0 : 1;
+                    rank = (!stored_cid.empty() && stored_cid == canonical_cid) ? 0 : 1;
                 } else if (id_matches(primary_cid)) {
                     matched_hash = primary_cid;
+                    rank = (!stored_cid.empty() &&
+                            (stored_cid == canonical_cid || stored_cid == matched_hash))
+                        ? 0
+                        : 1;
                 } else if (id_matches(legacy_cid)) {
                     matched_hash = legacy_cid;
+                    rank = (!stored_cid.empty() &&
+                            (stored_cid == canonical_cid || stored_cid == matched_hash))
+                        ? 0
+                        : 1;
                 } else {
                     continue;
                 }
@@ -1733,8 +1956,8 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
             continue;
         }
         std::ranges::sort(state.candidates, [](const RankedUnit& a, const RankedUnit& b) {
-            return std::tie(a.rank, a.unit.content_id, a.unit.engram_ref, a.unit.clause_id) <
-                   std::tie(b.rank, b.unit.content_id, b.unit.engram_ref, b.unit.clause_id);
+            return std::tie(a.rank, a.unit.engram_ref, a.unit.clause_id, a.unit.content_id) <
+                   std::tie(b.rank, b.unit.engram_ref, b.unit.clause_id, b.unit.content_id);
         });
         out[req_id] = std::move(state.candidates.front().unit);
     }

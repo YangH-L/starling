@@ -13,10 +13,13 @@
 #include "starling/tom/common_ground_writer.hpp"
 #include "starling/vector/source_vector_index.hpp"
 #include "starling/vector/vector_index.hpp"
+#include "starling/vector/vector_math.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -1312,6 +1315,148 @@ TEST(RetrievalPlanner, CrossHolderOwnerCheckHintIneligibleSemanticRefillMalforme
     ASSERT_FALSE(r_cg.abstained);
     ASSERT_EQ(r_cg.entries.size(), 1u);
     EXPECT_EQ(r_cg.entries[0].row.id, "s-cg-vol");
+}
+
+TEST(RetrievalPlanner, ZvecMaxWantRefillAndGroundPerceivedByOwnerGuard) {
+    // 1. P2 #10: semantic_index max_want counts UNION of statement_vectors + zvec_vectors.
+    class ZvecTableTestIndex final : public vector::VectorIndex {
+    public:
+        void insert(persistence::Connection& conn, std::string_view stmt_id,
+                    std::string_view tenant_id, const std::vector<float>& vec) override {
+            sqlite3_stmt* raw = nullptr;
+            ASSERT_EQ(sqlite3_prepare_v2(
+                conn.raw(),
+                "INSERT INTO zvec_vectors(tenant_id,stmt_id,vector_blob,deleted) VALUES(?1,?2,?3,0)",
+                -1, &raw, nullptr), SQLITE_OK);
+            persistence::StmtHandle h(raw);
+            persistence::detail::bind_sv(h.get(), 1, tenant_id);
+            persistence::detail::bind_sv(h.get(), 2, stmt_id);
+            const std::string blob = vector::to_blob(vec);
+            sqlite3_bind_blob(h.get(), 3, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+            ASSERT_EQ(sqlite3_step(h.get()), SQLITE_DONE);
+        }
+        std::vector<vector::ScoredId> search_topk(persistence::Connection& conn,
+                                                  const std::vector<float>& query, int k,
+                                                  const vector::SearchScope& scope) override {
+            if (k <= 0) return {};
+            const std::string sql =
+                "SELECT zv.stmt_id, zv.vector_blob FROM zvec_vectors zv "
+                "JOIN statements s ON s.id=zv.stmt_id AND s.tenant_id=zv.tenant_id "
+                "WHERE zv.tenant_id=:scope_tenant AND zv.deleted=0" +
+                vector::search_scope_sql_where("s");
+            sqlite3_stmt* raw = nullptr;
+            EXPECT_EQ(sqlite3_prepare_v2(conn.raw(), sql.c_str(), -1, &raw, nullptr), SQLITE_OK);
+            persistence::StmtHandle h(raw);
+            const int tidx = sqlite3_bind_parameter_index(h.get(), ":scope_tenant");
+            persistence::detail::bind_sv(h.get(), tidx, scope.tenant_id);
+            vector::bind_search_scope_where(h.get(), scope);
+            std::vector<vector::ScoredId> out;
+            while (sqlite3_step(h.get()) == SQLITE_ROW) {
+                std::string sid = persistence::detail::column_text_exact(h.get(), 0);
+                const void* bp = sqlite3_column_blob(h.get(), 1);
+                const int bb = sqlite3_column_bytes(h.get(), 1);
+                std::string blob(static_cast<const char*>(bp), static_cast<std::size_t>(bb));
+                out.push_back({std::move(sid), vector::cosine(query, vector::from_blob(blob))});
+            }
+            std::sort(out.begin(), out.end(),
+                      [](const vector::ScoredId& a, const vector::ScoredId& b) { return a.score > b.score; });
+            if (static_cast<int>(out.size()) > k) out.resize(static_cast<std::size_t>(k));
+            return out;
+        }
+        void remove(persistence::Connection&, std::string_view, std::string_view) override {}
+    };
+
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    embedding::StubEmbeddingAdapter emb{8};
+    ZvecTableTestIndex zv_idx;
+    SemanticRetriever sem(*adapter, emb, zv_idx);
+    RetrievalPlanner planner(*adapter, sem);
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    conn.exec(
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-zv','default','user_provided','store','standard','public','zv','facade','1','1',0,'[]',1,'hzv','keep','2026-06-01T00:00:00Z');");
+    frontier.record_presence_from_statement("default", {"alice", "bob"}, "eng-zv", "2026-06-01T00:00:00Z", conn);
+
+    // 25 bad-claim higher-vector-score rows only in zvec_vectors (0 rows in statement_vectors) + 1 good row.
+    const auto qv = emb.embed("zv_probe").vector;
+    for (int i = 0; i < 25; ++i) {
+        const std::string id = "s-zv-bad-" + std::to_string(i);
+        insert_statement(conn, id.c_str(), "alice", "NoMatchSub", "prefers", "zv_probe",
+                         "consolidated", 0.5, "2026-06-05T00:00:00Z", R"(["alice","bob"])");
+        conn.exec(("UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-zv\"}]', "
+                   "semantic_claim_json='{\"broken\":true}' WHERE id='" + id + "'").c_str());
+        zv_idx.insert(conn, id, "default", qv);
+    }
+    insert_statement(conn, "s-zv-good", "alice", "Pier", "likes", "zv_probe",
+                     "consolidated", 0.8, "2026-06-01T00:00:00Z", R"(["alice","bob"])");
+    conn.exec("UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-zv\"}]' WHERE id='s-zv-good'");
+    auto lower_vec = qv;
+    lower_vec[0] += 0.2f;
+    zv_idx.insert(conn, "s-zv-good", "default", lower_vec);
+
+    PlannerQuery q;
+    q.tenant_id = "default";
+    q.querier = "alice";
+    q.perspective = "alice";
+    q.intent = QueryIntent::FACT_LOOKUP;
+    q.subject_id = "NoMatchSub";
+    q.predicate = "prefers";
+    q.text = "zv_probe";
+    q.as_of_iso8601 = kNow;
+    q.k = 1;
+    q.trace_id = "tr-zv";
+    q.query_id = "qy-zv";
+    const auto res_zv = planner.run(q);
+    ASSERT_FALSE(res_zv.abstained);
+    ASSERT_EQ(res_zv.entries.size(), 1u);
+    EXPECT_EQ(res_zv.entries[0].row.id, "s-zv-good");
+
+    // 2. P2 #14: Ground todos & conflicts exclude statements whose non-empty perceived_by_json
+    //    includes viewer ('bob') while omitting owning holder ('alice').
+    insert_statement(conn, "c-bad-pb", "alice", "alice", "promises", "hidden_todo",
+                     "consolidated", 0.8, "2026-06-01T00:00:00Z", R"(["bob"])");
+    insert_statement(conn, "c-good-pb", "alice", "alice", "promises", "visible_todo",
+                     "consolidated", 0.8, "2026-06-01T00:00:00Z", R"(["alice","bob"])");
+    conn.exec(
+        "UPDATE statements SET modality='COMMITS', evidence_json='[{\"engram_ref\":\"eng-zv\"}]' "
+        "WHERE id IN ('c-bad-pb','c-good-pb');"
+        "INSERT INTO commitments(stmt_id,tenant_id,deadline,state,broken_count,created_at,updated_at) VALUES"
+        "('c-bad-pb','default','2026-06-20T00:00:00Z','ACTIVE',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('c-good-pb','default','2026-06-20T00:00:00Z','ACTIVE',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');");
+
+    insert_statement(conn, "s-cfl-bad", "alice", "Harbor", "status", "closed",
+                     "consolidated", 0.8, "2026-06-01T00:00:00Z", R"(["bob"])");
+    insert_statement(conn, "s-cfl-good", "alice", "Harbor", "status", "open",
+                     "consolidated", 0.9, "2026-06-01T00:00:00Z", R"(["alice","bob"])");
+    conn.exec(
+        "UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-zv\"}]' WHERE id IN ('s-cfl-bad','s-cfl-good');"
+        "INSERT INTO statement_edges(id,tenant_id,src_id,dst_id,edge_kind,weight,created_at) VALUES"
+        "('e-pb-cfl','default','s-cfl-good','s-cfl-bad','conflicts_with',1.0,'2026-06-01T00:00:00Z');");
+
+    PlannerQuery q_g;
+    q_g.tenant_id = "default";
+    q_g.querier = "alice";
+    q_g.perspective = "bob";
+    q_g.intent = QueryIntent::FACT_LOOKUP;
+    q_g.subject_id = "Harbor";
+    q_g.predicate = "status";
+    q_g.as_of_iso8601 = kNow;
+    q_g.k = 5;
+    q_g.trace_id = "tr-g";
+    q_g.query_id = "qy-g";
+    const auto res_g = planner.run(q_g);
+    ASSERT_FALSE(res_g.abstained);
+    ASSERT_EQ(res_g.entries.size(), 1u);
+    EXPECT_EQ(res_g.entries[0].row.id, "s-cfl-good");
+    EXPECT_NE(res_g.entries[0].label, ContextPackLabel::CONFLICT);
+    std::string ground_detail;
+    for (const auto& st : res_g.receipt.plan_steps) {
+        if (st.step == "ground") ground_detail = st.detail;
+    }
+    EXPECT_EQ(ground_detail, "common=0 todo=1 conflict=0");
 }
 
 }  // namespace starling::retrieval

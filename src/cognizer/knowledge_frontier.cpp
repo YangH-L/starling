@@ -266,6 +266,50 @@ void insert_frontier_fact(
         "ff:", {tenant_id, cognizer_id, fact_kind, ref_tag, ref_val});
     const std::string norm_ts = normalize_ts(asserted_at);
 
+    if (statement_id.has_value() || source_engram_id.has_value()) {
+        sqlite3_stmt* sel_raw = nullptr;
+        const char* sel_sql =
+            "SELECT id FROM cognizer_frontier_facts "
+            "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND fact_kind = ?3 "
+            "  AND statement_id IS ?4 AND source_engram_id IS ?5 "
+            "ORDER BY rowid ASC LIMIT 1";
+        if (sqlite3_prepare_v2(conn.raw(), sel_sql, -1, &sel_raw, nullptr) != SQLITE_OK) {
+            throw make_sqlite_error(conn.raw(), "insert_frontier_fact: select prepare");
+        }
+        StmtHandle sel_h(sel_raw);
+        bind_sv(sel_h.get(), 1, tenant_id);
+        bind_sv(sel_h.get(), 2, cognizer_id);
+        bind_sv(sel_h.get(), 3, fact_kind);
+        if (statement_id) bind_sv(sel_h.get(), 4, *statement_id);
+        else              sqlite3_bind_null(sel_h.get(), 4);
+        if (source_engram_id) bind_sv(sel_h.get(), 5, *source_engram_id);
+        else                  sqlite3_bind_null(sel_h.get(), 5);
+        const int sel_rc = sqlite3_step(sel_h.get());
+        if (sel_rc == SQLITE_ROW) {
+            const std::string existing_id = column_text_exact(sel_h.get(), 0);
+            sqlite3_stmt* upd_raw = nullptr;
+            const char* upd_sql =
+                "UPDATE cognizer_frontier_facts "
+                "SET asserted_at = ?1, metadata_json = ?2 "
+                "WHERE id = ?3 AND tenant_id = ?4";
+            if (sqlite3_prepare_v2(conn.raw(), upd_sql, -1, &upd_raw, nullptr) != SQLITE_OK) {
+                throw make_sqlite_error(conn.raw(), "insert_frontier_fact: update prepare");
+            }
+            StmtHandle upd_h(upd_raw);
+            bind_sv(upd_h.get(), 1, norm_ts);
+            bind_sv(upd_h.get(), 2, metadata_json);
+            bind_sv(upd_h.get(), 3, existing_id);
+            bind_sv(upd_h.get(), 4, tenant_id);
+            if (sqlite3_step(upd_h.get()) != SQLITE_DONE) {
+                throw make_sqlite_error(conn.raw(), "insert_frontier_fact: update step");
+            }
+            return;
+        }
+        if (sel_rc != SQLITE_DONE) {
+            throw make_sqlite_error(conn.raw(), "insert_frontier_fact: select step");
+        }
+    }
+
     sqlite3_stmt* raw = nullptr;
     const char* sql =
         "INSERT OR IGNORE INTO cognizer_frontier_facts "
@@ -434,7 +478,8 @@ void collect_witnesses(sqlite3* db,
         if (sqlite3_prepare_v2(
                 db,
                 "SELECT COALESCE(s.subject_id, ''), COALESCE(e.participants_json, '[]'), "
-                "       COALESCE(s.evidence_json, '[]'), COALESCE(NULLIF(s.observed_at, ''), s.created_at) "
+                "       COALESCE(s.evidence_json, '[]'), COALESCE(NULLIF(s.observed_at, ''), s.created_at), "
+                "       s.id "
                 "FROM statements s "
                 "JOIN episodic_events e ON e.statement_id = s.id AND e.tenant_id = s.tenant_id "
                 "WHERE s.tenant_id = ?1 "
@@ -446,11 +491,13 @@ void collect_witnesses(sqlite3* db,
             StmtHandle h(raw);
             bind_sv(h.get(), 1, tenant_id);
             bind_sv(h.get(), 2, like_pattern);
+            const bool has_ps = table_exists(db, "perception_state");
             while (sqlite3_step(h.get()) == SQLITE_ROW) {
                 const std::string subj = column_text_exact(h.get(), 0);
                 const std::string participants = column_text_exact(h.get(), 1);
                 const std::string ev = column_text_exact(h.get(), 2);
                 const std::string ts = column_text_exact(h.get(), 3);
+                const std::string stmt_row_id = column_text_exact(h.get(), 4);
                 if (!evidence_mentions_engram(ev, engram_id)) {
                     continue;
                 }
@@ -461,6 +508,30 @@ void collect_witnesses(sqlite3* db,
                     update_earliest_ts(
                         earliest_independent_ts,
                         !ts.empty() ? std::string_view(ts) : std::string_view(engram_created_at));
+                    continue;
+                }
+                if (has_ps && !stmt_row_id.empty()) {
+                    sqlite3_stmt* ps_raw = nullptr;
+                    if (sqlite3_prepare_v2(
+                            db,
+                            "SELECT COALESCE(observed_at, '') FROM perception_state "
+                            "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND source_event_id = ?3 LIMIT 1",
+                            -1, &ps_raw, nullptr) == SQLITE_OK) {
+                        StmtHandle ps_h(ps_raw);
+                        bind_sv(ps_h.get(), 1, tenant_id);
+                        bind_sv(ps_h.get(), 2, cognizer_id);
+                        bind_sv(ps_h.get(), 3, stmt_row_id);
+                        if (sqlite3_step(ps_h.get()) == SQLITE_ROW) {
+                            const std::string ps_obs = column_text_exact(ps_h.get(), 0);
+                            authorized_independent = true;
+                            update_earliest_ts(
+                                earliest_independent_ts,
+                                (!ps_obs.empty() && persistence::canonical_utc_timestamp_key(ps_obs).has_value())
+                                    ? std::string_view(ps_obs)
+                                    : (!ts.empty() ? std::string_view(ts)
+                                                   : std::string_view(engram_created_at)));
+                        }
+                    }
                 }
             }
         }

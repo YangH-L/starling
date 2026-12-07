@@ -13,6 +13,7 @@
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/retrieval/source_retriever.hpp"
 #include "starling/vector/source_vector_index.hpp"
 #include "starling/vector/vector_index.hpp"
 
@@ -576,18 +577,41 @@ TEST(MemoryDigest, UpgradedV40AndV41PreserveDigestAndHolderCutoffsAffectDigest) 
     const std::string base41 = digest(native_db->connection(), kTenant);
     EXPECT_EQ(base41, digest(up41_db->connection(), kTenant));
 
-    // Genuine v40 -> v42 upgrade (before shared_source_events / content_id / witness_provenance existed).
+    // P1 #2: source_unit_meta.content_id IS hashed in v41+ digests, so changing content_id changes digest!
+    {
+        up41_db->connection().exec(
+            "UPDATE source_unit_meta SET content_id='cid-mutated' WHERE engram_ref='eng-mig'");
+        EXPECT_NE(base41, digest(up41_db->connection(), kTenant));
+    }
+
+    // Genuine v40 -> latest upgrade (before shared_source_events / content_id / witness_provenance existed).
     auto native40_equiv = make_adapter();
     auto up40_db = make_adapter();
+    const std::string v40_payload =
+        "@starling/source-turn-v3 {\"speaker\":\"alice\",\"text\":\"parity40\","
+        "\"audience\":[\"alice\"],\"session_id\":\"s-v40\",\"turn_index\":0,"
+        "\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-01-01T00:00:00Z\"}";
+    const std::string expected_v40_cid = retrieval::legacy_raw_source_unit_content_id(
+        "s-v40", 0, "alice", "parity40", {"alice"}, "2026-01-01T00:00:00Z", "source_time");
     for (auto* ad : {native40_equiv.get(), up40_db.get()}) {
         auto& conn = ad->connection();
         insert_engram(conn, "eng-v40", "ch-v40");
+        {
+            persistence::Stmt pl(conn.raw(),
+                "UPDATE engrams SET payload_inline=?1 WHERE id='eng-v40' AND tenant_id='default'");
+            sqlite3_bind_blob(pl.raw(), 1, v40_payload.data(),
+                              static_cast<int>(v40_payload.size()), SQLITE_TRANSIENT);
+            pl.step_done();
+        }
         insert_statement(conn, StatementSpec{.id = "s-v40", .object_value = "parity40", .engram_id = "eng-v40"});
-        ASSERT_EQ(sqlite3_exec(
-            conn.raw(),
+        persistence::Stmt sum_ins(conn.raw(),
             "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
             "audience_json,turn_index,observed_at,provenance,content_id) "
-            "VALUES('default','eng-v40','c0','alice','s-v40','[\"alice\"]',0,'2026-01-01T00:00:00Z','source_time','cid-v40');"
+            "VALUES('default','eng-v40','c0','alice','s-v40','[\"alice\"]',0,'2026-01-01T00:00:00Z','source_time',?1)");
+        sum_ins.bind(expected_v40_cid);
+        sum_ins.step_done();
+        ASSERT_EQ(sqlite3_exec(
+            conn.raw(),
             "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) "
             "VALUES('p-v40','default','alice','eng-v40','2026-01-01T00:00:00Z','default','legacy');",
             nullptr, nullptr, nullptr), SQLITE_OK);
@@ -606,8 +630,11 @@ TEST(MemoryDigest, UpgradedV40AndV41PreserveDigestAndHolderCutoffsAffectDigest) 
         "ALTER TABLE events DROP COLUMN audience_json;"
         "DELETE FROM migration_data_state WHERE name='backfill_source_content_ids_v1';"
         "DELETE FROM schema_migrations WHERE version >= 41;");
+    const std::string frozen_v40_digest = digest(up40_db->connection(), kTenant);
     persistence::MigrationRunner(up40_db->connection().raw()).migrate_to_latest();
-    EXPECT_EQ(digest(native40_equiv->connection(), kTenant), digest(up40_db->connection(), kTenant));
+    const std::string upgraded_v40_digest = digest(up40_db->connection(), kTenant);
+    EXPECT_EQ(frozen_v40_digest, upgraded_v40_digest);
+    EXPECT_EQ(digest(native40_equiv->connection(), kTenant), upgraded_v40_digest);
 
     // P2 #17: holder_read_cutoffs changes ARE reflected in library_digest!
     native_db->connection().exec(

@@ -1070,6 +1070,12 @@ ClearTenantOutcome clear_tenant(persistence::SqliteAdapter& adapter,
             cleanup_tombstones.bind(tenant_id);
             cleanup_tombstones.step_done();
         }
+        try {
+            out.vectors_removed += static_cast<std::int64_t>(
+                index->clear_tenant_external(tenant_id));
+        } catch (const std::exception&) {
+            ++out.vector_remove_failed;
+        }
     }
     return out;
 }

@@ -134,9 +134,6 @@ void handle_statement_written(
                 stmt_holder_id        = column_text_exact(h.get(), 2);
             }
         }
-        if (observed_at.empty()) {
-            observed_at = iso8601_utc(std::chrono::system_clock::now());
-        }
 
         // Parse perceived_by array.
         std::vector<std::string> perceived_by;
@@ -166,8 +163,11 @@ void handle_statement_written(
         std::vector<GrantTarget> grants;
         grants.reserve(perceived_by.size());
         if (audience_authoritative) {
-            for (const auto& cog : perceived_by) {
-                grants.push_back(GrantTarget{cog, observed_at, "authoritative"});
+            if (!observed_at.empty() &&
+                persistence::canonical_utc_timestamp_key(observed_at).has_value()) {
+                for (const auto& cog : perceived_by) {
+                    grants.push_back(GrantTarget{cog, observed_at, "authoritative"});
+                }
             }
         } else {
             for (const auto& cog : perceived_by) {
@@ -184,13 +184,23 @@ void handle_statement_written(
                     if (w.saw_metadata && cog != stmt_holder_id) {
                         continue;
                     }
+                    if (!observed_at.empty() &&
+                        persistence::canonical_utc_timestamp_key(observed_at).has_value()) {
+                        grants.push_back(GrantTarget{cog, observed_at, "statement_inferred"});
+                    }
+                    continue;
                 }
-                std::string grant_ts = observed_at;
-                if (w.authorized && w.earliest_witness_ts.has_value() && !w.earliest_witness_ts->empty()) {
-                    grant_ts = max_ts(observed_at, *w.earliest_witness_ts);
+                if (!w.earliest_witness_ts.has_value() ||
+                    w.earliest_witness_ts->empty() ||
+                    !persistence::canonical_utc_timestamp_key(*w.earliest_witness_ts).has_value()) {
+                    // Undated independent witness: never manufacture a dated authoritative
+                    // presence/grant from statement.observed_at or wall-clock now().
+                    continue;
                 }
-                const std::string provenance = w.authorized ? "authoritative" : "statement_inferred";
-                grants.push_back(GrantTarget{cog, std::move(grant_ts), provenance});
+                std::string grant_ts = observed_at.empty()
+                    ? *w.earliest_witness_ts
+                    : max_ts(observed_at, *w.earliest_witness_ts);
+                grants.push_back(GrantTarget{cog, std::move(grant_ts), "authoritative"});
             }
         }
 
@@ -206,8 +216,10 @@ void handle_statement_written(
             stats.presence_log_writes++;
 
             // 3. update_last_seen_at for each cognizer in grants.
-            hub.update_last_seen_at(grant.cognizer_id, tenant_id, grant.grant_ts);
-            stats.last_seen_updates++;
+            if (!grant.grant_ts.empty()) {
+                hub.update_last_seen_at(grant.cognizer_id, tenant_id, grant.grant_ts);
+                stats.last_seen_updates++;
+            }
         }
     }
 
@@ -265,7 +277,7 @@ void handle_evidence_appended(
     }
     if (adapter_name.empty()) return;
 
-    std::string fallback_observed_at = iso8601_utc(std::chrono::system_clock::now());
+    std::string fallback_observed_at;
     if (!engram_created_at.empty()) {
         if (const auto norm = persistence::normalize_utc_timestamp(engram_created_at, /*require_tz=*/false)) {
             fallback_observed_at = *norm;
@@ -397,7 +409,8 @@ void handle_evidence_appended(
         const std::string ep_like = "%" + escaped_ep + "%";
         const char* ep_sql =
             "SELECT COALESCE(s.subject_id, ''), COALESCE(e.participants_json, '[]'), "
-            "       COALESCE(s.evidence_json, '[]'), COALESCE(NULLIF(s.observed_at, ''), s.created_at) "
+            "       COALESCE(s.evidence_json, '[]'), COALESCE(NULLIF(s.observed_at, ''), s.created_at), "
+            "       s.id "
             "FROM statements s "
             "JOIN episodic_events e ON e.statement_id = s.id AND e.tenant_id = s.tenant_id "
             "WHERE s.tenant_id = ?1 "
@@ -412,11 +425,13 @@ void handle_evidence_appended(
         StmtHandle ep_h(ep_raw);
         bind_sv(ep_h.get(), 1, tenant_id);
         bind_sv(ep_h.get(), 2, ep_like);
+        const bool has_ps = starling::persistence::detail::table_exists(conn.raw(), "perception_state");
         while (sqlite3_step(ep_h.get()) == SQLITE_ROW) {
             const std::string subj = column_text_exact(ep_h.get(), 0);
             const std::string parts = column_text_exact(ep_h.get(), 1);
             const std::string ev = column_text_exact(ep_h.get(), 2);
             const std::string ts = column_text_exact(ep_h.get(), 3);
+            const std::string stmt_row_id = column_text_exact(ep_h.get(), 4);
             const auto refs = nlohmann::json::parse(
                 ev.empty() ? "[]" : ev, nullptr, /*allow_exceptions=*/false);
             bool matches_engram = false;
@@ -439,6 +454,27 @@ void handle_evidence_appended(
                 : std::string_view(fallback_observed_at);
             record_min_ts(recipient_earliest_ts, subj, eff_ts, fallback_observed_at);
             (void)add_json_array_recipients(parts, eff_ts);
+            if (has_ps && !stmt_row_id.empty()) {
+                sqlite3_stmt* ps_raw = nullptr;
+                if (sqlite3_prepare_v2(
+                        conn.raw(),
+                        "SELECT cognizer_id, COALESCE(observed_at, '') FROM perception_state "
+                        "WHERE tenant_id = ?1 AND source_event_id = ?2",
+                        -1, &ps_raw, nullptr) == SQLITE_OK) {
+                    StmtHandle ps_h(ps_raw);
+                    bind_sv(ps_h.get(), 1, tenant_id);
+                    bind_sv(ps_h.get(), 2, stmt_row_id);
+                    while (sqlite3_step(ps_h.get()) == SQLITE_ROW) {
+                        const std::string witness = column_text_exact(ps_h.get(), 0);
+                        const std::string ps_obs = column_text_exact(ps_h.get(), 1);
+                        const std::string_view ps_ts =
+                            (!ps_obs.empty() && persistence::canonical_utc_timestamp_key(ps_obs).has_value())
+                                ? std::string_view(ps_obs)
+                                : eff_ts;
+                        record_min_ts(recipient_earliest_ts, witness, ps_ts, fallback_observed_at);
+                    }
+                }
+            }
         }
     }
 
@@ -530,6 +566,9 @@ void handle_evidence_appended(
     }
 
     if (recipient_earliest_ts.empty()) {
+        if (fallback_observed_at.empty()) {
+            return;
+        }
         // Standalone engram with no recorded holder/audience: isolate under a reserved
         // synthetic namespace so no real holder matching tenant_id inherits access.
         const std::string synthetic_holder = "__system_tenant__:" + tenant_id;

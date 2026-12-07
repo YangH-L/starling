@@ -8,9 +8,6 @@ ALTER TABLE shared_source_events
 ALTER TABLE shared_source_events
     ADD COLUMN receipt_version INTEGER NOT NULL DEFAULT 1;
 
-ALTER TABLE shared_source_events
-    ADD COLUMN request_sha256 TEXT NOT NULL DEFAULT '';
-
 CREATE TABLE IF NOT EXISTS holder_read_cutoffs (
     tenant_id TEXT NOT NULL,
     holder_id TEXT NOT NULL,
@@ -57,6 +54,5 @@ CREATE TABLE IF NOT EXISTS zvec_vectors (
     tenant_id TEXT NOT NULL,
     stmt_id TEXT NOT NULL,
     vector_blob BLOB NOT NULL,
-    deleted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tenant_id, stmt_id)
 );

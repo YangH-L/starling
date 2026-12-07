@@ -119,7 +119,7 @@ def test_0040_adds_only_the_column_and_old_rows_read_blank(tmp_path):
 
     mem = _mem(db)                                        # 打开即迁移到最新
     mem.close()
-    assert _schema_version(db) == 42 == _core.latest_schema_version()
+    assert _schema_version(db) == 44 == _core.latest_schema_version()
     after_info, after_indexes = _table_shape(db)
     # 只在末尾追加 0040 incarnation 与 0041 audience_json:TEXT NOT NULL DEFAULT '',不在主键里;原有列、主键、索引都不变。
     assert after_info[:-2] == before_info
@@ -195,10 +195,10 @@ def test_digest_is_unchanged_across_0040(tmp_path):
     before = _read_only_digest(db)
     rows_before = _rows(db, COLUMNS_39)
 
-    mem = _mem(db)                                        # 迁到最新 (42)
+    mem = _mem(db)                                        # 迁到最新 (44)
     after = mem.digest()
     mem.close()
-    assert _schema_version(db) == 42 == _core.latest_schema_version()
+    assert _schema_version(db) == 44 == _core.latest_schema_version()
     assert _rows(db, COLUMNS_39) == rows_before
     assert after == before == _read_only_digest(db)
     assert before != hashlib.sha256(b'{"events":[],"statement_vectors":[],"statements":[]}').hexdigest()
