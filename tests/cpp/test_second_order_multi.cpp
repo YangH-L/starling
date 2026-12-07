@@ -523,4 +523,57 @@ TEST(RememberEventAudience, ConflictOnPendingRetryAndHolderCheck) {
               1);
 }
 
+TEST(SecondOrderMulti, NonBooleanAudienceAuthoritativeDoesNotThrow) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+
+    auto seed_bare = [&](const std::string& stmt_id,
+                         const std::string& ev_id,
+                         int seq,
+                         const std::string& payload_json) {
+        {
+            persistence::Stmt ins(
+                conn.raw(),
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,"
+                "predicate,object_kind,object_value,canonical_object_hash,"
+                "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+                "salience,affect_json,activation,last_accessed,provenance,evidence_json,"
+                "perceived_by_json,consolidation_state,review_status,nesting_depth,"
+                "created_at,updated_at) VALUES("
+                "?1,'default','alice','FIRST_PERSON','entity','proj','status',"
+                "'str',?2,?3,'v1','believes','pos',0.8,"
+                "'2026-06-12T09:00:00Z',0.5,'{}',0.0,'2026-06-12T09:00:00Z',"
+                "'user_input','[]','[\"alice\",\"bob\"]','consolidated','approved',0,"
+                "'2026-06-12T09:00:00Z','2026-06-12T09:00:00Z')");
+            ins.bind(stmt_id, "val-" + stmt_id, "h-" + stmt_id);
+            ins.step_done();
+        }
+        {
+            persistence::Stmt ev(
+                conn.raw(),
+                "INSERT INTO bus_events(event_id,tenant_id,event_type,primary_id,"
+                "aggregate_id,outbox_sequence,idempotency_key,payload_json,created_at) "
+                "VALUES(?1,'default','statement.written',?2,?2,?3,?4,?5,'2026-06-12T09:00:00Z')");
+            ev.bind(ev_id, stmt_id, seq, "ik-" + ev_id, payload_json);
+            ev.step_done();
+        }
+    };
+
+    seed_bare("nb-null", "ev-nb-null", 900101,
+              R"({"stmt_id":"nb-null","engram_ref_id":"","audience_authoritative":null})");
+    seed_bare("nb-str", "ev-nb-str", 900102,
+              R"({"stmt_id":"nb-str","engram_ref_id":"","audience_authoritative":"true"})");
+
+    belief_tracker::TickStats stats{};
+    ASSERT_NO_THROW(stats = belief_tracker::tick_one_batch(*adapter));
+    EXPECT_EQ(stats.events_processed, 2);
+    EXPECT_EQ(stats.second_order_written, 2);
+    EXPECT_EQ(count_rows(
+        conn,
+        "SELECT COUNT(*) FROM statements WHERE holder_id='bob' "
+        "AND subject_id='alice' AND provenance='tom_inferred'"),
+        2);
+}
+
 }  // namespace starling::tom

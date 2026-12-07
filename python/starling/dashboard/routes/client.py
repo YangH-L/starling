@@ -16,9 +16,9 @@ from __future__ import annotations
 import dataclasses
 import logging
 import sqlite3
-from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from pathlib import Path
 from typing import Literal
 
 from anyio import to_thread
@@ -343,62 +343,73 @@ def _recall(engine, holder: str, args: _RecallArgs):
 
 
 def _remember_event(engine, holder: str, args: _RememberEventArgs):
-    if args.audience is not None and holder not in args.audience:
-        raise _fail("invalid_request")
+    if args.audience is not None:
+        if holder.startswith("group:") or holder not in args.audience:
+            raise _fail("invalid_request")
     extra = {"audience": args.audience} if args.audience is not None else {}
     return engine.remember_event(args.key, args.text, holder=holder, interlocutor=args.interlocutor,
                                  epoch=args.epoch, **extra)
 
 
-def _group_contains_holder(engine, args: _RetainSourceTurnsArgs, turn: dict, holder: str,
-                           group_ids: list[str]) -> bool:
+def _group_contains_holder(conn: sqlite3.Connection, engine, args: _RetainSourceTurnsArgs, turn: dict,
+                           holder: str, group_ids: list[str]) -> bool:
     """Resolve `group:` entries at the exact `when` timestamp C++ uses for `group_members_at`."""
-    db_path = getattr(engine, "_db_path", None)
-    if not db_path or db_path == ":memory:":
-        return False
     obs = turn.get("observed_at")
     when = obs if isinstance(obs, str) and obs else None
-    with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
-        conn.execute("PRAGMA busy_timeout = 5000")
-        if when is None:
-            row = conn.execute(
-                "SELECT created_at FROM shared_source_events WHERE tenant_id=? AND event_key=?",
-                (engine.tenant, args.key),
-            ).fetchone()
-            if row is not None and row[0]:
-                when = str(row[0])
-            elif args.created_at:
-                when = args.created_at
-            else:
-                seq = int(engine.next_seq())
-                base = datetime.fromisoformat(
-                    args.epoch.replace("Z", "+00:00") if args.epoch.endswith("Z") else args.epoch
-                )
-                if base.tzinfo is None:
-                    base = base.replace(tzinfo=timezone.utc)
-                when = (base.astimezone(timezone.utc) + timedelta(seconds=seq)).strftime(
-                    "%Y-%m-%dT%H:%M:%SZ"
-                )
-        placeholders = ",".join("?" for _ in group_ids)
-        hit = conn.execute(
-            f"SELECT 1 FROM cognizer_group_membership "
-            f"WHERE tenant_id = ? AND cognizer_id = ? AND group_id IN ({placeholders}) "
-            f"AND joined_at <= ? AND (left_at IS NULL OR left_at > ?) LIMIT 1",
-            (engine.tenant, holder, *group_ids, when, when),
+    if when is None:
+        row = conn.execute(
+            "SELECT created_at FROM shared_source_events WHERE tenant_id=? AND event_key=?",
+            (engine.tenant, args.key),
         ).fetchone()
-        return hit is not None
+        if row is not None and row[0]:
+            when = str(row[0])
+        elif args.created_at:
+            when = args.created_at
+        else:
+            seq = int(engine.next_seq())
+            base = datetime.fromisoformat(
+                args.epoch.replace("Z", "+00:00") if args.epoch.endswith("Z") else args.epoch
+            )
+            if base.tzinfo is None:
+                base = base.replace(tzinfo=timezone.utc)
+            when = (base.astimezone(timezone.utc) + timedelta(seconds=seq)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+    placeholders = ",".join("?" for _ in group_ids)
+    hit = conn.execute(
+        f"SELECT 1 FROM cognizer_group_membership "
+        f"WHERE tenant_id = ? AND cognizer_id = ? AND group_id IN ({placeholders}) "
+        f"AND joined_at <= ? AND (left_at IS NULL OR left_at > ?) LIMIT 1",
+        (engine.tenant, holder, *group_ids, when, when),
+    ).fetchone()
+    return hit is not None
 
 
 def _retain_source_turns(engine, holder: str, args: _RetainSourceTurnsArgs):
-    if holder not in args.allowed_holders:
+    if holder.startswith("group:") or holder not in args.allowed_holders:
         raise _fail("invalid_request")
-    for turn in args.turns:
-        members = [m.strip() for m in turn["audience"]]
-        if holder in members:
-            continue
-        group_ids = [m[6:] for m in members if m.startswith("group:")]
-        if not group_ids or not _group_contains_holder(engine, args, turn, holder, group_ids):
-            raise _fail("invalid_request")
+    ro_conn: sqlite3.Connection | None = None
+    try:
+        for turn in args.turns:
+            members = [m.strip() for m in turn["audience"]]
+            direct_members = [m for m in members if not m.startswith("group:")]
+            if holder in direct_members:
+                continue
+            group_ids = [m[6:] for m in members if m.startswith("group:")]
+            if not group_ids:
+                raise _fail("invalid_request")
+            if ro_conn is None:
+                db_path = getattr(engine, "_db_path", None)
+                if not db_path or db_path == ":memory:":
+                    raise _fail("invalid_request")
+                db_uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+                ro_conn = sqlite3.connect(db_uri, uri=True)
+                ro_conn.execute("PRAGMA busy_timeout = 5000")
+            if not _group_contains_holder(ro_conn, engine, args, turn, holder, group_ids):
+                raise _fail("invalid_request")
+    finally:
+        if ro_conn is not None:
+            ro_conn.close()
     return engine.retain_source_turns(
         args.key,
         args.turns,

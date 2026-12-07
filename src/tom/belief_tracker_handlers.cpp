@@ -112,7 +112,10 @@ void handle_statement_written(
     // 记账之后无条件触发（保证首条语句在场已落库，且无 engram_ref 的遗留单测
     // 夹具仍能抵达二阶入口；内部自带受众门控、永久幂等与双限流，异常自吞）。
     {
-        const bool audience_authoritative = j.value("audience_authoritative", true);
+        const bool audience_authoritative =
+            j.contains("audience_authoritative") && j["audience_authoritative"].is_boolean()
+                ? j["audience_authoritative"].get<bool>()
+                : true;
         const auto so = second_order::maybe_persist_second_order(
             conn, tenant_id, stmt_id, audience_authoritative);
         if (so.persisted) {

@@ -722,3 +722,148 @@ def test_all_six_remote_memory_methods_roundtrip(tmp_path):
         finally:
             ro_client.close()
             client.close()
+
+
+def test_group_prefix_holder_cannot_spoof_membership(tmp_path):
+    app, _fakes = _make_app(tmp_path)
+    with TestClient(app) as tc:
+        tc.app.state.pool._monotonic_ms = _Clock()
+        client = _connect_tc(tc)
+        try:
+            client.create_world("w1")
+            mem_group = client.open("w1", holder="group:vip")
+            try:
+                with pytest.raises(WorldError) as turn_err:
+                    mem_group.retain_source_turns(
+                        "spoof-turn",
+                        [{
+                            "speaker": "alice",
+                            "text": "VIP secret",
+                            "session_id": "s1",
+                            "turn_index": 0,
+                            "audience": ["group:vip"],
+                            "observed_at": "2026-06-01T00:00:01Z",
+                        }],
+                        ["group:vip", "alice"],
+                    )
+                assert turn_err.value.code == "invalid_request"
+
+                # Confirm raw HTTP status is 400 invalid_request as well.
+                resp = tc.post(
+                    f"{API}/call",
+                    json={
+                        "handle_id": mem_group._handle_id,
+                        "method": "retain_source_turns",
+                        "args": {
+                            "key": "spoof-turn-http",
+                            "turns": [{
+                                "speaker": "alice",
+                                "text": "VIP secret",
+                                "session_id": "s1",
+                                "turn_index": 0,
+                                "audience": ["group:vip"],
+                                "observed_at": "2026-06-01T00:00:01Z",
+                            }],
+                            "allowed_holders": ["group:vip", "alice"],
+                        },
+                    },
+                )
+                assert resp.status_code == 400
+                assert resp.json()["code"] == "invalid_request"
+
+                with pytest.raises(WorldError) as rem_err:
+                    mem_group.remember_event(
+                        "spoof-rem",
+                        "VIP secret",
+                        interlocutor="alice",
+                        audience=["group:vip"],
+                    )
+                assert rem_err.value.code == "invalid_request"
+            finally:
+                mem_group.close()
+        finally:
+            client.close()
+
+
+def test_retain_source_turns_group_uri_escaping_and_single_connection(tmp_path, monkeypatch):
+    from starling.dashboard.routes import client as client_routes
+
+    special_dir = tmp_path / "dir #1 %20 test"
+    special_dir.mkdir()
+    monkeypatch.setenv("STARLING_DATA_DIR", str(special_dir))
+    app, _fakes = _make_app(special_dir)
+    with TestClient(app) as tc:
+        tc.app.state.pool._monotonic_ms = _Clock()
+        client = _connect_tc(tc)
+        try:
+            client.create_world("w1")
+            with tc.app.state.pool.lease("w1") as eng:
+                eng._core.frontier.record_group_membership(
+                    eng.tenant, "alice", "team", "2026-01-01T00:00:00Z", eng._core.conn
+                )
+                eng._core.frontier.record_group_membership(
+                    eng.tenant, "bob", "team", "2026-01-01T00:00:00Z", eng._core.conn
+                )
+                eng = None
+
+            real_connect = client_routes.sqlite3.connect
+            ro_uris: list[str] = []
+
+            def spy_connect(database, *args, **kwargs):
+                if kwargs.get("uri") and isinstance(database, str) and "mode=ro" in database:
+                    ro_uris.append(database)
+                return real_connect(database, *args, **kwargs)
+
+            monkeypatch.setattr(client_routes.sqlite3, "connect", spy_connect)
+
+            alice_mem = client.open("w1", holder="alice")
+            try:
+                res = alice_mem.retain_source_turns(
+                    "grp-special-dir",
+                    [
+                        {
+                            "speaker": "alice",
+                            "text": "Turn 1 for team",
+                            "session_id": "s1",
+                            "turn_index": 0,
+                            "audience": ["group:team"],
+                            "observed_at": "2026-06-01T00:00:01Z",
+                        },
+                        {
+                            "speaker": "bob",
+                            "text": "Turn 2 for team",
+                            "session_id": "s1",
+                            "turn_index": 1,
+                            "audience": ["group:team"],
+                            "observed_at": "",
+                        },
+                    ],
+                    ["alice", "bob"],
+                )
+                assert res.outcome == "accepted"
+                assert res.turns == 2
+                assert len(ro_uris) == 1
+                assert "dir%20%231%20%2520%20test" in ro_uris[0]
+            finally:
+                alice_mem.close()
+
+            carol_mem = client.open("w1", holder="carol")
+            try:
+                with pytest.raises(WorldError) as err:
+                    carol_mem.retain_source_turns(
+                        "grp-nonmember",
+                        [{
+                            "speaker": "alice",
+                            "text": "Carol not in team",
+                            "session_id": "s1",
+                            "turn_index": 0,
+                            "audience": ["group:team"],
+                            "observed_at": "2026-06-01T00:00:01Z",
+                        }],
+                        ["alice", "bob", "carol"],
+                    )
+                assert err.value.code == "invalid_request"
+            finally:
+                carol_mem.close()
+        finally:
+            client.close()
