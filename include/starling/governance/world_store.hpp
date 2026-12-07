@@ -225,6 +225,7 @@ struct WorldStats {
     std::string world_time;           // 见 snapshot_world_time
     std::int64_t holders = 0;         // statements 里该租户的 COUNT(DISTINCT holder_id)
     std::string last_write_at;        // statements 里该租户的 MAX(created_at)；没有行时为空串
+    std::int64_t source_units = 0;    // source_unit_meta 里该租户的 COUNT(*)；表不存在为 0
 };
 // 只读打开 db_path（mode=ro；freeze 见 persistence::ReadOnlyFreeze，裁定 R36：调用方手里有记录时传
 // read_only_freeze_for(rec)，登记前的新目录传 Frozen，其余默认 Shared）。库文件不存在时返回全 0 的统计，不抛异常。

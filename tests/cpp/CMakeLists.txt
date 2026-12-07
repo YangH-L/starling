@@ -160,6 +160,7 @@ add_executable(starling_tests
     test_working_set.cpp
     test_memory_ops.cpp
     test_memory_events.cpp
+    test_shared_source_events.cpp
     test_memory_digest.cpp
     test_converse_phases.cpp
     test_remember_phases.cpp

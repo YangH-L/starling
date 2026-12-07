@@ -562,6 +562,9 @@ std::unique_ptr<persistence::SqliteAdapter> make_adapter_at_0038() {
     auto& conn = adapter->connection();
     exec_script(conn, "DROP TABLE events");
     exec_script(conn, kEvents0038Ddl);
+    exec_script(conn, "DROP TABLE IF EXISTS shared_source_events");
+    exec_script(conn, "DROP INDEX IF EXISTS idx_source_unit_meta_content_id");
+    exec_script(conn, "ALTER TABLE source_unit_meta DROP COLUMN content_id");
     exec_script(conn, "DELETE FROM schema_migrations WHERE version >= 39");
     return adapter;
 }

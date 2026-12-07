@@ -1,0 +1,513 @@
+#include "starling/cognizer/knowledge_frontier.hpp"
+#include "starling/extractor/claim_contract.hpp"
+#include "starling/extractor/fake_llm_adapter.hpp"
+#include "starling/governance/world_store.hpp"
+#include "starling/governance/write_gate.hpp"
+#include "starling/memory/memory_events.hpp"
+#include "starling/memory/memory_ops.hpp"
+#include "starling/persistence/migration_runner.hpp"
+#include "starling/persistence/sqlite_adapter.hpp"
+#include "starling/persistence/stmt.hpp"
+#include "starling/retrieval/source_retriever.hpp"
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+#include <sqlite3.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace starling::memoryops {
+namespace {
+
+using Json = nlohmann::json;
+namespace fs = std::filesystem;
+
+constexpr const char* kTenant = "default";
+constexpr const char* kEpoch = "2026-01-01T00:00:00Z";
+constexpr const char* kCannedJson =
+    R"JSON([{"holder":"alice","holder_perspective":"FIRST_PERSON","subject":"Bob","predicate":"responsible_for","object":"auth","modality":"BELIEVES","polarity":"POS","nesting_depth":0}])JSON";
+
+std::unique_ptr<persistence::SqliteAdapter> make_adapter() {
+    auto adapter = persistence::SqliteAdapter::open(":memory:");
+    persistence::MigrationRunner(adapter->connection().raw()).migrate_to_latest();
+    return adapter;
+}
+
+std::int64_t count_rows(persistence::Connection& conn, const char* sql) {
+    persistence::Stmt stmt(conn.raw(), sql);
+    EXPECT_TRUE(stmt.step_row());
+    return sqlite3_column_int64(stmt.raw(), 0);
+}
+
+std::string text_cell(persistence::Connection& conn, const char* sql, std::string_view arg) {
+    persistence::Stmt stmt(conn.raw(), sql);
+    stmt.bind(arg);
+    if (!stmt.step_row()) {
+        return {};
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    const auto* raw = reinterpret_cast<const char*>(sqlite3_column_text(stmt.raw(), 0));
+    return raw != nullptr ? std::string(raw) : std::string();
+}
+
+Json make_turn(std::string_view speaker, std::string_view text, std::string_view session_id,
+               std::int64_t turn_index, const std::vector<std::string>& audience,
+               std::optional<std::string_view> observed_at = std::nullopt,
+               std::optional<std::string_view> provenance = std::nullopt) {
+    Json turn = {
+        {"speaker", speaker},
+        {"text", text},
+        {"session_id", session_id},
+        {"turn_index", turn_index},
+        {"audience", audience},
+        {"turn_id", nullptr},
+    };
+    if (observed_at.has_value()) {
+        turn["observed_at"] = *observed_at;
+    } else {
+        turn["observed_at"] = nullptr;
+    }
+    if (provenance.has_value()) {
+        turn["provenance"] = *provenance;
+    }
+    return turn;
+}
+
+class TempDir {
+public:
+    TempDir() {
+        static std::atomic<int> counter{0};
+        path_ = fs::temp_directory_path() /
+                ("starling-shared-source-" + std::to_string(::getpid()) + "-" +
+                 std::to_string(++counter));
+        fs::remove_all(path_);
+        fs::create_directories(path_);
+    }
+    ~TempDir() {
+        std::error_code err;
+        fs::remove_all(path_, err);
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+    TempDir(TempDir&&) = delete;
+    TempDir& operator=(TempDir&&) = delete;
+
+    [[nodiscard]] const fs::path& path() const { return path_; }
+
+private:
+    fs::path path_;
+};
+
+void seed_unit_with_cid(persistence::Connection& conn, std::string_view engram_id,
+                        std::string_view content_id, std::string_view speaker,
+                        std::string_view text, const std::vector<std::string>& audience,
+                        std::string_view observed_at) {
+    const Json turn = {
+        {"speaker", speaker},
+        {"text", text},
+        {"audience", audience},
+        {"session_id", "scene-manual"},
+        {"turn_index", 0},
+        {"provenance", "source_time"},
+        {"turn_id", nullptr},
+        {"observed_at", observed_at},
+    };
+    const std::string payload =
+        extractor::claim_source_turn_payload(Json::array({turn}).dump(), false, false);
+    const std::string hash = "hash-" + std::string(engram_id);
+
+    persistence::Stmt ins_eng(
+        conn.raw(),
+        "INSERT INTO engrams(id,tenant_id,adapter_name,source_item_id,source_version,chunk_index,"
+        "content_hash,source_kind,ingest_policy,ingest_mode,privacy_class,retention_mode,"
+        "payload_inline,created_at) "
+        "VALUES(?1,?2,'manual',?1,'1',0,?3,'user_input','store','whole_record','internal',"
+        "'audit_retain',?4,?5)");
+    ins_eng.bind(engram_id, kTenant, hash, payload, observed_at);
+    ins_eng.step_done();
+
+    persistence::Stmt ins_meta(
+        conn.raw(),
+        "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+        "audience_json,turn_index,observed_at,provenance,content_id) "
+        "VALUES(?1,?2,'c0',?3,'scene-manual',?4,0,?5,'source_time',?6)");
+    ins_meta.bind(kTenant, engram_id, speaker, Json(audience).dump(), observed_at, content_id);
+    ins_meta.step_done();
+
+    for (const auto& who : audience) {
+        const std::string pid = who + ":" + std::string(engram_id);
+        persistence::Stmt ins_pres(
+            conn.raw(),
+            "INSERT OR IGNORE INTO cognizer_presence_log"
+            "(id,tenant_id,cognizer_id,engram_id,observed_at,channel) "
+            "VALUES(?1,?2,?3,?4,?5,'default')");
+        ins_pres.bind(pid, kTenant, who, engram_id, observed_at);
+        ins_pres.step_done();
+    }
+}
+
+}  // namespace
+
+TEST(SharedSourceEvents, IdempotentAcceptAndConflict) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+
+    const Json empty_aud = Json::array({
+        make_turn("alice", "no listeners", "s1", 0, {}, "2026-01-01T00:00:00Z", "source_time"),
+    });
+    EXPECT_THROW(
+        (void)retain_shared_source_event(*adapter, kTenant, "ev-empty", {"alice"},
+                                         empty_aud.dump(), "", kEpoch),
+        std::invalid_argument);
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM shared_source_events"), 0);
+
+    const Json turns = Json::array({
+        make_turn("alice", "the gate key is under the pine", "s1", 0, {"bob", "alice"},
+                  "2026-01-01T00:05:00Z", "source_time"),
+    });
+    const auto first = retain_shared_source_event(*adapter, kTenant, "ev-1", {"alice", "bob"},
+                                                  turns.dump(), "", kEpoch);
+    EXPECT_EQ(first.outcome, "accepted");
+    EXPECT_EQ(first.documents, 1U);
+    EXPECT_EQ(first.turns, 1U);
+    EXPECT_EQ(first.audience_rows, 2U);
+    EXPECT_EQ(first.seq, 0);
+    EXPECT_EQ(first.created_at, kEpoch);
+    ASSERT_EQ(first.engram_refs.size(), 1U);
+    ASSERT_EQ(first.unit_content_ids.size(), 1U);
+    EXPECT_EQ(first.unit_content_ids[0].size(), 64U);
+    EXPECT_EQ(first.unit_content_ids[0],
+              retrieval::source_unit_content_id(
+                  "s1", 0, "alice", "the gate key is under the pine",
+                  std::vector<std::string>{"alice", "bob"},
+                  "2026-01-01T00:05:00Z", "source_time"));
+    EXPECT_EQ(text_cell(conn, "SELECT content_id FROM source_unit_meta WHERE tenant_id=?1",
+                        kTenant),
+              first.unit_content_ids[0]);
+
+    // Advance next_seq via another event to verify idempotent retry preserves original seq/clock.
+    const Json other_turns = Json::array({
+        make_turn("bob", "copy that", "s1", 1, {"alice", "bob"},
+                  "2026-01-01T00:06:00Z", "source_time"),
+    });
+    const auto other = retain_shared_source_event(*adapter, kTenant, "ev-other", {"alice", "bob"},
+                                                  other_turns.dump(), "", kEpoch);
+    EXPECT_EQ(other.outcome, "accepted");
+    EXPECT_EQ(other.seq, 1);
+
+    const Json retry_turns = Json::array({
+        make_turn("alice", "the gate key is under the pine", "s1", 0, {"alice", "bob"},
+                  "2026-01-01T00:05:00Z", "source_time"),
+    });
+    const auto retry = retain_shared_source_event(*adapter, kTenant, "ev-1", {"alice", "bob"},
+                                                  retry_turns.dump(), "", kEpoch);
+    EXPECT_EQ(retry.outcome, "idempotent");
+    EXPECT_EQ(retry.seq, first.seq);
+    EXPECT_EQ(retry.created_at, first.created_at);
+    EXPECT_EQ(retry.engram_refs, first.engram_refs);
+    EXPECT_EQ(retry.unit_content_ids, first.unit_content_ids);
+    EXPECT_EQ(retry.documents, first.documents);
+    EXPECT_EQ(retry.turns, first.turns);
+    EXPECT_EQ(retry.audience_rows, first.audience_rows);
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM shared_source_events"), 2);
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM source_unit_meta"), 2);
+
+    // Same key with changed text must throw EventConflict.
+    const Json changed_turns = Json::array({
+        make_turn("alice", "the gate key is under the oak", "s1", 0, {"alice", "bob"},
+                  "2026-01-01T00:05:00Z", "source_time"),
+    });
+    EXPECT_THROW(
+        (void)retain_shared_source_event(*adapter, kTenant, "ev-1", {"alice", "bob"},
+                                         changed_turns.dump(), "", kEpoch),
+        EventConflict);
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM shared_source_events"), 2);
+}
+
+TEST(SharedSourceEvents, V4ObserverOnlyRoundTrip) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+
+    const Json narrator_turn = Json::array({
+        make_turn("", "A bell rings in the square.", "scene-v4", 0, {"bob"},
+                  "2026-02-01T00:00:00Z", "source_time"),
+    });
+    const Json bystander_turn = Json::array({
+        make_turn("alice", "Bob heard Alice from across the yard.", "scene-v4", 1, {"bob"},
+                  "2026-02-01T00:01:00Z", "source_time"),
+    });
+
+    // v3 strict mode rejects both empty speaker and speaker outside audience.
+    EXPECT_THROW((void)extractor::claim_source_turn_payload(narrator_turn.dump(), false, false),
+                 std::runtime_error);
+    EXPECT_THROW((void)extractor::claim_source_turn_payload(bystander_turn.dump(), false, false),
+                 std::runtime_error);
+    EXPECT_THROW((void)retain_shared_source_event(*adapter, kTenant, "v3-reject-empty", {"bob"},
+                                                  narrator_turn.dump(), "", kEpoch, false),
+                 std::runtime_error);
+    EXPECT_THROW((void)retain_shared_source_event(*adapter, kTenant, "v3-reject-outside",
+                                                  {"alice", "bob"}, bystander_turn.dump(), "",
+                                                  kEpoch, false),
+                 std::runtime_error);
+
+    // v4 observer-only allows both and round-trips through claim_source_units.
+    const std::string v4_payload =
+        extractor::claim_source_turn_payload(narrator_turn.dump(), false, true);
+    EXPECT_EQ(v4_payload.rfind("@starling/source-turn-v4 ", 0), 0U);
+    const auto parsed_units = Json::parse(extractor::claim_source_units(v4_payload));
+    ASSERT_EQ(parsed_units.size(), 1U);
+    EXPECT_EQ(parsed_units[0]["speaker"], "");
+    EXPECT_EQ(parsed_units[0]["utterance"], "A bell rings in the square.");
+    EXPECT_EQ(parsed_units[0]["audience"], Json::array({"bob"}));
+
+    const Json combined = Json::array({narrator_turn[0], bystander_turn[0]});
+    const auto saved = retain_shared_source_event(
+        *adapter, kTenant, "v4-ok", {"alice", "bob"}, combined.dump(), "", kEpoch, true);
+    EXPECT_EQ(saved.outcome, "accepted");
+    EXPECT_EQ(saved.documents, 1U);
+    EXPECT_EQ(saved.turns, 2U);
+    EXPECT_EQ(saved.audience_rows, 1U);
+    ASSERT_EQ(saved.engram_refs.size(), 1U);
+    ASSERT_EQ(saved.unit_content_ids.size(), 2U);
+
+    const std::string stored_payload =
+        text_cell(conn, "SELECT CAST(payload_inline AS TEXT) FROM engrams WHERE id=?1",
+                  saved.engram_refs[0]);
+    EXPECT_EQ(stored_payload.rfind("@starling/source-turn-v4 ", 0), 0U);
+    const auto stored_units = Json::parse(extractor::claim_source_units(stored_payload));
+    ASSERT_EQ(stored_units.size(), 2U);
+    EXPECT_EQ(stored_units[0]["speaker"], "");
+    EXPECT_EQ(stored_units[0]["utterance"], "A bell rings in the square.");
+    EXPECT_EQ(stored_units[1]["speaker"], "alice");
+    EXPECT_EQ(stored_units[1]["utterance"], "Bob heard Alice from across the yard.");
+
+    // Presence and resolution are strictly scoped to audience (bob), never alice.
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    const auto bob_units = resolve_source_units(
+        *adapter, frontier, kTenant, "bob", saved.unit_content_ids, "2026-02-01T00:05:00Z");
+    ASSERT_TRUE(bob_units.at(saved.unit_content_ids[0]).has_value());
+    EXPECT_EQ(bob_units.at(saved.unit_content_ids[0])->speaker, "");
+    EXPECT_EQ(bob_units.at(saved.unit_content_ids[0])->text, "A bell rings in the square.");
+    ASSERT_TRUE(bob_units.at(saved.unit_content_ids[1]).has_value());
+    EXPECT_EQ(bob_units.at(saved.unit_content_ids[1])->speaker, "alice");
+
+    const auto alice_units = resolve_source_units(
+        *adapter, frontier, kTenant, "alice", saved.unit_content_ids, "2026-02-01T00:05:00Z");
+    EXPECT_FALSE(alice_units.at(saved.unit_content_ids[0]).has_value());
+    EXPECT_FALSE(alice_units.at(saved.unit_content_ids[1]).has_value());
+}
+
+TEST(SharedSourceEvents, LogicalClockMonotonicityAcrossTables) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    EXPECT_EQ(next_seq(conn, kTenant), 0);
+
+    extractor::FakeLLMAdapter llm;
+    llm.set_default_response(extractor::LLMResponse{.raw_xml = kCannedJson, .ok = true});
+    RememberParams params;
+    params.tenant_id = kTenant;
+    params.holder_id = "alice";
+    params.interlocutor = "bob";
+    params.adapter_name = "facade";
+    params.source_prefix = "mem-";
+
+    const auto ev0 =
+        remember_event(*adapter, llm, params, RememberPrompts{}, "right-0", "Bob owns auth", kEpoch);
+    EXPECT_EQ(ev0.outcome, "accepted");
+    EXPECT_EQ(next_seq(conn, kTenant), 1);
+
+    const Json shared_turn = Json::array({
+        make_turn("alice", "the lantern is lit", "s-clock", 0, {"alice", "bob"}),
+    });
+    const auto ev1 = retain_shared_source_event(*adapter, kTenant, "left-1", {"alice", "bob"},
+                                                shared_turn.dump(), "", kEpoch);
+    EXPECT_EQ(ev1.outcome, "accepted");
+    EXPECT_EQ(ev1.seq, 1);
+    EXPECT_EQ(ev1.created_at, "2026-01-01T00:00:01Z");
+    EXPECT_EQ(next_seq(conn, kTenant), 2);
+    EXPECT_EQ(text_cell(conn, "SELECT observed_at FROM source_unit_meta WHERE tenant_id=?1",
+                        kTenant),
+              "2026-01-01T00:00:01Z");
+    EXPECT_EQ(text_cell(conn, "SELECT provenance FROM source_unit_meta WHERE tenant_id=?1",
+                        kTenant),
+              "ingest_clock");
+
+    const auto ev2 = remember_event(*adapter, llm, params, RememberPrompts{}, "right-2",
+                                    "Bob reviewed auth", kEpoch);
+    EXPECT_EQ(ev2.outcome, "accepted");
+    EXPECT_EQ(next_seq(conn, kTenant), 3);
+
+    // Retrying left-1 after seq moved to 3 must stay idempotent with seq=1 and no clock drift.
+    const auto retry = retain_shared_source_event(*adapter, kTenant, "left-1", {"alice", "bob"},
+                                                  shared_turn.dump(), "", kEpoch);
+    EXPECT_EQ(retry.outcome, "idempotent");
+    EXPECT_EQ(retry.seq, 1);
+    EXPECT_EQ(retry.created_at, "2026-01-01T00:00:01Z");
+    EXPECT_EQ(retry.unit_content_ids, ev1.unit_content_ids);
+    EXPECT_EQ(next_seq(conn, kTenant), 3);
+}
+
+TEST(SharedSourceEvents, ResolveSourceUnitsIsolationAndPrefixAmbiguity) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+
+    const Json shared_turns = Json::array({
+        make_turn("alice", "Meet at the library", "s-res", 0, {"alice", "bob"},
+                  "2026-02-01T00:00:00Z", "source_time"),
+    });
+    const Json private_turns = Json::array({
+        make_turn("bob", "Secret diary entry", "s-res", 1, {"bob"},
+                  "2026-02-01T00:01:00Z", "source_time"),
+    });
+    const auto shared = retain_shared_source_event(*adapter, kTenant, "k-shared", {"alice", "bob"},
+                                                   shared_turns.dump(), "", kEpoch);
+    const auto priv = retain_shared_source_event(*adapter, kTenant, "k-priv", {"bob"},
+                                                 private_turns.dump(), "", kEpoch);
+    const std::string& shared_cid = shared.unit_content_ids.at(0);
+    const std::string& priv_cid = priv.unit_content_ids.at(0);
+    const std::string shared_prefix = shared_cid.substr(0, 12);
+
+    // Before observed_at -> invisible.
+    const auto too_early = resolve_source_units(
+        *adapter, frontier, kTenant, "alice", {shared_cid, shared_prefix}, "2026-01-15T00:00:00Z");
+    EXPECT_FALSE(too_early.at(shared_cid).has_value());
+    EXPECT_FALSE(too_early.at(shared_prefix).has_value());
+
+    // For alice: shared unit resolves via full 64-hex and 12-hex prefix; bob's unit is missing.
+    const auto alice_res = resolve_source_units(
+        *adapter, frontier, kTenant, "alice", {shared_cid, shared_prefix, priv_cid, "not-a-hex-id"},
+        "2026-02-01T00:05:00Z");
+    ASSERT_TRUE(alice_res.at(shared_cid).has_value());
+    EXPECT_EQ(alice_res.at(shared_cid)->content_id, shared_cid);
+    EXPECT_EQ(alice_res.at(shared_cid)->engram_ref, shared.engram_refs[0]);
+    EXPECT_EQ(alice_res.at(shared_cid)->clause_id, "c0");
+    EXPECT_EQ(alice_res.at(shared_cid)->speaker, "alice");
+    EXPECT_EQ(alice_res.at(shared_cid)->text, "Meet at the library");
+    EXPECT_EQ(alice_res.at(shared_cid)->observed_at, "2026-02-01T00:00:00Z");
+    EXPECT_EQ(alice_res.at(shared_cid)->provenance, "source_time");
+
+    ASSERT_TRUE(alice_res.at(shared_prefix).has_value());
+    EXPECT_EQ(alice_res.at(shared_prefix)->content_id, shared_cid);
+    EXPECT_EQ(alice_res.at(shared_prefix)->text, "Meet at the library");
+    EXPECT_FALSE(alice_res.at(priv_cid).has_value());
+    EXPECT_FALSE(alice_res.at("not-a-hex-id").has_value());
+
+    // Bob can see his private unit.
+    const auto bob_res = resolve_source_units(
+        *adapter, frontier, kTenant, "bob", {priv_cid}, "2026-02-01T00:05:00Z");
+    ASSERT_TRUE(bob_res.at(priv_cid).has_value());
+    EXPECT_EQ(bob_res.at(priv_cid)->text, "Secret diary entry");
+
+    // Prefix collision across different holders does NOT leak to alice when only 1 is visible.
+    const std::string cid_a = "deadbeefcafe" + std::string(52, '0');
+    const std::string cid_b = "deadbeefcafe" + std::string(52, '1');
+    seed_unit_with_cid(conn, "eng-col-a", cid_a, "alice", "visible to alice", {"alice"},
+                       "2026-02-01T00:02:00Z");
+    seed_unit_with_cid(conn, "eng-col-b", cid_b, "bob", "private to bob", {"bob"},
+                       "2026-02-01T00:02:00Z");
+    const auto alice_single_prefix = resolve_source_units(
+        *adapter, frontier, kTenant, "alice", {"deadbeefcafe"}, "2026-02-01T00:05:00Z");
+    ASSERT_TRUE(alice_single_prefix.at("deadbeefcafe").has_value());
+    EXPECT_EQ(alice_single_prefix.at("deadbeefcafe")->content_id, cid_a);
+
+    // Two distinct visible units sharing the same 12-hex prefix must throw ambiguous_source_prefix.
+    const std::string cid_a2 = "deadbeefcafe" + std::string(52, '2');
+    seed_unit_with_cid(conn, "eng-col-a2", cid_a2, "alice", "second visible to alice", {"alice"},
+                       "2026-02-01T00:03:00Z");
+    try {
+        (void)resolve_source_units(*adapter, frontier, kTenant, "alice", {"deadbeefcafe"},
+                                   "2026-02-01T00:05:00Z");
+        FAIL() << "Expected std::invalid_argument";
+    } catch (const std::invalid_argument& err) {
+        EXPECT_EQ(std::string_view(err.what()), "ambiguous_source_prefix");
+    }
+}
+
+TEST(SharedSourceEvents, WorldStatsCountsSourceUnits) {
+    const TempDir tmp;
+    const std::string db_path = (tmp.path() / "world.db").string();
+    {
+        auto adapter = persistence::SqliteAdapter::open(db_path);
+        EXPECT_EQ(governance::world_stats(db_path, kTenant).source_units, 0);
+
+        const Json turns = Json::array({
+            make_turn("alice", "unit one", "s-stats", 0, {"alice", "bob"},
+                      "2026-01-01T00:00:00Z", "source_time"),
+            make_turn("bob", "unit two", "s-stats", 1, {"alice", "bob"},
+                      "2026-01-01T00:01:00Z", "source_time"),
+        });
+        (void)retain_shared_source_event(*adapter, kTenant, "ev-stats-1", {"alice", "bob"},
+                                         turns.dump(), "", kEpoch);
+
+        const Json other_turns = Json::array({
+            make_turn("carol", "other tenant unit", "s-stats", 0, {"carol"},
+                      "2026-01-01T00:02:00Z", "source_time"),
+        });
+        (void)retain_shared_source_event(*adapter, "other", "ev-stats-2", {"carol"},
+                                         other_turns.dump(), "", kEpoch);
+        adapter->close();
+    }
+
+    const auto stats = governance::world_stats(db_path, kTenant);
+    EXPECT_EQ(stats.source_units, 2);
+    EXPECT_EQ(governance::world_stats(db_path, "other").source_units, 1);
+    EXPECT_EQ(governance::world_stats(db_path, "missing").source_units, 0);
+
+    // Pre-0037 database without source_unit_meta returns source_units == 0 without throwing.
+    const std::string legacy_db = (tmp.path() / "legacy.db").string();
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open(legacy_db.c_str(), &raw), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(raw, "CREATE TABLE engrams(id TEXT, tenant_id TEXT, created_at TEXT);",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_close(raw);
+    EXPECT_EQ(governance::world_stats(legacy_db, kTenant).source_units, 0);
+}
+
+TEST(SharedSourceEvents, WriteGateAndClearTenantIsolation) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    const Json turns = Json::array({
+        make_turn("alice", "tenant one unit", "s-gate", 0, {"alice", "bob"},
+                  "2026-01-01T00:00:00Z", "source_time"),
+    });
+    const Json other_turns = Json::array({
+        make_turn("carol", "tenant two unit", "s-gate", 0, {"carol"},
+                  "2026-01-01T00:00:00Z", "source_time"),
+    });
+    ASSERT_EQ(retain_shared_source_event(*adapter, kTenant, "k1", {"alice", "bob"},
+                                         turns.dump(), "", kEpoch).outcome,
+              "accepted");
+    ASSERT_EQ(retain_shared_source_event(*adapter, "other", "k1", {"carol"},
+                                         other_turns.dump(), "", kEpoch).outcome,
+              "accepted");
+
+    adapter->set_write_admit([] { return false; });
+    EXPECT_THROW(
+        (void)retain_shared_source_event(*adapter, kTenant, "k2", {"alice"},
+                                         turns.dump(), "", kEpoch),
+        governance::WriteGateRejected);
+    adapter->set_write_admit({});
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM shared_source_events WHERE tenant_id='default'"),
+              1);
+
+    const auto cleared = clear_tenant(*adapter, kTenant);
+    EXPECT_EQ(cleared.deleted.at("shared_source_events"), 1);
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM shared_source_events WHERE tenant_id='default'"),
+              0);
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM shared_source_events WHERE tenant_id='other'"),
+              1);
+    EXPECT_EQ(next_seq(conn, kTenant), 0);
+    EXPECT_EQ(next_seq(conn, "other"), 1);
+}
+
+}  // namespace starling::memoryops

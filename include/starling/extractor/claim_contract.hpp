@@ -48,7 +48,9 @@ struct PredicateCatalog {
 // evidence inventory, not a linguistic clause parser.
 std::string claim_source_units(std::string_view payload);
 // Render validated source-owned metadata; bindings pass JSON without reimplementing it.
-std::string claim_source_turn_payload(std::string_view turns_json, bool preserve_invalid_time = false);
+std::string claim_source_turn_payload(std::string_view turns_json,
+                                      bool preserve_invalid_time = false,
+                                      bool allow_observer_only = false);
 // Shared calendar validation for explicit native query/registration timestamps.
 bool claim_is_explicit_utc_time(const std::string& value);
 // Shared strict parser for model envelopes and native stored evidence.

@@ -2,18 +2,24 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <ctime>
 #include <format>
+#include <set>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 #include <nlohmann/json.hpp>
 
 #include "starling/crypto/sha256.hpp"
 #include "starling/evidence/uuid_v4.hpp"
+#include "starling/extractor/claim_contract.hpp"
 #include "starling/governance/write_gate.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/retrieval/source_retriever.hpp"
 
 namespace starling::memoryops {
 
@@ -232,11 +238,104 @@ void require_pending_row_updated(persistence::Connection& conn, std::string_view
         "nothing was written (key=" + std::string(key) + ")");
 }
 
+std::string trim_ascii(std::string_view value) {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())) != 0) {
+        value.remove_suffix(1);
+    }
+    return std::string(value);
+}
+
+bool is_lower_hex(std::string_view text) {
+    return std::ranges::all_of(text, [](unsigned char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    });
+}
+
+struct SharedSourceEventRow {
+    bool found = false;
+    std::string payload_sha256;
+    std::int64_t seq = 0;
+    std::string engram_refs_json = "[]";
+    std::string unit_content_ids_json = "[]";
+    std::size_t documents = 0;
+    std::size_t turns = 0;
+    std::size_t audience_rows = 0;
+    std::string created_at;
+};
+
+SharedSourceEventRow read_shared_source_event(persistence::Connection& conn,
+                                              std::string_view tenant,
+                                              std::string_view key) {
+    persistence::Stmt stmt(
+        conn.raw(),
+        "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
+        "documents, turns, audience_rows, created_at "
+        "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2");
+    stmt.bind(tenant, key);
+    SharedSourceEventRow row;
+    if (!stmt.step_row()) {
+        return row;
+    }
+    row.found = true;
+    row.payload_sha256 = column_string(stmt.raw(), 0);
+    row.seq = sqlite3_column_int64(stmt.raw(), 1);
+    row.engram_refs_json = column_string(stmt.raw(), 2);
+    row.unit_content_ids_json = column_string(stmt.raw(), 3);
+    row.documents = static_cast<std::size_t>(std::max<std::int64_t>(0, sqlite3_column_int64(stmt.raw(), 4)));
+    row.turns = static_cast<std::size_t>(std::max<std::int64_t>(0, sqlite3_column_int64(stmt.raw(), 5)));
+    row.audience_rows = static_cast<std::size_t>(std::max<std::int64_t>(0, sqlite3_column_int64(stmt.raw(), 6)));
+    row.created_at = column_string(stmt.raw(), 7);
+    return row;
+}
+
+std::string blob_or_text_string(sqlite3_stmt* stmt, int col) {
+    const void* bytes = sqlite3_column_blob(stmt, col);
+    const int len = sqlite3_column_bytes(stmt, col);
+    if (bytes == nullptr || len <= 0) {
+        return {};
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    return {static_cast<const char*>(bytes), static_cast<std::size_t>(len)};
+}
+
+std::optional<std::string> extract_unit_text(
+    std::string_view payload,
+    std::string_view clause_id,
+    const std::string& engram_ref,
+    std::unordered_map<std::string, nlohmann::json>& cache) {
+    auto it = cache.find(engram_ref);
+    if (it == cache.end()) {
+        try {
+            auto parsed = nlohmann::json::parse(extractor::claim_source_units(payload));
+            it = cache.emplace(engram_ref, std::move(parsed)).first;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+    for (const auto& unit : it->second) {
+        if (unit.value("clause_id", std::string()) != clause_id) {
+            continue;
+        }
+        std::string text = unit.value("utterance", std::string());
+        if (text.empty()) {
+            text = unit.value("text", std::string());
+        }
+        return text;
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 std::int64_t next_seq(persistence::Connection& conn, std::string_view tenant) {
-    persistence::Stmt stmt(conn.raw(),
-                           "SELECT COALESCE(MAX(seq) + 1, 0) FROM events WHERE tenant_id=?1");
+    persistence::Stmt stmt(
+        conn.raw(),
+        "SELECT MAX("
+        "COALESCE((SELECT MAX(seq) + 1 FROM events WHERE tenant_id=?1), 0),"
+        "COALESCE((SELECT MAX(seq) + 1 FROM shared_source_events WHERE tenant_id=?1), 0))");
     stmt.bind(tenant);
     stmt.step_row();
     return sqlite3_column_int64(stmt.raw(), 0);
@@ -589,6 +688,303 @@ void abandon_event(persistence::SqliteAdapter& adapter,
     // 之后 remember_event 一律抛 EventConflict,再也不会走补齐分支把它收成 committed。
     // 清掉这些语句不在本函数的职责里(要另设计一条回收路径),调用方需知道这个后果。
     txn.commit();
+}
+
+SharedSourceEventOutcome retain_shared_source_event(
+    persistence::SqliteAdapter& adapter,
+    std::string_view tenant_id,
+    std::string_view key,
+    const std::vector<std::string>& allowed_holders,
+    std::string_view turns_json,
+    std::string_view created_at,
+    std::string_view epoch_iso,
+    bool allow_observer_only) {
+    if (tenant_id.empty()) {
+        throw std::invalid_argument("retain_shared_source_event: tenant_id must be nonempty");
+    }
+    if (key.empty()) {
+        throw std::invalid_argument("retain_shared_source_event: key must be nonempty");
+    }
+    if (allowed_holders.empty() ||
+        std::ranges::any_of(allowed_holders, [](const std::string& h) { return h.empty(); })) {
+        throw std::invalid_argument(
+            "retain_shared_source_event: allowed_holders must be nonempty");
+    }
+    if (!created_at.empty() && !extractor::claim_is_explicit_utc_time(std::string(created_at))) {
+        throw std::invalid_argument(
+            "retain_shared_source_event: created_at must be an explicit UTC timestamp");
+    }
+    if (created_at.empty() && !extractor::claim_is_explicit_utc_time(std::string(epoch_iso))) {
+        throw std::invalid_argument(
+            "retain_shared_source_event: epoch_iso must be an explicit UTC timestamp");
+    }
+    governance::require_write_admission(adapter);
+
+    nlohmann::json input;
+    try {
+        input = extractor::claim_strict_json(turns_json);
+    } catch (const std::exception& err) {
+        throw std::invalid_argument(
+            std::string("retain_shared_source_event: invalid turns_json: ") + err.what());
+    }
+    if (!input.is_array() || input.empty()) {
+        throw std::invalid_argument(
+            "retain_shared_source_event: turns_json must be a non-empty JSON array");
+    }
+    for (const auto& turn : input) {
+        if (!turn.is_object()) {
+            throw std::invalid_argument("retain_shared_source_event: each turn must be an object");
+        }
+        if (!turn.contains("audience") || !turn["audience"].is_array() ||
+            turn["audience"].empty()) {
+            throw std::invalid_argument(
+                "retain_shared_source_event: audience must be a non-empty array");
+        }
+    }
+
+    const std::set<std::string> allowed(allowed_holders.begin(), allowed_holders.end());
+    auto& conn = adapter.connection();
+    persistence::TransactionGuard txn(conn);
+
+    const SharedSourceEventRow existing = read_shared_source_event(conn, tenant_id, key);
+    const std::int64_t seq = existing.found ? existing.seq : next_seq(conn, tenant_id);
+    const std::string effective_created_at = existing.found
+        ? existing.created_at
+        : (created_at.empty() ? add_seconds_to_iso(epoch_iso, seq) : std::string(created_at));
+
+    cognizer::KnowledgeFrontier frontier(adapter);
+    nlohmann::json canonical_turns = nlohmann::json::array();
+    for (const auto& turn : input) {
+        const std::string when =
+            (turn.contains("observed_at") && turn["observed_at"].is_string() &&
+             !turn["observed_at"].get<std::string>().empty())
+                ? turn["observed_at"].get<std::string>()
+                : effective_created_at;
+        std::set<std::string> members;
+        for (const auto& raw_member : turn.at("audience")) {
+            if (!raw_member.is_string()) {
+                throw std::invalid_argument("audience entries must be strings");
+            }
+            const std::string who = trim_ascii(raw_member.get<std::string>());
+            if (who.empty()) {
+                throw std::invalid_argument("audience entries must be non-empty strings");
+            }
+            if (who.starts_with("group:")) {
+                for (const auto& member : frontier.group_members_at(tenant_id, who.substr(6), when)) {
+                    members.insert(member);
+                }
+            } else {
+                members.insert(who);
+            }
+        }
+        if (members.empty()) {
+            throw std::invalid_argument("audience expands to no members");
+        }
+        for (const auto& member : members) {
+            if (!allowed.contains(member)) {
+                throw std::invalid_argument("audience member outside allowed_holders");
+            }
+        }
+
+        nlohmann::json canonical = turn;
+        canonical["audience"] = std::vector<std::string>(members.begin(), members.end());
+        if (!canonical.contains("turn_id")) {
+            canonical["turn_id"] = nullptr;
+        }
+        const bool empty_obs =
+            !canonical.contains("observed_at") || canonical["observed_at"].is_null() ||
+            (canonical["observed_at"].is_string() &&
+             canonical["observed_at"].get<std::string>().empty());
+        if (empty_obs) {
+            canonical["observed_at"] = nullptr;
+        }
+        if (!canonical.contains("provenance") || canonical["provenance"].is_null() ||
+            (canonical["provenance"].is_string() &&
+             canonical["provenance"].get<std::string>().empty())) {
+            canonical["provenance"] = empty_obs ? "ingest_clock" : "source_time";
+        }
+        canonical_turns.push_back(std::move(canonical));
+    }
+
+    // Validates strict v3/v4 contract (including speaker rules) before comparing or writing.
+    (void)extractor::claim_source_turn_payload(
+        canonical_turns.dump(), /*preserve_invalid_time=*/false, allow_observer_only);
+
+    const nlohmann::json sha_doc = {
+        {"allow_observer_only", allow_observer_only},
+        {"created_at", std::string(created_at)},
+        {"epoch_iso", std::string(epoch_iso)},
+        {"turns", canonical_turns},
+    };
+    const std::string payload_sha = crypto::sha256_hex(sha_doc.dump());
+
+    if (existing.found) {
+        if (existing.payload_sha256 != payload_sha) {
+            throw EventConflict(
+                "retain_shared_source_event: key already records a different payload (key=" +
+                std::string(key) + ")");
+        }
+        SharedSourceEventOutcome out;
+        out.outcome = "idempotent";
+        out.engram_refs = parse_statement_ids(existing.engram_refs_json);
+        out.unit_content_ids = parse_statement_ids(existing.unit_content_ids_json);
+        out.documents = existing.documents;
+        out.turns = existing.turns;
+        out.audience_rows = existing.audience_rows;
+        out.seq = existing.seq;
+        out.created_at = existing.created_at;
+        txn.commit();
+        return out;
+    }
+
+    nlohmann::json clock_turns = canonical_turns;
+    for (auto& turn : clock_turns) {
+        if (turn["observed_at"].is_null()) {
+            turn["observed_at"] = effective_created_at;
+            turn["provenance"] = "ingest_clock";
+        }
+    }
+
+    const auto stats = retrieval::retain_source_turns_stats(
+        adapter, std::string(tenant_id), allowed_holders, clock_turns.dump(),
+        effective_created_at, /*preserve_invalid_time=*/false, allow_observer_only);
+
+    const std::string engram_refs_json = nlohmann::json(stats.engram_refs).dump();
+    const std::string unit_cids_json = nlohmann::json(stats.unit_content_ids).dump();
+    persistence::Stmt ins(
+        conn.raw(),
+        "INSERT INTO shared_source_events("
+        "tenant_id,event_key,payload_sha256,seq,engram_refs_json,unit_content_ids_json,"
+        "documents,turns,audience_rows,created_at) "
+        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)");
+    ins.bind(tenant_id, key, payload_sha, seq, engram_refs_json, unit_cids_json,
+             static_cast<std::int64_t>(stats.documents),
+             static_cast<std::int64_t>(stats.turns),
+             static_cast<std::int64_t>(stats.audience_rows),
+             effective_created_at);
+    ins.step_done();
+    txn.commit();
+
+    SharedSourceEventOutcome out;
+    out.outcome = "accepted";
+    out.engram_refs = stats.engram_refs;
+    out.unit_content_ids = stats.unit_content_ids;
+    out.documents = stats.documents;
+    out.turns = stats.turns;
+    out.audience_rows = stats.audience_rows;
+    out.seq = seq;
+    out.created_at = effective_created_at;
+    return out;
+}
+
+std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
+    persistence::SqliteAdapter& adapter,
+    cognizer::KnowledgeFrontier& frontier,
+    std::string_view tenant_id,
+    std::string_view holder,
+    const std::vector<std::string>& content_ids,
+    std::string_view as_of_iso8601) {
+    if (tenant_id.empty()) {
+        throw std::invalid_argument("resolve_source_units: tenant_id must be nonempty");
+    }
+    if (holder.empty()) {
+        throw std::invalid_argument("resolve_source_units: holder must be nonempty");
+    }
+    if (!extractor::claim_is_explicit_utc_time(std::string(as_of_iso8601))) {
+        throw std::invalid_argument(
+            "resolve_source_units: as_of_iso8601 must be an explicit UTC timestamp");
+    }
+
+    std::map<std::string, std::optional<ResolvedSourceUnit>> out;
+    for (const auto& cid : content_ids) {
+        out.emplace(cid, std::nullopt);
+    }
+    if (out.empty()) {
+        return out;
+    }
+
+    const auto visible = frontier.visible_engrams_at(tenant_id, holder, as_of_iso8601);
+    if (visible.empty()) {
+        return out;
+    }
+
+    auto& conn = adapter.connection();
+    persistence::Stmt exact_stmt(
+        conn.raw(),
+        "SELECT m.content_id, m.engram_ref, m.clause_id, m.speaker, "
+        "COALESCE(m.observed_at,''), m.provenance, e.payload_inline "
+        "FROM source_unit_meta AS m "
+        "JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
+        "WHERE m.tenant_id=?1 AND m.content_id=?2 AND e.erased_at IS NULL "
+        "AND (m.observed_at IS NULL OR m.observed_at='' "
+        "     OR julianday(m.observed_at) <= julianday(?3)) "
+        "ORDER BY m.engram_ref ASC, m.clause_id ASC");
+
+    persistence::Stmt prefix_stmt(
+        conn.raw(),
+        "SELECT m.content_id, m.engram_ref, m.clause_id, m.speaker, "
+        "COALESCE(m.observed_at,''), m.provenance, e.payload_inline "
+        "FROM source_unit_meta AS m "
+        "JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
+        "WHERE m.tenant_id=?1 AND m.content_id >= ?2 AND m.content_id < ?3 "
+        "AND e.erased_at IS NULL "
+        "AND (m.observed_at IS NULL OR m.observed_at='' "
+        "     OR julianday(m.observed_at) <= julianday(?4)) "
+        "ORDER BY m.content_id ASC, m.engram_ref ASC, m.clause_id ASC");
+
+    std::unordered_map<std::string, nlohmann::json> payload_cache;
+
+    for (auto& [req_id, slot] : out) {
+        const bool is_exact = req_id.size() == 64U && is_lower_hex(req_id);
+        const bool is_prefix = req_id.size() == 12U && is_lower_hex(req_id);
+        if (!is_exact && !is_prefix) {
+            continue;
+        }
+
+        persistence::Stmt* stmt = is_exact ? &exact_stmt : &prefix_stmt;
+        sqlite3_reset(stmt->raw());
+        sqlite3_clear_bindings(stmt->raw());
+        if (is_exact) {
+            stmt->bind(tenant_id, req_id, as_of_iso8601);
+        } else {
+            std::string upper = req_id;
+            upper.back() = static_cast<char>(upper.back() + 1);
+            stmt->bind(tenant_id, req_id, upper, as_of_iso8601);
+        }
+
+        std::set<std::string> distinct_visible_cids;
+        std::optional<ResolvedSourceUnit> first_match;
+        while (stmt->step_row()) {
+            const std::string engram_ref = column_string(stmt->raw(), 1);
+            if (!visible.contains(engram_ref)) {
+                continue;
+            }
+            const std::string cid = column_string(stmt->raw(), 0);
+            const std::string clause_id = column_string(stmt->raw(), 2);
+            const std::string payload = blob_or_text_string(stmt->raw(), 6);
+            const auto text = extract_unit_text(payload, clause_id, engram_ref, payload_cache);
+            if (!text.has_value()) {
+                continue;
+            }
+            distinct_visible_cids.insert(cid);
+            if (is_prefix && distinct_visible_cids.size() > 1U) {
+                throw std::invalid_argument("ambiguous_source_prefix");
+            }
+            if (!first_match.has_value()) {
+                first_match = ResolvedSourceUnit{
+                    .content_id = cid,
+                    .engram_ref = engram_ref,
+                    .clause_id = clause_id,
+                    .speaker = column_string(stmt->raw(), 3),
+                    .text = *text,
+                    .observed_at = column_string(stmt->raw(), 4),
+                    .provenance = column_string(stmt->raw(), 5),
+                };
+            }
+        }
+        slot = std::move(first_match);
+    }
+    return out;
 }
 
 }  // namespace starling::memoryops

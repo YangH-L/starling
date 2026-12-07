@@ -1,5 +1,6 @@
 #include "starling/retrieval/source_retriever.hpp"
 #include "starling/cognizer/knowledge_frontier.hpp"
+#include "starling/crypto/sha256.hpp"
 #include "starling/retrieval/retrieval_planner.hpp"
 #include "starling/retrieval/claim_evidence.hpp"
 #include "starling/extractor/claim_contract.hpp"
@@ -10,11 +11,13 @@
 #include "starling/persistence/sqlite_helpers.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <deque>
 #include <map>
 #include <limits>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -1265,90 +1268,150 @@ Json receipt(const PlannerResult& result) {
 }
 }
 
-std::string retain_source_turns(persistence::SqliteAdapter& adapter,
-    const std::string& tenant_id,const std::vector<std::string>& allowed_holders,
-    const std::string& turns_json,const std::string& created_at,bool preserve_invalid_time) {
-    scope(tenant_id,allowed_holders);
+std::string source_unit_content_id(std::string_view session_id,
+                                   std::int64_t turn_index,
+                                   std::string_view speaker,
+                                   std::string_view text,
+                                   const std::vector<std::string>& sorted_audience,
+                                   std::string_view observed_at,
+                                   std::string_view provenance) {
+    std::vector<std::string> audience = sorted_audience;
+    std::ranges::sort(audience);
+    const Json canonical = {
+        {"audience", audience},
+        {"observed_at", observed_at},
+        {"provenance", provenance},
+        {"session_id", session_id},
+        {"speaker", speaker},
+        {"text", text},
+        {"turn_index", turn_index},
+    };
+    return crypto::sha256_hex(canonical.dump());
+}
+
+namespace {
+
+std::string trim_ascii_copy(std::string_view value) {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())) != 0) {
+        value.remove_suffix(1);
+    }
+    return std::string(value);
+}
+
+SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapter,
+    const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
+    const std::string& turns_json, const std::string& created_at,
+    bool preserve_invalid_time, bool allow_observer_only, bool* v3_mode_out) {
+    scope(tenant_id, allowed_holders);
     if (!extractor::claim_is_explicit_utc_time(created_at)) {
         throw std::invalid_argument("created_at must be an explicit UTC timestamp");
-}
-    const std::set<std::string> allowed(allowed_holders.begin(),allowed_holders.end());
+    }
+    const std::set<std::string> allowed(allowed_holders.begin(), allowed_holders.end());
     // Contract normalizes and validates the entire array before any write.
-    const auto validated=extractor::claim_source_turn_payload(turns_json,preserve_invalid_time);
-    const auto input=Json::parse(turns_json);
+    const auto validated = extractor::claim_source_turn_payload(
+        turns_json, preserve_invalid_time, allow_observer_only);
+    const auto input = Json::parse(turns_json);
 
-    // ── v3 路径判定（形态 S §5.1）───────────────────────────────────────────
+    // ── v3/v4 路径判定（形态 S §5.1 / M5）───────────────────────────────────
     // 任一句带 audience ⇒ 全部必须有（混批拒绝）；否则走旧的按 speaker 分组路径，
     // 保证未使用新字段的既有调用方行为逐字节不变。
-    size_t with_audience=0;
-    for (const auto& turn:input) {
+    size_t with_audience = 0;
+    for (const auto& turn : input) {
         if (turn.contains("audience")) { ++with_audience; }
     }
-    if (with_audience!=0 && with_audience!=input.size()) {
+    if (with_audience != 0 && with_audience != input.size()) {
         throw std::invalid_argument("mixed batch: either all turns carry audience or none");
     }
-    const bool v3_mode = with_audience==input.size() && !input.empty();
+    const bool v3_mode = with_audience == input.size() && !input.empty();
+    if (v3_mode_out != nullptr) {
+        *v3_mode_out = v3_mode;
+    }
 
-    auto& conn=adapter.connection();
-    auto date_check=prepare(conn.raw(),"SELECT julianday(?1)");
-    bind_sv(date_check.get(),1,created_at);
-    if (sqlite3_step(date_check.get())!=SQLITE_ROW || sqlite3_column_type(date_check.get(),0)==SQLITE_NULL) {
+    auto& conn = adapter.connection();
+    auto date_check = prepare(conn.raw(), "SELECT julianday(?1)");
+    bind_sv(date_check.get(), 1, created_at);
+    if (sqlite3_step(date_check.get()) != SQLITE_ROW ||
+        sqlite3_column_type(date_check.get(), 0) == SQLITE_NULL) {
         throw std::invalid_argument("invalid created_at");
-}
+    }
     persistence::TransactionGuard tx(conn);
-    Json refs=Json::array();
-    auto insert=prepare(conn.raw(),"INSERT OR IGNORE INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) VALUES(?1,?2,?3,?4)");
+    SourceTurnRetainStats stats;
+    stats.turns = input.size();
+    auto insert = prepare(
+        conn.raw(),
+        "INSERT OR IGNORE INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) "
+        "VALUES(?1,?2,?3,?4)");
 
     if (!v3_mode) {
         // ── 旧路径：按 speaker 分组，行为与改动前一致 ──────────────────────
-        std::map<std::string,Json> grouped;
-        for (const auto& turn:input) {
-            const auto speaker=turn.at("speaker").get<std::string>();
+        std::map<std::string, Json> grouped;
+        for (const auto& turn : input) {
+            const auto speaker = turn.at("speaker").get<std::string>();
             if (!allowed.contains(speaker)) {
                 throw std::invalid_argument("source speaker outside allowed_holders");
             }
             grouped[speaker].push_back(turn);
         }
         (void)validated;
-        for (const auto& [holder,turns]:grouped) {
-            const auto payload=extractor::claim_source_turn_payload(turns.dump(),preserve_invalid_time);
+        for (const auto& [holder, turns] : grouped) {
+            const auto payload = extractor::claim_source_turn_payload(
+                turns.dump(), preserve_invalid_time, false);
             memoryops::RememberParams params;
-            params.tenant_id=tenant_id; params.holder_id=holder; params.adapter_name="source_turns";
-            params.source_prefix="source-"+holder+"-"; params.created_at_iso8601=created_at;
-            params.payload.assign(payload.begin(),payload.end());
-            const auto stored=memoryops::remember_prepare(adapter,params);
+            params.tenant_id = tenant_id;
+            params.holder_id = holder;
+            params.adapter_name = "source_turns";
+            params.source_prefix = "source-" + holder + "-";
+            params.created_at_iso8601 = created_at;
+            params.payload.assign(payload.begin(), payload.end());
+            const auto stored = memoryops::remember_prepare(adapter, params);
             if (!stored.should_extract || stored.engram_ref.empty()) {
                 throw std::runtime_error("source evidence refused by ingest policy");
             }
-            sqlite3_reset(insert.get()); sqlite3_clear_bindings(insert.get());
-            bind_sv(insert.get(),1,tenant_id); bind_sv(insert.get(),2,holder);
-            bind_sv(insert.get(),3,stored.engram_ref); bind_sv(insert.get(),4,created_at);
-            if (sqlite3_step(insert.get())!=SQLITE_DONE) {
-                throw make_sqlite_error(conn.raw(),"source registration");
+            sqlite3_reset(insert.get());
+            sqlite3_clear_bindings(insert.get());
+            bind_sv(insert.get(), 1, tenant_id);
+            bind_sv(insert.get(), 2, holder);
+            bind_sv(insert.get(), 3, stored.engram_ref);
+            bind_sv(insert.get(), 4, created_at);
+            if (sqlite3_step(insert.get()) != SQLITE_DONE) {
+                throw make_sqlite_error(conn.raw(), "source registration");
             }
-            refs.push_back(stored.engram_ref);
+            stats.engram_refs.push_back(stored.engram_ref);
         }
+        stats.documents = grouped.size();
         tx.commit();
-        return Json({{"documents",grouped.size()},{"turns",input.size()},{"engram_refs",refs}}).dump();
+        return stats;
     }
 
-    // ── v3 路径：按 (session_id, 展开后的听众集合) 分组 ─────────────────────
+    // ── v3/v4 路径：按 (session_id, 展开后的听众集合) 分组 ──────────────────
     // 一个 engram 必须是"一个场景 + 一组固定听众"：visible_engrams_at 按 engram 判可见，
     // 混了听众就会错判（§3.2 粒度要求）。
     cognizer::KnowledgeFrontier frontier(adapter);
-    struct Group { std::vector<Json> turns; std::vector<std::string> audience; };
-    std::map<std::pair<std::string,std::string>,Group> groups;   // 键：场景 + 排序后听众串
-    for (const auto& turn:input) {
-        const std::string session=turn.at("session_id").get<std::string>();
-        const std::string speaker=turn.at("speaker").get<std::string>();
-        const std::string when=turn.value("observed_at",created_at);
+    struct Group {
+        std::vector<Json> turns;
+        std::vector<std::string> audience;
+    };
+    std::map<std::pair<std::string, std::string>, Group> groups;  // 键：场景 + 排序后听众串
+    for (const auto& turn : input) {
+        const std::string session = turn.at("session_id").get<std::string>();
+        const std::string speaker = turn.at("speaker").get<std::string>();
+        const std::string when =
+            (turn.contains("observed_at") && turn["observed_at"].is_string())
+                ? turn["observed_at"].get<std::string>()
+                : created_at;
         std::set<std::string> members;
-        for (const auto& raw:turn.at("audience")) {
-            const std::string who=raw.get<std::string>();
+        for (const auto& raw : turn.at("audience")) {
+            const std::string who = trim_ascii_copy(raw.get<std::string>());
+            if (who.empty()) {
+                throw std::invalid_argument("audience entries must be non-empty strings");
+            }
             // group:* 在此刻展开成当时的成员（§3.2b）：感知是当时的事实，
             // 后来入组者不应看到历史组内对话。
             if (who.starts_with("group:")) {
-                for (const auto& member:frontier.group_members_at(tenant_id,who.substr(6),when)) {
+                for (const auto& member : frontier.group_members_at(tenant_id, who.substr(6), when)) {
                     members.insert(member);
                 }
             } else {
@@ -1358,106 +1421,173 @@ std::string retain_source_turns(persistence::SqliteAdapter& adapter,
         if (members.empty()) {
             throw std::invalid_argument("audience expands to no members");
         }
-        for (const auto& member:members) {
+        for (const auto& member : members) {
             if (!allowed.contains(member)) {
                 throw std::invalid_argument("audience member outside allowed_holders");
             }
         }
-        if (!members.contains(speaker)) {
+        if (!allow_observer_only && !members.contains(speaker)) {
             throw std::invalid_argument("source speaker outside audience");
         }
         std::string key;
-        for (const auto& member:members) {
-            if (!key.empty()) { key+='\x1f'; }
-            key+=member;
+        for (const auto& member : members) {
+            if (!key.empty()) { key += '\x1f'; }
+            key += member;
         }
-        auto& group=groups[{session,key}];
-        if (group.audience.empty()) { group.audience.assign(members.begin(),members.end()); }
+        auto& group = groups[{session, key}];
+        if (group.audience.empty()) { group.audience.assign(members.begin(), members.end()); }
         // 展开后的成员写回 turn：契约层只认字面 audience，不认识 group:*，
         // 若原样传递会因"说话人不在听众中"被拒（契约不知道展开规则）。
-        Json expanded=turn;
-        expanded["audience"]=Json(group.audience);
+        Json expanded = turn;
+        expanded["audience"] = Json(group.audience);
         group.turns.push_back(std::move(expanded));
     }
 
-    auto insert_meta=prepare(conn.raw(),
+    auto insert_meta = prepare(
+        conn.raw(),
         "INSERT OR IGNORE INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
-        "audience_json,turn_index,observed_at,provenance) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)");
-    auto insert_vec=prepare(conn.raw(),
-        "INSERT OR IGNORE INTO source_unit_vectors(tenant_id,engram_ref,clause_id,status) VALUES(?1,?2,?3,'pending')");
-    size_t audience_rows=0;
-    for (auto& [gkey,group]:groups) {
-        const auto payload=extractor::claim_source_turn_payload(Json(group.turns).dump(),preserve_invalid_time);
+        "audience_json,turn_index,observed_at,provenance,content_id) "
+        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)");
+    auto insert_vec = prepare(
+        conn.raw(),
+        "INSERT OR IGNORE INTO source_unit_vectors(tenant_id,engram_ref,clause_id,status) "
+        "VALUES(?1,?2,?3,'pending')");
+    for (auto& [gkey, group] : groups) {
+        const auto payload = extractor::claim_source_turn_payload(
+            Json(group.turns).dump(), preserve_invalid_time, allow_observer_only);
         // engram 的代表 holder 取听众里字典序最小者——它只是注册用的稳定身份，
         // 授权一律走 visible_engrams_at（§3.2），不依赖 holder。
-        const std::string holder=group.audience.front();
+        const std::string holder = group.audience.front();
         memoryops::RememberParams params;
-        params.tenant_id=tenant_id; params.holder_id=holder; params.adapter_name="source_turns";
-        params.source_prefix="source-"+holder+"-"; params.created_at_iso8601=created_at;
-        params.payload.assign(payload.begin(),payload.end());
-        const auto stored=memoryops::remember_prepare(adapter,params);
+        params.tenant_id = tenant_id;
+        params.holder_id = holder;
+        params.adapter_name = "source_turns";
+        params.source_prefix = "source-" + holder + "-";
+        params.created_at_iso8601 = created_at;
+        params.payload.assign(payload.begin(), payload.end());
+        const auto stored = memoryops::remember_prepare(adapter, params);
         if (!stored.should_extract || stored.engram_ref.empty()) {
             throw std::runtime_error("source evidence refused by ingest policy");
         }
 
         // 每个听众都登记一份来源文档：多主体下"谁拥有这份原话"是听众集合，不是说话人。
-        for (const auto& who:group.audience) {
-            sqlite3_reset(insert.get()); sqlite3_clear_bindings(insert.get());
-            bind_sv(insert.get(),1,tenant_id); bind_sv(insert.get(),2,who);
-            bind_sv(insert.get(),3,stored.engram_ref); bind_sv(insert.get(),4,created_at);
-            if (sqlite3_step(insert.get())!=SQLITE_DONE) {
-                throw make_sqlite_error(conn.raw(),"source registration");
+        for (const auto& who : group.audience) {
+            sqlite3_reset(insert.get());
+            sqlite3_clear_bindings(insert.get());
+            bind_sv(insert.get(), 1, tenant_id);
+            bind_sv(insert.get(), 2, who);
+            bind_sv(insert.get(), 3, stored.engram_ref);
+            bind_sv(insert.get(), 4, created_at);
+            if (sqlite3_step(insert.get()) != SQLITE_DONE) {
+                throw make_sqlite_error(conn.raw(), "source registration");
             }
-            ++audience_rows;
+            ++stats.audience_rows;
         }
 
         // 逐 unit 落权威元数据与待嵌入行；clause_id 以 claim_source_units 的实际输出为准，
         // 不自行编号（否则与读取端的编号可能不一致）。
-        const auto units=Json::parse(extractor::claim_source_units(payload));
+        const auto units = Json::parse(extractor::claim_source_units(payload));
         std::string earliest;
-        const std::string audience_json=Json(group.audience).dump();
-        for (const auto& unit:units) {
-            const std::string clause=unit.at("clause_id").get<std::string>();
-            const std::string observed=unit.value("observed_at",Json(nullptr)).is_string()
-                ? unit.at("observed_at").get<std::string>() : std::string();
-            if (!observed.empty() && (earliest.empty() || observed<earliest)) {
-                earliest=observed;
+        const std::string audience_json = Json(group.audience).dump();
+        for (const auto& unit : units) {
+            const std::string clause = unit.at("clause_id").get<std::string>();
+            const std::string observed = unit.value("observed_at", Json(nullptr)).is_string()
+                ? unit.at("observed_at").get<std::string>()
+                : std::string();
+            if (!observed.empty() && (earliest.empty() || observed < earliest)) {
+                earliest = observed;
             }
-            sqlite3_reset(insert_meta.get()); sqlite3_clear_bindings(insert_meta.get());
-            bind_sv(insert_meta.get(),1,tenant_id); bind_sv(insert_meta.get(),2,stored.engram_ref);
-            bind_sv(insert_meta.get(),3,clause);
-            bind_sv(insert_meta.get(),4,unit.value("speaker",holder));
-            bind_sv(insert_meta.get(),5,gkey.first);
-            bind_sv(insert_meta.get(),6,audience_json);
-            if (const auto turn_it=unit.find("turn_index");
-                turn_it!=unit.end() && turn_it->is_number()) {
-                sqlite3_bind_int(insert_meta.get(),7,turn_it->get<int>());
+            const std::string unit_speaker = unit.value("speaker", holder);
+            const std::string utterance = unit.at("utterance").get<std::string>();
+            const std::string provenance = unit.value("provenance", std::string("source_time"));
+            const auto turn_it = unit.find("turn_index");
+            const std::int64_t turn_idx =
+                (turn_it != unit.end() && turn_it->is_number_integer())
+                    ? turn_it->get<std::int64_t>()
+                    : -1;
+            const std::string content_id = source_unit_content_id(
+                gkey.first, turn_idx, unit_speaker, utterance,
+                group.audience, observed, provenance);
+
+            sqlite3_reset(insert_meta.get());
+            sqlite3_clear_bindings(insert_meta.get());
+            bind_sv(insert_meta.get(), 1, tenant_id);
+            bind_sv(insert_meta.get(), 2, stored.engram_ref);
+            bind_sv(insert_meta.get(), 3, clause);
+            bind_sv(insert_meta.get(), 4, unit_speaker);
+            bind_sv(insert_meta.get(), 5, gkey.first);
+            bind_sv(insert_meta.get(), 6, audience_json);
+            if (turn_it != unit.end() && turn_it->is_number()) {
+                sqlite3_bind_int64(insert_meta.get(), 7, turn_idx);
             } else {
-                sqlite3_bind_null(insert_meta.get(),7);
+                sqlite3_bind_null(insert_meta.get(), 7);
             }
-            if (observed.empty()) { sqlite3_bind_null(insert_meta.get(),8); }
-            else { bind_sv(insert_meta.get(),8,observed); }
-            bind_sv(insert_meta.get(),9,unit.value("provenance","source_time"));
-            if (sqlite3_step(insert_meta.get())!=SQLITE_DONE) {
-                throw make_sqlite_error(conn.raw(),"source unit meta");
+            if (observed.empty()) {
+                sqlite3_bind_null(insert_meta.get(), 8);
+            } else {
+                bind_sv(insert_meta.get(), 8, observed);
             }
-            sqlite3_reset(insert_vec.get()); sqlite3_clear_bindings(insert_vec.get());
-            bind_sv(insert_vec.get(),1,tenant_id); bind_sv(insert_vec.get(),2,stored.engram_ref);
-            bind_sv(insert_vec.get(),3,clause);
-            if (sqlite3_step(insert_vec.get())!=SQLITE_DONE) {
-                throw make_sqlite_error(conn.raw(),"source unit vector");
+            bind_sv(insert_meta.get(), 9, provenance);
+            bind_sv(insert_meta.get(), 10, content_id);
+            if (sqlite3_step(insert_meta.get()) != SQLITE_DONE) {
+                throw make_sqlite_error(conn.raw(), "source unit meta");
             }
+            sqlite3_reset(insert_vec.get());
+            sqlite3_clear_bindings(insert_vec.get());
+            bind_sv(insert_vec.get(), 1, tenant_id);
+            bind_sv(insert_vec.get(), 2, stored.engram_ref);
+            bind_sv(insert_vec.get(), 3, clause);
+            if (sqlite3_step(insert_vec.get()) != SQLITE_DONE) {
+                throw make_sqlite_error(conn.raw(), "source unit vector");
+            }
+            stats.unit_content_ids.push_back(content_id);
         }
 
         // 在场记录：按 engram 粒度、用组内最早时间写入。必须在抽取之前完成，
         // 且同一事务同一连接——在场是 INSERT OR IGNORE，先写入者胜（§3.4b）。
-        frontier.record_presence_from_statement(tenant_id,group.audience,stored.engram_ref,
-                                                earliest.empty()?created_at:earliest,conn);
-        refs.push_back(stored.engram_ref);
+        frontier.record_presence_from_statement(
+            tenant_id, group.audience, stored.engram_ref,
+            earliest.empty() ? created_at : earliest, conn);
+        stats.engram_refs.push_back(stored.engram_ref);
     }
+    stats.documents = groups.size();
     tx.commit();
-    return Json({{"documents",groups.size()},{"turns",input.size()},{"engram_refs",refs},
-                 {"audience_rows",audience_rows},}).dump();
+    return stats;
+}
+
+}  // namespace
+
+SourceTurnRetainStats retain_source_turns_stats(persistence::SqliteAdapter& adapter,
+    const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
+    const std::string& turns_json, const std::string& created_at,
+    bool preserve_invalid_time, bool allow_observer_only) {
+    return retain_source_turns_impl(
+        adapter, tenant_id, allowed_holders, turns_json, created_at,
+        preserve_invalid_time, allow_observer_only, nullptr);
+}
+
+std::string retain_source_turns(persistence::SqliteAdapter& adapter,
+    const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
+    const std::string& turns_json, const std::string& created_at,
+    bool preserve_invalid_time, bool allow_observer_only) {
+    bool v3_mode = false;
+    const auto stats = retain_source_turns_impl(
+        adapter, tenant_id, allowed_holders, turns_json, created_at,
+        preserve_invalid_time, allow_observer_only, &v3_mode);
+    if (!v3_mode) {
+        return Json({
+            {"documents", stats.documents},
+            {"turns", stats.turns},
+            {"engram_refs", stats.engram_refs},
+        }).dump();
+    }
+    return Json({
+        {"documents", stats.documents},
+        {"turns", stats.turns},
+        {"engram_refs", stats.engram_refs},
+        {"audience_rows", stats.audience_rows},
+        {"unit_content_ids", stats.unit_content_ids},
+    }).dump();
 }
 
 std::vector<std::string> observer_holders(persistence::SqliteAdapter& adapter,

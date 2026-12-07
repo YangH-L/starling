@@ -862,6 +862,7 @@ WorldStats world_stats(const std::string& db_path, const std::string& tenant,
         stats.live_bytes = live_bytes_of(handle.get());
         stats.statements = count_tenant_rows(handle.get(), "statements", tenant);
         stats.engrams = count_tenant_rows(handle.get(), "engrams", tenant);
+        stats.source_units = count_tenant_rows(handle.get(), "source_unit_meta", tenant);
         stats.world_time = world_time_on(handle.get(), tenant);
         statement_activity_on(handle.get(), tenant, stats);
     } catch (const WorldStoreError&) {

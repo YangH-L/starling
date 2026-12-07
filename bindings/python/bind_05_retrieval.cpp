@@ -81,6 +81,7 @@ void bind_05_retrieval(pybind11::module_& m) {
     m.def("retain_source_turns", &starling::retrieval::retain_source_turns,
           py::arg("adapter"), py::arg("tenant_id"), py::arg("allowed_holders"),
           py::arg("turns_json"), py::arg("created_at"), py::arg("preserve_invalid_time")=false,
+          py::arg("allow_observer_only")=false,
           py::call_guard<py::gil_scoped_release>());
     m.def("observer_holders", &starling::retrieval::observer_holders,
           py::arg("adapter"), py::arg("tenant_id"),
