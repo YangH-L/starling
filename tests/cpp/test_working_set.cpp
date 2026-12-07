@@ -5,10 +5,12 @@
 #include "starling/hippocampus/working_set.hpp"
 
 #include "starling/embedding/embedding_adapter.hpp"
+#include "starling/neocortex/common_ground_container.hpp"
 #include "starling/neocortex/persona_container.hpp"
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/schema/common_ground_scope.hpp"
 #include "starling/vector/vector_index.hpp"
 
 #include <gtest/gtest.h>
@@ -126,7 +128,7 @@ TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
     // alice's volatile statement about carol at tick=0 (unbounded valid_to='').
     insert_stmt("s-alice-1", "alice", "carol", "role", "ally_engineer",
                 "volatile", "approved", "''", 0.8, "2026-06-01T02:00:00Z");
-    // alice's review_requested statement about carol (NULL valid_to): also included.
+    // alice's review_requested statement about carol (NULL valid_to): excluded under strict approval (P2 #6).
     insert_stmt("s-alice-2", "alice", "carol", "hobby", "chess_player",
                 "volatile", "review_requested", "NULL", 0.6, "2026-06-01T03:00:00Z");
     // alice's rejected / pending / bounded valid_to / different subject statements: excluded.
@@ -167,7 +169,7 @@ TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
     EXPECT_NE(rendered.find("## About carol"), std::string::npos) << rendered;
     EXPECT_EQ(rendered.find("## About me"), std::string::npos) << rendered;
     EXPECT_NE(rendered.find("role: ally_engineer"), std::string::npos) << rendered;
-    EXPECT_NE(rendered.find("hobby: chess_player"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("chess_player"), std::string::npos) << rendered;
     EXPECT_NE(rendered.find("## Relevant memories"), std::string::npos) << rendered;
     EXPECT_NE(rendered.find("- carol role ally_engineer"), std::string::npos) << rendered;
     EXPECT_NE(rendered.find("## Current tone"), std::string::npos) << rendered;
@@ -207,6 +209,108 @@ TEST(WorkingSet, StrictHolderScopeIsolatesInterlocutorProfileAtTickZero) {
     EXPECT_NE(legacy_rendered.find("## About me"), std::string::npos) << legacy_rendered;
     EXPECT_NE(legacy_rendered.find("secret_self_marker"), std::string::npos) << legacy_rendered;
     EXPECT_EQ(legacy_rendered.find("## About carol"), std::string::npos) << legacy_rendered;
+}
+
+TEST(WorkingSet, BoundedValidityCommonGroundFilterAndTomCrowding) {
+    auto adapter = persistence::SqliteAdapter::open(":memory:");
+    persistence::MigrationRunner(adapter->connection().raw()).migrate_to_latest();
+    auto& conn = adapter->connection();
+
+    auto insert_row = [&](const std::string& id, const std::string& holder,
+                          const std::string& subj, const std::string& pred,
+                          const std::string& obj, const std::string& observed,
+                          const std::string& valid_from_sql, const std::string& valid_to_sql,
+                          const std::string& perceived_by_json,
+                          const std::string& object_kind = "str",
+                          const std::string& provenance = "user_input",
+                          double salience = 0.8) {
+        const std::string sql =
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,"
+            "predicate,object_kind,object_value,canonical_object_hash,"
+            "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "valid_from,valid_to,salience,affect_json,activation,last_accessed,"
+            "provenance,evidence_json,perceived_by_json,consolidation_state,"
+            "review_status,nesting_depth,created_at,updated_at) VALUES("
+            "?1,'default',?2,'first_person','cognizer',?3,?4,?5,?6,?7,'v1',"
+            "'BELIEVES','POS',0.9,?8," + valid_from_sql + "," + valid_to_sql +
+            ",?9,'{\"joy\":0.7}',0.0,?8,?10,'[]',?11,'consolidated','approved',0,?8,?8)";
+        persistence::Stmt st(conn.raw(), sql.c_str());
+        st.bind(id, holder, subj, pred, object_kind, obj, "h-" + id,
+                observed, salience, provenance, perceived_by_json);
+        st.step_done();
+    };
+
+    // P2 #6: Bounded validity interval [valid_from, valid_to) and observed_at <= as_of.
+    insert_row("s-active-bounded", "bob", "alice", "status", "active_bounded_ok",
+               "2026-06-01T00:00:00Z", "'2026-06-01T00:00:00Z'", "'2026-07-01T00:00:00Z'",
+               R"(["alice","bob"])");
+    insert_row("s-half-open-end", "bob", "alice", "note", "boundary_expired_no",
+               "2026-06-01T00:00:00Z", "'2026-06-01T00:00:00Z'", "'2026-06-15T00:00:00Z'",
+               R"(["alice","bob"])");
+    insert_row("s-future-vf", "bob", "alice", "note", "future_vf_no",
+               "2026-06-01T00:00:00Z", "'2026-06-20T00:00:00Z'", "NULL",
+               R"(["alice","bob"])");
+    insert_row("s-future-obs", "bob", "alice", "note", "future_obs_no",
+               "2026-06-20T00:00:00Z", "NULL", "NULL",
+               R"(["alice","bob"])");
+
+    // P1 #2: Poisoned common_ground row referencing Alice's private statement must be dropped for Bob.
+    insert_row("s-alice-priv", "alice", "secret", "code", "alice_vault_secret",
+               "2026-06-01T00:00:00Z", "NULL", "NULL", R"(["alice"])");
+    insert_row("s-shared-cg", "alice", "cafe", "meets_at", "shared_cafe_spot",
+               "2026-06-01T00:00:00Z", "NULL", "NULL", R"(["alice","bob"])");
+    {
+        const std::string cg_ref = schema::common_ground_ref({"alice", "bob"});
+        persistence::Stmt cg_ins(
+            conn.raw(),
+            "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,"
+            "content_json,version,created_at,updated_at) VALUES("
+            "'cg-c1','default','common_ground',?1,'{}',"
+            "'{\"grounded\":[\"s-alice-priv\",\"s-shared-cg\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+            "1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z')");
+        cg_ins.bind(cg_ref);
+        cg_ins.step_done();
+    }
+
+    // P2 #7: 25 high-scoring tom_inferred rows for bob must not crowd out 1 real memory at recall_k=1.
+    embedding::StubEmbeddingAdapter embedder(8);
+    vector::SqliteBlobVectorIndex index;
+    const auto query_vec = embedder.embed("real_memory_target").vector;
+    for (int i = 0; i < 25; ++i) {
+        const std::string tid = "s-tom-crowd-" + std::to_string(i);
+        insert_row(tid, "bob", "alice", "believes", "raw-uuid-" + std::to_string(i),
+                   "2026-06-02T00:00:00Z", "NULL", "NULL", R"(["bob"])",
+                   "statement", "tom_inferred", 0.99);
+        index.insert(conn, tid, "default", query_vec);
+    }
+    insert_row("s-bob-real-mem", "bob", "alice", "prefers", "real_memory_target",
+               "2026-06-02T00:00:00Z", "NULL", "NULL", R"(["alice","bob"])",
+               "str", "user_input", 0.6);
+    auto lower_vec = query_vec;
+    for (float& x : lower_vec) x *= 0.8f;
+    index.insert(conn, "s-bob-real-mem", "default", lower_vec);
+
+    retrieval::SemanticRetriever retriever(*adapter, embedder, index);
+    WorkingSetParams p;
+    p.tenant_id = "default";
+    p.agent_id = "bob";
+    p.interlocutor = "alice";
+    p.goal = "real_memory_target";
+    p.recall_k = 1;
+    p.include_volatile = true;
+    p.strict_holder_scope = true;
+    p.as_of = "2026-06-15T00:00:00Z";
+
+    const std::string rendered = build_working_set(*adapter, retriever, p).render();
+    EXPECT_NE(rendered.find("active_bounded_ok"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("boundary_expired_no"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("future_vf_no"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("future_obs_no"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("shared_cafe_spot"), std::string::npos) << rendered;
+    EXPECT_EQ(rendered.find("alice_vault_secret"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("real_memory_target"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("## Current tone"), std::string::npos) << rendered;
 }
 
 }  // namespace starling::hippocampus

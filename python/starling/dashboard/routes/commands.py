@@ -150,7 +150,8 @@ def build_commands_router(require_token) -> APIRouter:
             payload = await to_thread.run_sync(partial(
                 eng.plan_query, body.query, intent=body.intent,
                 target=body.target, k=body.k,
-                include_volatile=False, strict=False))
+                include_volatile=False, strict=False,
+                filter_source_by_tau=False))
             await _broadcast(request, "recall", {"n": len(payload["results"])})
             return payload
         hits = await to_thread.run_sync(partial(

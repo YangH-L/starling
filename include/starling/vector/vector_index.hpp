@@ -19,6 +19,8 @@ struct SearchScope {
     // tick 回放的语句)。volatile 是巩固状态,不是隐私状态:review_status 守卫与
     // holder/perspective 谓词不受它影响,照旧收紧。默认 false,既有调用方不变。
     bool include_volatile = false;
+    bool exclude_tom_inferred = false;
+    bool exclude_statement_objects = false;
 };
 
 class VectorIndex {

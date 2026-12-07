@@ -51,10 +51,14 @@ def test_backup_refuses_existing_destination(tmp_path):
 
 
 def _downgrade_to_0037(path):
-    # 造一份"0038 之前的 Starling 写下的库":去掉 events 表与 0038 起的全部迁移记录
-    # (0039 重建的也是 events,只删 38 会让表形与迁移记录对不上)。
+    # 造一份"0038 之前的 Starling 写下的库":去掉 events、0041 新增表/列与 0038 起的全部迁移记录
+    # (0039 重建的也是 events,只删 38 会让表形与迁移记录对不上;0041 增加了 shared_source_events
+    # 与 source_unit_meta.content_id)。
     with sqlite3.connect(str(path)) as c:
         c.execute("DROP TABLE events")
+        c.execute("DROP TABLE IF EXISTS shared_source_events")
+        c.execute("DROP INDEX IF EXISTS idx_source_unit_meta_content_id")
+        c.execute("ALTER TABLE source_unit_meta DROP COLUMN content_id")
         c.execute("DELETE FROM schema_migrations WHERE version >= 38")
 
 

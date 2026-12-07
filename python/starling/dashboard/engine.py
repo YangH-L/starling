@@ -1179,14 +1179,16 @@ class DashboardEngine:
 
     def retain_source_turns(self, key: str, turns, allowed_holders, *,
                             created_at=None, epoch: str = "2026-01-01T00:00:00Z",
-                            allow_observer_only: bool = False) -> dict:
+                            allow_observer_only: bool = False,
+                            required_holder: str | None = None) -> dict:
         """原子幂等写入左脑原文话轮（无需抽取 LLM）。只读引擎 world_read_only。"""
         self._require_writable()
         with self._lock:
             out = self._core.retain_source_turns(
                 key, turns, allowed_holders,
                 created_at=created_at, epoch=epoch,
-                allow_observer_only=allow_observer_only)
+                allow_observer_only=allow_observer_only,
+                holder=required_holder)
         if out.get("outcome") == "accepted":
             self._notify_commit()
         return out
@@ -1376,8 +1378,13 @@ class DashboardEngine:
                              "statement_id": e.row.id,
                              "content_id": cids.get(e.row.id, "missing"),
                              "subject": e.row.subject_id,
+                             "subject_id": e.row.subject_id,
                              "predicate": e.row.predicate,
                              "object": e.row.object_value,
+                             "object_value": e.row.object_value,
+                             "polarity": e.row.polarity,
+                             "modality": e.row.modality,
+                             "confidence": e.row.confidence,
                              "score": e.score, "label": e.label.name}
                             for e in r.entries],
                 "context_pack": r.context_pack,
@@ -1828,7 +1835,8 @@ class DashboardEngine:
                     token_budget: int = 2000, recall_k: int = 5,
                     holder: str | None = None,
                     include_volatile: bool = True,
-                    strict_holder_scope: bool = True) -> dict:
+                    strict_holder_scope: bool = True,
+                    as_of=None) -> dict:
         """Like Memory.render_working_set but returns a JSON-able dict (API shape)."""
         with self._lock, self._read_only_rejections():
             self._require_embedding_unchanged()   # relevant_memories 走语义召回
@@ -1836,7 +1844,8 @@ class DashboardEngine:
                 interlocutor, goal=goal, token_budget=token_budget,
                 recall_k=recall_k, holder=holder,
                 include_volatile=include_volatile,
-                strict_holder_scope=strict_holder_scope)
+                strict_holder_scope=strict_holder_scope,
+                as_of=as_of)
             return {"render": cb.render(),
                     "blocks": [{"label": b.label, "title": b.title,
                                 "content": b.content, "tokens": b.token_estimate}

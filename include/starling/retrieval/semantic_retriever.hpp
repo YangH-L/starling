@@ -18,6 +18,8 @@ struct SemanticRetrieverParams {
     // true:候选与二次校验都额外接受 consolidation_state='volatile'(只嵌入、
     // 未经 tick 回放)。只放宽巩固状态;review 守卫与 holder/视角谓词不变。
     bool include_volatile = false;
+    bool exclude_tom_inferred = false;
+    bool exclude_statement_objects = false;
 };
 struct SemanticScored { StatementRow row; double score; };
 struct SemanticResult {

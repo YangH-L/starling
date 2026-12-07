@@ -311,4 +311,46 @@ TEST(ZvecVectorIndex, PerfRecallAndLatencyVsSqlite) {
     std::filesystem::remove_all(coll);
 }
 
+TEST(ZvecVectorIndex, OverFetchFindsEligibleBeyondCrowdedExcludedRows) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    SqliteBlobVectorIndex sqlite_idx;
+    const std::string coll = temp_coll("crowded");
+    std::filesystem::remove_all(coll);
+    auto zvp = std::make_unique<ZvecVectorIndex>(coll, 4);
+
+    const std::vector<float> exact{1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> eligible{0.8f, 0.6f, 0.0f, 0.0f};
+    // Insert 25 higher-scoring tom_inferred / statement-object rows (exceeds kOverFetch=4 at k=1).
+    for (int i = 0; i < 25; ++i) {
+        const std::string id = "tom-" + std::to_string(i);
+        seed_stmt(conn, id.c_str(), "alice", "consolidated");
+        ASSERT_EQ(sqlite3_exec(conn.raw(),
+            ("UPDATE statements SET provenance='tom_inferred', object_kind='statement' "
+             "WHERE id='" + id + "'").c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite_idx.insert(conn, id, "default", exact);
+        zvp->insert(conn, id, "default", exact);
+    }
+    seed_stmt(conn, "real-hit", "alice", "consolidated");
+    sqlite_idx.insert(conn, "real-hit", "default", eligible);
+    zvp->insert(conn, "real-hit", "default", eligible);
+
+    SearchScope scope;
+    scope.tenant_id = "default";
+    scope.holder_id = "alice";
+    scope.visible_only = true;
+    scope.exclude_tom_inferred = true;
+    scope.exclude_statement_objects = true;
+
+    const auto sq = sqlite_idx.search_topk(conn, exact, 1, scope);
+    const auto zv = zvp->search_topk(conn, exact, 1, scope);
+    ASSERT_EQ(sq.size(), 1u);
+    ASSERT_EQ(zv.size(), 1u);
+    EXPECT_EQ(sq[0].stmt_id, "real-hit");
+    EXPECT_EQ(zv[0].stmt_id, "real-hit");
+
+    zvp.reset();
+    std::filesystem::remove_all(coll);
+}
+
 }  // namespace starling::vector

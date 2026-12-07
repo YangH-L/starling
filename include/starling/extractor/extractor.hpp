@@ -22,6 +22,13 @@ std::vector<std::string> canonicalize_audience(
     const std::vector<std::string>& raw,
     bool reject_empty = false);
 
+/// Lookup authoritative audience recorded for `engram_ref` in `source_unit_meta`.
+/// Returns an empty vector for non-source engrams so callers can apply fallbacks.
+std::vector<std::string> lookup_source_audience(
+    persistence::Connection& conn,
+    std::string_view engram_ref,
+    std::string_view tenant_id);
+
 struct ExtractionRunResult {
     enum class Status { SUCCESS, PARTIAL_SUCCESS, FAILED };
     Status                                  status;

@@ -170,3 +170,32 @@ def test_tenant_name_is_not_content(tmp_path):
                              llm=starling.make_stub_llm(default_response=CANNED_JSON))
     _fill(a); _fill(b)
     assert a.digest() == b.digest() != EMPTY
+
+
+def test_second_order_nested_belief_digest_and_content_id_stable(tmp_path):
+    """P2 #4: identical hybrid events generate identical digests and outer nested-belief content_ids."""
+    belief = (
+        '[{"holder":"self","holder_perspective":"FIRST_PERSON",'
+        '"subject":"launch","predicate":"status","object":"on track",'
+        '"modality":"BELIEVES","polarity":"POS","nesting_depth":0}]'
+    )
+    a = starling.Memory.open(str(tmp_path / "a.db"), agent="alice",
+                             llm=starling.make_stub_llm(default_response=belief))
+    b = starling.Memory.open(str(tmp_path / "b.db"), agent="alice",
+                             llm=starling.make_stub_llm(default_response=belief))
+    try:
+        ra = a.remember_event("ev-1", "alice: launch on track", interlocutor="bob", audience=["alice", "bob"])
+        rb = b.remember_event("ev-1", "alice: launch on track", interlocutor="bob", audience=["alice", "bob"])
+        assert ra.statement_ids != rb.statement_ids
+        assert a.digest() == b.digest()
+
+        nb_a = a._core.nested_beliefs("alice", holder="bob", as_of="2026-06-01T00:00:00Z", include_volatile=True)
+        nb_b = b._core.nested_beliefs("alice", holder="bob", as_of="2026-06-01T00:00:00Z", include_volatile=True)
+        assert len(nb_a) == 1 and len(nb_b) == 1
+        assert nb_a[0].outer.id != nb_b[0].outer.id
+        cid_a = a.content_ids([nb_a[0].outer.id])[nb_a[0].outer.id]
+        cid_b = b.content_ids([nb_b[0].outer.id])[nb_b[0].outer.id]
+        assert cid_a == cid_b and cid_a != "missing"
+    finally:
+        a.close()
+        b.close()

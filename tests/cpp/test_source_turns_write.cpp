@@ -164,4 +164,32 @@ TEST(SourceTurnsWrite, UnitMetaCarriesSceneTimeAndAudience) {
     sqlite3_finalize(stmt);
 }
 
+TEST(SourceTurnsWrite, DelimiterInHolderIdNeverMergesAudiences) {
+    auto db = adapter();
+    // Holder IDs containing '\x1f' whose concatenation with '\x1f' would collide under string joining.
+    const std::string h_ab = std::string("a") + '\x1f' + "b";
+    const std::string h_bc = std::string("b") + '\x1f' + "c";
+    const auto payload = Json::array({
+        turn(h_ab.c_str(), "first audience text", "s1", 0, {h_ab, "c"}),
+        turn("a", "second audience text", "s1", 1, {"a", h_bc}),
+    });
+    const auto out = Json::parse(retain_source_turns(
+        *db, tenant, {h_ab, "c", "a", h_bc}, payload.dump(), at));
+    EXPECT_EQ(out["documents"], 2);
+    ASSERT_EQ(out["engram_refs"].size(), 2u);
+    EXPECT_NE(out["engram_refs"][0], out["engram_refs"][1]);
+
+    cognizer::KnowledgeFrontier frontier(*db);
+    // std::map orders {"s1", {"a", "b\x1fc"}} (engram_refs[0]) before {"s1", {"a\x1fb", "c"}} (engram_refs[1]).
+    const auto vis_a = frontier.visible_engrams_at(tenant, "a", at);
+    EXPECT_EQ(vis_a.size(), 1u);
+    EXPECT_TRUE(vis_a.contains(out["engram_refs"][0].get<std::string>()));
+    EXPECT_FALSE(vis_a.contains(out["engram_refs"][1].get<std::string>()));
+
+    const auto vis_c = frontier.visible_engrams_at(tenant, "c", at);
+    EXPECT_EQ(vis_c.size(), 1u);
+    EXPECT_TRUE(vis_c.contains(out["engram_refs"][1].get<std::string>()));
+    EXPECT_FALSE(vis_c.contains(out["engram_refs"][0].get<std::string>()));
+}
+
 }  // namespace starling::retrieval

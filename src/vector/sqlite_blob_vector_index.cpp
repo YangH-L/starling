@@ -57,6 +57,8 @@ std::vector<ScoredId> SqliteBlobVectorIndex::search_topk(
     int k,
     const SearchScope& scope)
 {
+    if (k <= 0) return {};
+
     const char* sql =
         "SELECT v.stmt_id, v.index_vector"
         " FROM statement_vectors v"
@@ -66,7 +68,9 @@ std::vector<ScoredId> SqliteBlobVectorIndex::search_topk(
         "   AND (?3 = '' OR s.holder_perspective = ?3)"
         "   AND (?4 = 0 OR ((s.consolidation_state IN ('consolidated','archived')"
         "                    OR (?5 = 1 AND s.consolidation_state = 'volatile'))"
-        "                   AND s.review_status NOT IN ('rejected','pending_review')))";
+        "                   AND s.review_status NOT IN ('rejected','pending_review')))"
+        "   AND (?6 = 0 OR s.provenance <> 'tom_inferred')"
+        "   AND (?7 = 0 OR s.object_kind <> 'statement')";
 
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
@@ -83,6 +87,8 @@ std::vector<ScoredId> SqliteBlobVectorIndex::search_topk(
 
     sqlite3_bind_int(h.get(), 4, scope.visible_only ? 1 : 0);
     sqlite3_bind_int(h.get(), 5, scope.include_volatile ? 1 : 0);
+    sqlite3_bind_int(h.get(), 6, scope.exclude_tom_inferred ? 1 : 0);
+    sqlite3_bind_int(h.get(), 7, scope.exclude_statement_objects ? 1 : 0);
 
     std::vector<ScoredId> results;
     while (sqlite3_step(h.get()) == SQLITE_ROW) {

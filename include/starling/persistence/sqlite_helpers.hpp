@@ -43,4 +43,32 @@ inline std::string iso8601_utc(std::chrono::system_clock::time_point t) {
     return oss.str();
 }
 
+inline bool table_exists(sqlite3* db, std::string_view table_name) {
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(
+            db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+            -1, &raw, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    bind_sv(raw, 1, table_name);
+    const bool ok = (sqlite3_step(raw) == SQLITE_ROW);
+    sqlite3_finalize(raw);
+    return ok;
+}
+
+inline bool column_exists(sqlite3* db, std::string_view table_name,
+                          std::string_view column_name) {
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(
+            db, "SELECT 1 FROM pragma_table_info(?1) WHERE name=?2 LIMIT 1",
+            -1, &raw, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    bind_sv(raw, 1, table_name);
+    bind_sv(raw, 2, column_name);
+    const bool ok = (sqlite3_step(raw) == SQLITE_ROW);
+    sqlite3_finalize(raw);
+    return ok;
+}
+
 }  // namespace starling::persistence::detail

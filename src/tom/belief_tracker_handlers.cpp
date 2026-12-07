@@ -4,6 +4,7 @@
 
 #include "belief_tracker_internal.hpp"
 
+#include "starling/extractor/claim_contract.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
@@ -14,6 +15,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -115,7 +117,7 @@ void handle_statement_written(
         const bool audience_authoritative =
             j.contains("audience_authoritative") && j["audience_authoritative"].is_boolean()
                 ? j["audience_authoritative"].get<bool>()
-                : true;
+                : false;
         const auto so = second_order::maybe_persist_second_order(
             conn, tenant_id, stmt_id, audience_authoritative);
         if (so.persisted) {
@@ -148,11 +150,13 @@ void handle_evidence_appended(
     const std::string engram_id = j.value("engram_id", primary_id);
     if (engram_id.empty()) return;
 
-    // Fetch adapter_name from engrams table.
+    // Fetch adapter_name and created_at from engrams table.
     std::string adapter_name;
+    std::string engram_created_at;
     {
         const char* sql =
-            "SELECT adapter_name FROM engrams WHERE id = ? AND tenant_id = ? LIMIT 1";
+            "SELECT adapter_name, COALESCE(created_at, '') FROM engrams "
+            "WHERE id = ? AND tenant_id = ? LIMIT 1";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
             throw starling::persistence::detail::make_sqlite_error(
@@ -164,18 +168,187 @@ void handle_evidence_appended(
             const char* t = reinterpret_cast<const char*>(
                 sqlite3_column_text(h.get(), 0));
             if (t) adapter_name = t;
+            const char* ts = reinterpret_cast<const char*>(
+                sqlite3_column_text(h.get(), 1));
+            if (ts) engram_created_at = ts;
         }
     }
     if (adapter_name.empty()) return;
 
-    const std::string observed_at = iso8601_utc(std::chrono::system_clock::now());
+    std::string observed_at = iso8601_utc(std::chrono::system_clock::now());
+    if (!engram_created_at.empty()) {
+        if (const auto norm = extractor::normalize_explicit_utc_time(engram_created_at)) {
+            observed_at = *norm;
+        } else {
+            observed_at = engram_created_at;
+        }
+    }
 
-    // record_accessible_source: cognizer_id = tenant_id (best-effort P2.a:
-    // the event doesn't carry a cognizer reference, so we use the tenant as
-    // a stand-in; real cognizer routing is a P2.c concern).
-    frontier.record_accessible_source(
-        tenant_id, tenant_id, adapter_name, engram_id, observed_at, conn);
-    stats.frontier_facts_written++;
+    // Resolve actual recipients for this engram; never grant synthetic access to a
+    // holder whose id happens to match tenant_id unless that holder is a real recipient.
+    std::set<std::string> recipients;
+    auto add_recipient = [&](std::string_view raw) {
+        if (!raw.empty() && !raw.starts_with("__system_tenant__:")) {
+            recipients.emplace(raw);
+        }
+    };
+    auto add_json_array_recipients = [&](std::string_view json_text) {
+        if (json_text.empty()) return false;
+        const auto parsed = nlohmann::json::parse(
+            json_text, nullptr, /*allow_exceptions=*/false);
+        if (!parsed.is_array() || parsed.empty()) return false;
+        bool added = false;
+        for (const auto& item : parsed) {
+            if (item.is_string()) {
+                add_recipient(item.get_ref<const std::string&>());
+                added = true;
+            }
+        }
+        return added;
+    };
+
+    if (starling::persistence::detail::table_exists(conn.raw(), "source_unit_meta")) {
+        const char* sql =
+            "SELECT COALESCE(audience_json, '[]') FROM source_unit_meta "
+            "WHERE tenant_id = ?1 AND engram_ref = ?2";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw starling::persistence::detail::make_sqlite_error(
+                conn.raw(), "belief_tracker: source_unit_meta audience prepare");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        bind_sv(h.get(), 2, engram_id);
+        while (sqlite3_step(h.get()) == SQLITE_ROW) {
+            const char* txt = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
+            if (txt) (void)add_json_array_recipients(txt);
+        }
+    }
+
+    if (starling::persistence::detail::table_exists(conn.raw(), "events")) {
+        const bool has_aud_col =
+            starling::persistence::detail::column_exists(conn.raw(), "events", "audience_json");
+        const char* sql = has_aud_col
+            ? "SELECT COALESCE(holder_id, ''), COALESCE(audience_json, '') FROM events "
+              "WHERE tenant_id = ?1 AND engram_ref = ?2"
+            : "SELECT COALESCE(holder_id, ''), '' FROM events "
+              "WHERE tenant_id = ?1 AND engram_ref = ?2";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw starling::persistence::detail::make_sqlite_error(
+                conn.raw(), "belief_tracker: events recipient prepare");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        bind_sv(h.get(), 2, engram_id);
+        while (sqlite3_step(h.get()) == SQLITE_ROW) {
+            const char* holder_raw = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
+            const char* aud_raw = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 1));
+            const std::string holder = holder_raw ? holder_raw : "";
+            const std::string aud = aud_raw ? aud_raw : "";
+            if (!add_json_array_recipients(aud)) {
+                add_recipient(holder);
+            }
+        }
+    }
+
+    if (starling::persistence::detail::table_exists(conn.raw(), "source_documents")) {
+        const char* sql =
+            "SELECT COALESCE(holder_id, '') FROM source_documents "
+            "WHERE tenant_id = ?1 AND engram_ref = ?2";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw starling::persistence::detail::make_sqlite_error(
+                conn.raw(), "belief_tracker: source_documents recipient prepare");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        bind_sv(h.get(), 2, engram_id);
+        while (sqlite3_step(h.get()) == SQLITE_ROW) {
+            const char* txt = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
+            if (txt) add_recipient(txt);
+        }
+    }
+
+    {
+        const char* sql =
+            "SELECT COALESCE(cognizer_id, '') FROM cognizer_presence_log "
+            "WHERE tenant_id = ?1 AND engram_id = ?2";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw starling::persistence::detail::make_sqlite_error(
+                conn.raw(), "belief_tracker: presence recipient prepare");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        bind_sv(h.get(), 2, engram_id);
+        while (sqlite3_step(h.get()) == SQLITE_ROW) {
+            const char* txt = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
+            if (txt) add_recipient(txt);
+        }
+    }
+
+    {
+        std::string escaped;
+        escaped.reserve(engram_id.size());
+        for (const char ch : engram_id) {
+            if (ch == '\\' || ch == '%' || ch == '_') escaped.push_back('\\');
+            escaped.push_back(ch);
+        }
+        const std::string like_pattern = "%" + escaped + "%";
+        const char* sql =
+            "SELECT COALESCE(holder_id, ''), COALESCE(evidence_json, '[]'), "
+            "       COALESCE(perceived_by_json, '[]') "
+            "FROM statements WHERE tenant_id = ?1 AND evidence_json LIKE ?2 ESCAPE '\\'";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw starling::persistence::detail::make_sqlite_error(
+                conn.raw(), "belief_tracker: statement recipient prepare");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        bind_sv(h.get(), 2, like_pattern);
+        while (sqlite3_step(h.get()) == SQLITE_ROW) {
+            const char* holder_raw = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
+            const char* ev_raw = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 1));
+            const char* pb_raw = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 2));
+            const auto refs = nlohmann::json::parse(
+                ev_raw ? ev_raw : "[]", nullptr, /*allow_exceptions=*/false);
+            bool matches_engram = false;
+            if (refs.is_array()) {
+                for (const auto& item : refs) {
+                    if (!item.is_object()) continue;
+                    const auto ref_it = item.find("engram_ref");
+                    if (ref_it != item.end() && ref_it->is_string() &&
+                        ref_it->get_ref<const std::string&>() == engram_id) {
+                        matches_engram = true;
+                        break;
+                    }
+                    const auto id_it = item.find("engram_id");
+                    if (id_it != item.end() && id_it->is_string() &&
+                        id_it->get_ref<const std::string&>() == engram_id) {
+                        matches_engram = true;
+                        break;
+                    }
+                }
+            }
+            if (!matches_engram) continue;
+            if (!add_json_array_recipients(pb_raw ? pb_raw : "[]")) {
+                add_recipient(holder_raw ? holder_raw : "");
+            }
+        }
+    }
+
+    if (recipients.empty()) {
+        // Standalone engram with no recorded holder/audience: isolate under a reserved
+        // synthetic namespace so no real holder matching tenant_id inherits access.
+        const std::string synthetic_holder = "__system_tenant__:" + tenant_id;
+        frontier.record_accessible_source(
+            tenant_id, synthetic_holder, adapter_name, engram_id, observed_at, conn);
+        stats.frontier_facts_written++;
+        return;
+    }
+
+    for (const auto& recipient : recipients) {
+        frontier.record_accessible_source(
+            tenant_id, recipient, adapter_name, engram_id, observed_at, conn);
+        stats.frontier_facts_written++;
+    }
 }
 
 // ---------------------------------------------------------------------------

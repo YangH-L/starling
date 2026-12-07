@@ -6,11 +6,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -18,6 +21,7 @@
 
 #include "starling/crypto/sha256.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/schema/canonicalize.hpp"
 
 namespace starling::memoryops {
 
@@ -238,8 +242,36 @@ struct StatementNorm {
     Json lifecycle = Json::object();
 };
 
+StatementNorm read_one_statement_row(sqlite3_stmt* raw, EngramRefs& refs) {
+    StatementNorm row;
+    const int columns = sqlite3_column_count(raw);
+    for (int col = 0; col < columns; ++col) {
+        const char* raw_name = sqlite3_column_name(raw, col);
+        const std::string_view name = raw_name != nullptr ? raw_name : "";
+        if (name == "id") {
+            row.id = column_text(raw, col);
+        }
+        if (in_set(excluded_columns(), name)) {
+            continue;
+        }
+        if (in_set(reference_columns(), name)) {
+            set_field(row.refs, std::string(name), cell_to_json(raw, col));
+            continue;
+        }
+        if (in_set(lifecycle_columns(), name)) {
+            set_field(row.lifecycle, std::string(name),
+                      normalize_cell(raw, col, name, refs));
+            continue;
+        }
+        set_field(row.content, std::string(name),
+                  normalize_cell(raw, col, name, refs));
+    }
+    return row;
+}
+
 // 本租户的语句行规范化。ids 为空 optional 表示全表;给了就只读这些 id(召回命中补
-// content_id 的批量路径走这条,不必规范化整库)。
+// content_id 的批量路径走这条,不必规范化整库)。statement-valued object_value 及其
+// canonical_object_hash 均归一化到内层语句的稳定 content_id。
 std::vector<StatementNorm> read_statements(persistence::Connection& conn,
                                            std::string_view tenant,
                                            EngramRefs& refs,
@@ -263,32 +295,74 @@ std::vector<StatementNorm> read_statements(persistence::Connection& conn,
             persistence::detail::bind_sv(stmt.raw(), ++idx, stmt_id);
         }
     }
+    std::unordered_map<std::string, StatementNorm> by_id;
+    std::vector<std::string> ordered_ids;
+    std::vector<std::string> pending_targets;
     while (stmt.step_row()) {
-        StatementNorm row;
-        const int columns = sqlite3_column_count(stmt.raw());
-        for (int col = 0; col < columns; ++col) {
-            const char* raw_name = sqlite3_column_name(stmt.raw(), col);
-            const std::string_view name = raw_name != nullptr ? raw_name : "";
-            if (name == "id") {
-                row.id = column_text(stmt.raw(), col);
-            }
-            if (in_set(excluded_columns(), name)) {
-                continue;
-            }
-            if (in_set(reference_columns(), name)) {
-                set_field(row.refs, std::string(name), cell_to_json(stmt.raw(), col));
-                continue;
-            }
-            if (in_set(lifecycle_columns(), name)) {
-                set_field(row.lifecycle, std::string(name),
-                          normalize_cell(stmt.raw(), col, name, refs));
-                continue;
-            }
-            set_field(row.content, std::string(name),
-                      normalize_cell(stmt.raw(), col, name, refs));
+        StatementNorm row = read_one_statement_row(stmt.raw(), refs);
+        if (row.content.value("object_kind", std::string()) == "statement" &&
+            row.content.contains("object_value") && row.content["object_value"].is_string()) {
+            pending_targets.push_back(row.content["object_value"].get<std::string>());
         }
-        row.content_id = crypto::sha256_hex(row.content.dump());
-        out.push_back(std::move(row));
+        ordered_ids.push_back(row.id);
+        by_id.emplace(row.id, std::move(row));
+    }
+
+    if (ids.has_value()) {
+        for (std::size_t cursor = 0; cursor < pending_targets.size(); ++cursor) {
+            const std::string target_id = pending_targets[cursor];
+            if (target_id.empty() || by_id.contains(target_id)) {
+                continue;
+            }
+            persistence::Stmt sub(conn.raw(),
+                                  "SELECT * FROM statements WHERE tenant_id=?1 AND id=?2 LIMIT 1");
+            persistence::detail::bind_sv(sub.raw(), 1, tenant);
+            persistence::detail::bind_sv(sub.raw(), 2, target_id);
+            if (!sub.step_row()) {
+                continue;
+            }
+            StatementNorm sub_row = read_one_statement_row(sub.raw(), refs);
+            if (sub_row.content.value("object_kind", std::string()) == "statement" &&
+                sub_row.content.contains("object_value") &&
+                sub_row.content["object_value"].is_string()) {
+                pending_targets.push_back(sub_row.content["object_value"].get<std::string>());
+            }
+            by_id.emplace(sub_row.id, std::move(sub_row));
+        }
+    }
+
+    std::unordered_set<std::string> finalized;
+    std::unordered_set<std::string> visiting;
+    std::function<std::string(const std::string&)> resolve = [&](const std::string& sid) -> std::string {
+        auto it = by_id.find(sid);
+        if (it == by_id.end()) {
+            return std::string(kMissingRef);
+        }
+        if (finalized.contains(sid)) {
+            return it->second.content_id;
+        }
+        if (!visiting.insert(sid).second) {
+            return std::string(kMissingRef);
+        }
+        auto& content = it->second.content;
+        if (content.value("object_kind", std::string()) == "statement" &&
+            content.contains("object_value") && content["object_value"].is_string()) {
+            const std::string target_id = content["object_value"].get<std::string>();
+            const std::string mapped_cid = resolve(target_id);
+            set_field(content, "object_value", mapped_cid);
+            set_field(content, "canonical_object_hash",
+                      schema::canonicalize_object(schema::CanonicalInput{mapped_cid}).sha256_hex);
+        }
+        it->second.content_id = crypto::sha256_hex(content.dump());
+        finalized.insert(sid);
+        visiting.erase(sid);
+        return it->second.content_id;
+    };
+
+    out.reserve(ordered_ids.size());
+    for (const auto& sid : ordered_ids) {
+        (void)resolve(sid);
+        out.push_back(std::move(by_id.at(sid)));
     }
     return out;
 }

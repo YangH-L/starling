@@ -13,7 +13,9 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <cctype>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -99,85 +101,112 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
                                                    int k, const SearchScope& scope) {
     if (k <= 0) return {};
 
-    // ① zvec KNN:tenant 粗过滤 + over-fetch。query 向量序列化为字节串。
-    zvec::SearchQuery q;
-    q.topk_ = k * kOverFetch;
-    q.target_.field_name_ = kVecField;
-    q.target_.set_vector(std::string(reinterpret_cast<const char*>(query.data()),
-                                     query.size() * sizeof(float)));
-    // zvec filter 是 SQL-like 字符串 DSL(无参数化绑定 API):tenant_id 拼入字符串
-    // 字面 → 字符 allowlist 防 filter 注入(跨租户绕过)。tenant 是内部标识,异常
-    // 字符即拒绝;tenant 隔离的第二层防御=下方 SQL 精过滤的参数化 s.tenant_id=?。
+    // ① tenant allowlist 防 filter 注入(跨租户绕过)。
     for (const char c : scope.tenant_id) {
         const auto uc = static_cast<unsigned char>(c);
         if (!(std::isalnum(uc) || c == '_' || c == '-' || c == ':' || c == '.'))
             throw std::runtime_error(
                 "ZvecVectorIndex: tenant_id has disallowed char (filter injection guard)");
     }
-    q.filter_ = "tenant_id = '" + scope.tenant_id + "'";
-    auto r = coll_->Query(q);
-    if (!r.has_value())
-        throw std::runtime_error("ZvecVectorIndex::search_topk: " +
-                                 r.error().message());
-    const auto& docs = r.value();
-    if (docs.empty()) return {};
 
-    // 候选(zvec KNN 顺序 = 相似度降序)。
-    std::vector<ScoredId> cand;
-    cand.reserve(docs.size());
-    for (const auto& d : docs) {
-        auto stmt_id = detail::decode_zvec_statement_id(d->pk(), scope.tenant_id);
-        if (stmt_id) cand.push_back({std::move(*stmt_id), d->score()});
-    }
-    if (cand.empty()) return {};
-
-    // ② SQL 精过滤 scope(holder/perspective/visibility):实时 JOIN statements 取
-    //    最新 state,逐字对齐 SqliteBlobVectorIndex。候选 id IN(...) + scope 谓词。
-    std::string sql =
-        "SELECT s.id FROM statements s"
-        " WHERE s.tenant_id = ?"
-        "   AND s.id IN (";
-    for (std::size_t i = 0; i < cand.size(); ++i) sql += (i ? ",?" : "?");
-    sql +=
-        ")"
-        "   AND (? = '' OR s.holder_id = ?)"
-        "   AND (? = '' OR s.holder_perspective = ?)"
-        "   AND (? = 0 OR ((s.consolidation_state IN ('consolidated','archived')"
-        "                   OR (? = 1 AND s.consolidation_state = 'volatile'))"
-        "                  AND s.review_status NOT IN ('rejected','pending_review')))";
-
-    sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(conn.raw(), sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
-        throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::search_topk prepare");
-    StmtHandle h(raw);
-
-    int idx = 1;
-    bind_sv(h.get(), idx++, scope.tenant_id);
-    for (const auto& c : cand) bind_sv(h.get(), idx++, c.stmt_id);
     const std::string holder = scope.holder_id.value_or("");
-    bind_sv(h.get(), idx++, holder);
-    bind_sv(h.get(), idx++, holder);
     const std::string persp = scope.holder_perspective.value_or("");
-    bind_sv(h.get(), idx++, persp);
-    bind_sv(h.get(), idx++, persp);
-    sqlite3_bind_int(h.get(), idx++, scope.visible_only ? 1 : 0);
-    sqlite3_bind_int(h.get(), idx++, scope.include_volatile ? 1 : 0);
+    const std::string filter = "tenant_id = '" + scope.tenant_id + "'";
+    const std::string q_bytes(reinterpret_cast<const char*>(query.data()),
+                              query.size() * sizeof(float));
 
-    std::unordered_set<std::string> passed;
-    while (sqlite3_step(h.get()) == SQLITE_ROW) {
-        const auto* p = sqlite3_column_text(h.get(), 0);
-        if (p) passed.insert(reinterpret_cast<const char*>(p));
-    }
+    // P2 #7: 当被排除的候选(如 tom_inferred / object_kind='statement' / 别 holder /
+    // 非巩固)占满初始 over-fetch 窗口时,加倍 fetch_k 重试,直到凑足 k 个合格命中
+    // 或 zvec 返回数量 < fetch_k(说明库中该租户候选已穷尽)。
+    int fetch_k = std::max(k * kOverFetch, 16);
+    constexpr int kMaxFetchK = 65536;
+    constexpr std::size_t kSqlBatch = 500;
 
-    // 按 zvec KNN 顺序(相似度降序)保留通过 scope 的候选,取前 k。
     std::vector<ScoredId> out;
-    out.reserve(static_cast<std::size_t>(k));
-    std::unordered_set<std::string> emitted;
-    for (const auto& c : cand) {
-        if (passed.count(c.stmt_id) && emitted.insert(c.stmt_id).second) {
-            out.push_back(c);
-            if (static_cast<int>(out.size()) >= k) break;
+    for (;;) {
+        zvec::SearchQuery q;
+        q.topk_ = fetch_k;
+        q.target_.field_name_ = kVecField;
+        q.target_.set_vector(q_bytes);
+        q.filter_ = filter;
+        auto r = coll_->Query(q);
+        if (!r.has_value())
+            throw std::runtime_error("ZvecVectorIndex::search_topk: " +
+                                     r.error().message());
+        const auto& docs = r.value();
+        if (docs.empty()) return {};
+
+        std::vector<ScoredId> cand;
+        cand.reserve(docs.size());
+        for (const auto& d : docs) {
+            auto stmt_id = detail::decode_zvec_statement_id(d->pk(), scope.tenant_id);
+            if (stmt_id) cand.push_back({std::move(*stmt_id), d->score()});
         }
+        if (cand.empty()) {
+            if (static_cast<int>(docs.size()) < fetch_k || fetch_k >= kMaxFetchK) return {};
+            fetch_k = std::min(kMaxFetchK, fetch_k * 2);
+            continue;
+        }
+
+        // ② SQL 精过滤 scope(holder/perspective/visibility/tom_inferred/statement_objects),
+        // 逐字对齐 SqliteBlobVectorIndex。分批防超 SQLite 参数上限。
+        std::unordered_set<std::string> passed;
+        for (std::size_t off = 0; off < cand.size(); off += kSqlBatch) {
+            const std::size_t end = std::min(cand.size(), off + kSqlBatch);
+            const std::size_t count = end - off;
+            std::string sql =
+                "SELECT s.id FROM statements s"
+                " WHERE s.tenant_id = ?"
+                "   AND s.id IN (";
+            for (std::size_t i = 0; i < count; ++i) sql += (i ? ",?" : "?");
+            sql +=
+                ")"
+                "   AND (? = '' OR s.holder_id = ?)"
+                "   AND (? = '' OR s.holder_perspective = ?)"
+                "   AND (? = 0 OR ((s.consolidation_state IN ('consolidated','archived')"
+                "                   OR (? = 1 AND s.consolidation_state = 'volatile'))"
+                "                  AND s.review_status NOT IN ('rejected','pending_review')))"
+                "   AND (? = 0 OR s.provenance <> 'tom_inferred')"
+                "   AND (? = 0 OR s.object_kind <> 'statement')";
+
+            sqlite3_stmt* raw = nullptr;
+            if (sqlite3_prepare_v2(conn.raw(), sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
+                throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::search_topk prepare");
+            StmtHandle h(raw);
+
+            int idx = 1;
+            bind_sv(h.get(), idx++, scope.tenant_id);
+            for (std::size_t i = off; i < end; ++i) bind_sv(h.get(), idx++, cand[i].stmt_id);
+            bind_sv(h.get(), idx++, holder);
+            bind_sv(h.get(), idx++, holder);
+            bind_sv(h.get(), idx++, persp);
+            bind_sv(h.get(), idx++, persp);
+            sqlite3_bind_int(h.get(), idx++, scope.visible_only ? 1 : 0);
+            sqlite3_bind_int(h.get(), idx++, scope.include_volatile ? 1 : 0);
+            sqlite3_bind_int(h.get(), idx++, scope.exclude_tom_inferred ? 1 : 0);
+            sqlite3_bind_int(h.get(), idx++, scope.exclude_statement_objects ? 1 : 0);
+
+            while (sqlite3_step(h.get()) == SQLITE_ROW) {
+                const auto* p = sqlite3_column_text(h.get(), 0);
+                if (p) passed.insert(reinterpret_cast<const char*>(p));
+            }
+        }
+
+        out.clear();
+        out.reserve(static_cast<std::size_t>(k));
+        std::unordered_set<std::string> emitted;
+        for (const auto& c : cand) {
+            if (passed.count(c.stmt_id) && emitted.insert(c.stmt_id).second) {
+                out.push_back(c);
+                if (static_cast<int>(out.size()) >= k) break;
+            }
+        }
+        if (static_cast<int>(out.size()) >= k ||
+            static_cast<int>(docs.size()) < fetch_k ||
+            fetch_k >= kMaxFetchK) {
+            break;
+        }
+        fetch_k = std::min(kMaxFetchK, fetch_k * 2);
     }
     return out;
 }

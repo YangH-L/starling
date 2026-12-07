@@ -701,6 +701,25 @@ TEST(EmbedPending, ContinuesPastPartialSourceFailureAndStopsAtMaxRetry) {
         "SELECT COUNT(*) FROM source_unit_vectors WHERE status='embedded'"), kUnits - 1);
     EXPECT_EQ(row_count(a->connection(),
         "SELECT COUNT(*) FROM source_unit_vectors WHERE status='failed' AND retry_count=3"), 1);
+
+    // P2 #2: Subsequent embed_pending call with 0 new work must STILL report the permanently
+    // failed/exhausted row instead of returning 0 failures!
+    const auto repeat = embed_pending(*a, worker, "2026-06-11T10:06:00Z");
+    EXPECT_EQ(repeat.embedded, 0);
+    EXPECT_EQ(repeat.source_embedded, 0);
+    EXPECT_GE(repeat.source_failed, 1);
+
+    // Same for exhausted statement vectors: retry_count >= max_retry stays visible in failed count.
+    ASSERT_NO_FATAL_FAILURE(seed_pending_statements(*a, 1));
+    ScriptedEmbedder stmt_down(ScriptedEmbedder::Mode::AlwaysDown);
+    embedding::EmbeddingWorker stmt_worker(*a, stmt_down, stmt_idx);
+    for (int i = 0; i < embedding::WorkerConfig().max_retry; ++i) {
+        (void)embed_pending(*a, stmt_worker, "2026-06-11T10:07:0" + std::to_string(i) + "Z");
+    }
+    ASSERT_EQ(row_count(a->connection(),
+        "SELECT COUNT(*) FROM statement_vectors WHERE status='failed' AND retry_count>=3"), 1);
+    const auto stmt_repeat = embed_pending(*a, stmt_worker, "2026-06-11T10:08:00Z");
+    EXPECT_GE(stmt_repeat.failed, 1);
 }
 
 // ── 设置页「危险区」:clear_tenant ───────────────────────────────────────────

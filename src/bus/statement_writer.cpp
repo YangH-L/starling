@@ -294,9 +294,8 @@ std::string statement_written_payload(
     out += ",\"review_status\":"        + json_string(review_status);
     out += ",\"extraction_span_key\":"  + json_string(extraction_span_key);
     out += ",\"engram_ref_id\":"        + json_string(evidence_engram_id);
-    if (!audience_authoritative) {
-        out += ",\"audience_authoritative\":false";
-    }
+    out += ",\"audience_authoritative\":";
+    out += audience_authoritative ? "true" : "false";
     out += "}";
     return out;
 }

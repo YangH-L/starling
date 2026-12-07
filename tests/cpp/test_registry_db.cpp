@@ -300,7 +300,7 @@ TEST(RegistryDb, SourceUnitsColumnRoundTripsAndOldRegistryGainsIt) {
     sql_exec(tmp.path() / "registry.db", "ALTER TABLE worlds DROP COLUMN source_units;");
     for (int round = 0; round < 2; ++round) {
         auto reg = open_db(tmp);
-        EXPECT_EQ(reg.get("w").source_units, 0);
+        EXPECT_EQ(reg.get("w").source_units, -1);
         EXPECT_EQ(reg.get("w").statements, 10);
     }
     auto reg = open_db(tmp);

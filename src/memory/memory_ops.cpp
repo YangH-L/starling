@@ -852,6 +852,21 @@ EmbedPendingOutcome embed_pending(persistence::SqliteAdapter& adapter,
             break;
         }
     }
+    auto count_exhausted = [&](const char* table_name) -> int {
+        if (!persistence::detail::table_exists(conn.raw(), table_name)) {
+            return 0;
+        }
+        const std::string sql =
+            std::string("SELECT COUNT(*) FROM ") + table_name +
+            " WHERE status = 'failed' AND retry_count >= ?1";
+        persistence::Stmt q(conn.raw(), sql.c_str());
+        q.bind(worker.max_retry());
+        return q.step_row() ? sqlite3_column_int(q.raw(), 0) : 0;
+    };
+    out.failed = std::max(out.failed, count_exhausted("statement_vectors"));
+    if (worker.has_source_index()) {
+        out.source_failed = std::max(out.source_failed, count_exhausted("source_unit_vectors"));
+    }
     return out;
 }
 

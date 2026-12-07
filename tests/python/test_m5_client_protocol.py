@@ -786,8 +786,10 @@ def test_group_prefix_holder_cannot_spoof_membership(tmp_path):
 
 
 def test_retain_source_turns_group_uri_escaping_and_single_connection(tmp_path, monkeypatch):
+    import sqlite3 as _sqlite3
     from starling.dashboard.routes import client as client_routes
 
+    assert not hasattr(client_routes, "_group_contains_holder")
     special_dir = tmp_path / "dir #1 %20 test"
     special_dir.mkdir()
     monkeypatch.setenv("STARLING_DATA_DIR", str(special_dir))
@@ -806,7 +808,7 @@ def test_retain_source_turns_group_uri_escaping_and_single_connection(tmp_path, 
                 )
                 eng = None
 
-            real_connect = client_routes.sqlite3.connect
+            real_connect = _sqlite3.connect
             ro_uris: list[str] = []
 
             def spy_connect(database, *args, **kwargs):
@@ -814,7 +816,7 @@ def test_retain_source_turns_group_uri_escaping_and_single_connection(tmp_path, 
                     ro_uris.append(database)
                 return real_connect(database, *args, **kwargs)
 
-            monkeypatch.setattr(client_routes.sqlite3, "connect", spy_connect)
+            monkeypatch.setattr(_sqlite3, "connect", spy_connect)
 
             alice_mem = client.open("w1", holder="alice")
             try:
@@ -842,8 +844,8 @@ def test_retain_source_turns_group_uri_escaping_and_single_connection(tmp_path, 
                 )
                 assert res.outcome == "accepted"
                 assert res.turns == 2
-                assert len(ro_uris) == 1
-                assert "dir%20%231%20%2520%20test" in ro_uris[0]
+                # Group authorization runs inside C++ write transaction — zero Python RO connections opened.
+                assert ro_uris == []
             finally:
                 alice_mem.close()
 
@@ -865,5 +867,102 @@ def test_retain_source_turns_group_uri_escaping_and_single_connection(tmp_path, 
                 assert err.value.code == "invalid_request"
             finally:
                 carol_mem.close()
+        finally:
+            client.close()
+
+
+def test_holder_matching_tenant_id_reserved_prefix_and_group_departure_race(tmp_path):
+    """P1 #1 & P1 #3: holder == tenant never inherits private evidence; reserved namespace blocked; departure rolls back."""
+    app, fakes = _make_app(tmp_path)
+    with TestClient(app) as tc:
+        tc.app.state.pool._monotonic_ms = _Clock()
+        client = _connect_tc(tc)
+        try:
+            client.create_world("w-sec")
+            # P1 #1: reserved internal namespace rejected on open.
+            with pytest.raises(WorldError) as bad_open:
+                client.open("w-sec", holder="__system_tenant__:w-sec")
+            assert bad_open.value.code == "invalid_request"
+
+            with tc.app.state.pool.lease("w-sec") as eng:
+                eng._core.frontier.record_group_membership(
+                    eng.tenant, "alice", "grp", "2026-01-01T00:00:00Z", eng._core.conn
+                )
+                eng._core.frontier.record_group_membership(
+                    eng.tenant, "bob", "grp", "2026-01-01T00:00:00Z", eng._core.conn
+                )
+                db_p = eng._db_path
+                tnt = eng.tenant
+                eng = None
+            tc.app.state.pool.close_world("w-sec")
+            with sqlite3.connect(db_p) as _c:
+                _c.execute(
+                    "UPDATE cognizer_group_membership SET left_at=? "
+                    "WHERE tenant_id=? AND cognizer_id='alice' AND group_id='grp'",
+                    ("2026-01-01T00:00:02Z", tnt),
+                )
+                _c.commit()
+
+            alice = client.open("w-sec", holder="alice")
+            try:
+                fakes[-1].set_default_response(_SECRET_COMMIT_JSON, True, "")
+                cm = alice.remember_event(
+                    "rem-alice-priv",
+                    "alice owes secret report",
+                    interlocutor="bob",
+                    audience=["alice"],
+                )
+                with tc.app.state.pool.lease("w-sec") as eng:
+                    _core.CommitmentEngine(eng._rt.adapter).create_from_statement(
+                        cm.statement_ids[0], eng.tenant, "2026-06-05T00:00:00Z", "2026-06-01T00:00:00Z"
+                    )
+                    eng.tick("2026-06-01T00:10:00Z")
+                    eng = None
+
+                priv_src = alice.retain_source_turns(
+                    "src-alice-priv",
+                    [{
+                        "speaker": "alice",
+                        "text": "Private vault note for alice alone",
+                        "session_id": "s-sec",
+                        "turn_index": 0,
+                        "audience": ["alice"],
+                        "observed_at": "2026-06-01T00:00:01Z",
+                    }],
+                    ["alice"],
+                )
+            finally:
+                alice.close()
+
+            # Holder named identical to tenant ("w-sec") must NEVER inherit Alice's private source/commitment.
+            tenant_holder = client.open("w-sec", holder="w-sec", read_only=True)
+            try:
+                cid = priv_src.unit_content_ids[0]
+                assert tenant_holder.resolve_source_units([cid], as_of="2026-06-02T00:00:00Z")[cid] == "missing"
+                assert tenant_holder.commitments(about="secret", as_of="2026-06-02T00:00:00Z") == []
+                assert tenant_holder.plan_query(
+                    "Private vault note", as_of="2026-06-02T00:00:00Z"
+                ).source_results == ()
+            finally:
+                tenant_holder.close()
+
+            # P1 #3: Alice departed grp at 00:00:02Z; seq is already >= 2, so C++ atomic write refuses alice.
+            alice_grp = client.open("w-sec", holder="alice")
+            try:
+                with pytest.raises(WorldError) as dep_err:
+                    alice_grp.retain_source_turns(
+                        "grp-after-depart",
+                        [{
+                            "speaker": "bob",
+                            "text": "Post departure group secret",
+                            "session_id": "s-grp",
+                            "turn_index": 0,
+                            "audience": ["group:grp"],
+                        }],
+                        ["alice", "bob"],
+                    )
+                assert dep_err.value.code == "invalid_request"
+            finally:
+                alice_grp.close()
         finally:
             client.close()

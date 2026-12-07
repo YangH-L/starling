@@ -19,6 +19,7 @@
 #include "starling/extractor/claim_contract.hpp"
 #include "starling/extractor/extractor.hpp"
 #include "starling/governance/write_gate.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/stmt.hpp"
 #include "starling/retrieval/source_retriever.hpp"
 
@@ -114,19 +115,24 @@ std::vector<std::string> parse_statement_ids(const std::string& json_text) {
 // 所以同一 key 重试时时戳不漂移)。解析不出来就原样返回,坏时戳不致崩。
 std::string add_seconds_to_iso(std::string_view epoch_iso, std::int64_t seconds) {
     // 非 const:const 的串在 return 时无法自动移动(performance-no-automatic-move)。
-    std::string iso(epoch_iso);
+    const std::string iso = extractor::normalize_explicit_utc_time(epoch_iso).value_or(
+        std::string(epoch_iso));
     int year = 0;
     int month = 0;
     int day = 0;
     int hour = 0;
     int minute = 0;
     int second = 0;
+    std::string frac;
+    const auto dot = iso.find('.');
+    if (dot != std::string::npos && iso.ends_with('Z')) {
+        frac = iso.substr(dot, iso.size() - dot - 1);
+    }
     // 有意用 sscanf 且不改 strtol:返回值 != 6 即解析失败,失败就原样返回坏时戳(见上方
     // 注释),字段在失败时保持初值 0、不被使用,所以「不报转换错误」在这里不是缺陷。
-    // 换成 strtol 要手写分隔符与逐段范围校验,会动这个有意的容错行为。
     // NOLINTNEXTLINE(cert-err34-c,bugprone-unchecked-string-to-number-conversion,cppcoreguidelines-pro-type-vararg)
-    if (std::sscanf(iso.c_str(), "%d-%d-%dT%d:%d:%dZ", &year, &month, &day, &hour, &minute,
-                    &second) != 6) {
+    if (std::sscanf(iso.c_str(), "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &minute,
+                    &second) != 6 || !iso.ends_with('Z')) {
         return iso;
     }
     std::tm parts{};
@@ -139,9 +145,9 @@ std::string add_seconds_to_iso(std::string_view epoch_iso, std::int64_t seconds)
     const std::time_t epoch = timegm(&parts) + static_cast<std::time_t>(seconds);
     std::tm out{};
     gmtime_r(&epoch, &out);
-    return std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+    return std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}Z",
                        out.tm_year + 1900, out.tm_mon + 1, out.tm_mday,
-                       out.tm_hour, out.tm_min, out.tm_sec);
+                       out.tm_hour, out.tm_min, out.tm_sec, frac);
 }
 
 // 本租户来源身份为 (adapter_name, source_item_id) 的 engram id;没有则空串。来源身份的
@@ -185,6 +191,9 @@ std::vector<std::string> statements_for_engram(persistence::Connection& conn,
 void require_holder(std::string_view holder, const char* caller) {
     if (holder.empty()) {
         throw std::invalid_argument(std::string(caller) + ": holder must be nonempty");
+    }
+    if (holder.starts_with("__system_tenant__:")) {
+        throw std::invalid_argument(std::string(caller) + ": holder uses reserved prefix");
     }
 }
 
@@ -353,6 +362,14 @@ std::optional<std::string> extract_unit_text(
 }  // namespace
 
 std::int64_t next_seq(persistence::Connection& conn, std::string_view tenant) {
+    if (!persistence::detail::table_exists(conn.raw(), "shared_source_events")) {
+        persistence::Stmt stmt(
+            conn.raw(),
+            "SELECT COALESCE((SELECT MAX(seq) + 1 FROM events WHERE tenant_id=?1), 0)");
+        stmt.bind(tenant);
+        stmt.step_row();
+        return sqlite3_column_int64(stmt.raw(), 0);
+    }
     persistence::Stmt stmt(
         conn.raw(),
         "SELECT MAX("
@@ -739,7 +756,8 @@ SharedSourceEventOutcome retain_shared_source_event(
     std::string_view turns_json,
     std::string_view created_at,
     std::string_view epoch_iso,
-    bool allow_observer_only) {
+    bool allow_observer_only,
+    std::string_view required_holder) {
     if (tenant_id.empty()) {
         throw std::invalid_argument("retain_shared_source_event: tenant_id must be nonempty");
     }
@@ -747,17 +765,43 @@ SharedSourceEventOutcome retain_shared_source_event(
         throw std::invalid_argument("retain_shared_source_event: key must be nonempty");
     }
     if (allowed_holders.empty() ||
-        std::ranges::any_of(allowed_holders, [](const std::string& h) { return h.empty(); })) {
+        std::ranges::any_of(allowed_holders, [](const std::string& h) {
+            return h.empty() || h.starts_with("__system_tenant__:");
+        })) {
         throw std::invalid_argument(
-            "retain_shared_source_event: allowed_holders must be nonempty");
+            "retain_shared_source_event: allowed_holders must be nonempty valid holders");
     }
-    if (!created_at.empty() && !extractor::claim_is_explicit_utc_time(std::string(created_at))) {
-        throw std::invalid_argument(
-            "retain_shared_source_event: created_at must be an explicit UTC timestamp");
+    std::string norm_created_at;
+    if (!created_at.empty()) {
+        const auto norm = extractor::normalize_explicit_utc_time(created_at);
+        if (!norm.has_value()) {
+            throw std::invalid_argument(
+                "retain_shared_source_event: created_at must be an explicit UTC timestamp");
+        }
+        norm_created_at = *norm;
     }
-    if (created_at.empty() && !extractor::claim_is_explicit_utc_time(std::string(epoch_iso))) {
-        throw std::invalid_argument(
-            "retain_shared_source_event: epoch_iso must be an explicit UTC timestamp");
+    std::string norm_epoch;
+    if (created_at.empty()) {
+        const auto norm = extractor::normalize_explicit_utc_time(epoch_iso);
+        if (!norm.has_value()) {
+            throw std::invalid_argument(
+                "retain_shared_source_event: epoch_iso must be an explicit UTC timestamp");
+        }
+        norm_epoch = *norm;
+    } else if (const auto norm = extractor::normalize_explicit_utc_time(epoch_iso)) {
+        norm_epoch = *norm;
+    } else {
+        norm_epoch = std::string(epoch_iso);
+    }
+
+    const std::set<std::string> allowed(allowed_holders.begin(), allowed_holders.end());
+    if (!required_holder.empty()) {
+        if (required_holder.starts_with("group:") ||
+            required_holder.starts_with("__system_tenant__:") ||
+            !allowed.contains(std::string(required_holder))) {
+            throw std::invalid_argument(
+                "retain_shared_source_event: required_holder outside allowed_holders");
+        }
     }
     governance::require_write_admission(adapter);
 
@@ -783,32 +827,45 @@ SharedSourceEventOutcome retain_shared_source_event(
         }
     }
 
-    const std::set<std::string> allowed(allowed_holders.begin(), allowed_holders.end());
     auto& conn = adapter.connection();
     persistence::TransactionGuard txn(conn);
 
     const SharedSourceEventRow existing = read_shared_source_event(conn, tenant_id, key);
     const std::int64_t seq = existing.found ? existing.seq : next_seq(conn, tenant_id);
-    const std::string effective_created_at = existing.found
+    std::string effective_created_at = existing.found
         ? existing.created_at
-        : (created_at.empty() ? add_seconds_to_iso(epoch_iso, seq) : std::string(created_at));
+        : (norm_created_at.empty() ? add_seconds_to_iso(norm_epoch, seq) : norm_created_at);
+    if (const auto norm = extractor::normalize_explicit_utc_time(effective_created_at)) {
+        effective_created_at = *norm;
+    }
 
     cognizer::KnowledgeFrontier frontier(adapter);
     nlohmann::json canonical_turns = nlohmann::json::array();
     for (const auto& turn : input) {
-        const std::string when =
-            (turn.contains("observed_at") && turn["observed_at"].is_string() &&
-             !turn["observed_at"].get<std::string>().empty())
-                ? turn["observed_at"].get<std::string>()
-                : effective_created_at;
+        std::string when = effective_created_at;
+        std::optional<std::string> norm_obs;
+        if (turn.contains("observed_at") && !turn["observed_at"].is_null()) {
+            if (!turn["observed_at"].is_string()) {
+                throw std::invalid_argument("retain_shared_source_event: invalid observed_at");
+            }
+            const std::string& raw_obs = turn["observed_at"].get_ref<const std::string&>();
+            if (!raw_obs.empty()) {
+                norm_obs = extractor::normalize_explicit_utc_time(raw_obs);
+                if (!norm_obs.has_value()) {
+                    throw std::invalid_argument(
+                        "retain_shared_source_event: observed_at must have an explicit timezone");
+                }
+                when = *norm_obs;
+            }
+        }
         std::set<std::string> members;
         for (const auto& raw_member : turn.at("audience")) {
             if (!raw_member.is_string()) {
                 throw std::invalid_argument("audience entries must be strings");
             }
             const std::string who = trim_ascii(raw_member.get<std::string>());
-            if (who.empty()) {
-                throw std::invalid_argument("audience entries must be non-empty strings");
+            if (who.empty() || who.starts_with("__system_tenant__:")) {
+                throw std::invalid_argument("audience entries must be valid non-empty strings");
             }
             if (who.starts_with("group:")) {
                 for (const auto& member : frontier.group_members_at(tenant_id, who.substr(6), when)) {
@@ -826,23 +883,25 @@ SharedSourceEventOutcome retain_shared_source_event(
                 throw std::invalid_argument("audience member outside allowed_holders");
             }
         }
+        if (!required_holder.empty() && !members.contains(std::string(required_holder))) {
+            throw std::invalid_argument(
+                "retain_shared_source_event: handle holder outside expanded audience");
+        }
 
         nlohmann::json canonical = turn;
         canonical["audience"] = std::vector<std::string>(members.begin(), members.end());
         if (!canonical.contains("turn_id")) {
             canonical["turn_id"] = nullptr;
         }
-        const bool empty_obs =
-            !canonical.contains("observed_at") || canonical["observed_at"].is_null() ||
-            (canonical["observed_at"].is_string() &&
-             canonical["observed_at"].get<std::string>().empty());
-        if (empty_obs) {
+        if (!norm_obs.has_value()) {
             canonical["observed_at"] = nullptr;
+        } else {
+            canonical["observed_at"] = *norm_obs;
         }
         if (!canonical.contains("provenance") || canonical["provenance"].is_null() ||
             (canonical["provenance"].is_string() &&
              canonical["provenance"].get<std::string>().empty())) {
-            canonical["provenance"] = empty_obs ? "ingest_clock" : "source_time";
+            canonical["provenance"] = !norm_obs.has_value() ? "ingest_clock" : "source_time";
         }
         canonical_turns.push_back(std::move(canonical));
     }
@@ -859,8 +918,8 @@ SharedSourceEventOutcome retain_shared_source_event(
 
     const nlohmann::json sha_doc = {
         {"allow_observer_only", allow_observer_only},
-        {"created_at", std::string(created_at)},
-        {"epoch_iso", std::string(epoch_iso)},
+        {"created_at", norm_created_at},
+        {"epoch_iso", norm_epoch},
         {"turns", canonical_turns},
     };
     const std::string payload_sha = crypto::sha256_hex(sha_doc.dump());
@@ -894,7 +953,8 @@ SharedSourceEventOutcome retain_shared_source_event(
 
     const auto stats = retrieval::retain_source_turns_stats(
         adapter, std::string(tenant_id), allowed_holders, clock_turns.dump(),
-        effective_created_at, /*preserve_invalid_time=*/false, allow_observer_only);
+        effective_created_at, /*preserve_invalid_time=*/false, allow_observer_only,
+        std::string(required_holder));
 
     const std::string engram_refs_json = nlohmann::json(stats.engram_refs).dump();
     const std::string unit_cids_json = nlohmann::json(stats.unit_content_ids).dump();
@@ -937,49 +997,129 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
     if (holder.empty()) {
         throw std::invalid_argument("resolve_source_units: holder must be nonempty");
     }
-    if (!extractor::claim_is_explicit_utc_time(std::string(as_of_iso8601))) {
+    const auto norm_as_of_opt = extractor::normalize_explicit_utc_time(as_of_iso8601);
+    if (!norm_as_of_opt.has_value()) {
         throw std::invalid_argument(
             "resolve_source_units: as_of_iso8601 must be an explicit UTC timestamp");
     }
+    const std::string norm_as_of = *norm_as_of_opt;
 
     std::map<std::string, std::optional<ResolvedSourceUnit>> out;
     for (const auto& cid : content_ids) {
         out.emplace(cid, std::nullopt);
     }
-    if (out.empty()) {
+    if (out.empty() || holder.starts_with("__system_tenant__:")) {
         return out;
     }
 
-    const auto visible = frontier.visible_engrams_at(tenant_id, holder, as_of_iso8601);
+    const auto visible = frontier.visible_engrams_at(tenant_id, holder, norm_as_of);
     if (visible.empty()) {
         return out;
     }
 
     auto& conn = adapter.connection();
-    persistence::Stmt exact_stmt(
-        conn.raw(),
-        "SELECT m.content_id, m.engram_ref, m.clause_id, m.speaker, "
-        "COALESCE(m.observed_at,''), m.provenance, e.payload_inline "
-        "FROM source_unit_meta AS m "
-        "JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
-        "WHERE m.tenant_id=?1 AND m.content_id=?2 AND e.erased_at IS NULL "
-        "AND (m.observed_at IS NULL OR m.observed_at='' "
-        "     OR julianday(m.observed_at) <= julianday(?3)) "
-        "ORDER BY m.engram_ref ASC, m.clause_id ASC");
-
-    persistence::Stmt prefix_stmt(
-        conn.raw(),
-        "SELECT m.content_id, m.engram_ref, m.clause_id, m.speaker, "
-        "COALESCE(m.observed_at,''), m.provenance, e.payload_inline "
-        "FROM source_unit_meta AS m "
-        "JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
-        "WHERE m.tenant_id=?1 AND m.content_id >= ?2 AND m.content_id < ?3 "
-        "AND e.erased_at IS NULL "
-        "AND (m.observed_at IS NULL OR m.observed_at='' "
-        "     OR julianday(m.observed_at) <= julianday(?4)) "
-        "ORDER BY m.content_id ASC, m.engram_ref ASC, m.clause_id ASC");
+    if (!persistence::detail::table_exists(conn.raw(), "source_unit_meta")) {
+        return out;
+    }
+    const bool has_content_id =
+        persistence::detail::column_exists(conn.raw(), "source_unit_meta", "content_id");
 
     std::unordered_map<std::string, nlohmann::json> payload_cache;
+
+    std::vector<ResolvedSourceUnit> legacy_units;
+    {
+        const std::string legacy_sql = std::string(
+            "SELECT m.engram_ref, m.clause_id, m.speaker, m.session_id, "
+            "COALESCE(m.audience_json,'[]'), COALESCE(m.turn_index, -1), "
+            "COALESCE(m.observed_at,''), COALESCE(m.provenance,'source_time'), "
+            "e.payload_inline "
+            "FROM source_unit_meta AS m "
+            "JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
+            "WHERE m.tenant_id=?1 ") +
+            (has_content_id ? "AND (m.content_id IS NULL OR m.content_id='') " : "") +
+            "AND e.erased_at IS NULL AND e.retention_mode='audit_retain' "
+            "AND e.payload_inline IS NOT NULL "
+            "AND (CASE WHEN julianday(e.created_at) IS NOT NULL AND julianday(?2) IS NOT NULL "
+            "          THEN julianday(e.created_at) <= julianday(?2) "
+            "          ELSE e.created_at <= ?2 END) "
+            "AND (m.observed_at IS NULL OR m.observed_at='' "
+            "     OR (CASE WHEN julianday(m.observed_at) IS NOT NULL AND julianday(?2) IS NOT NULL "
+            "               THEN julianday(m.observed_at) <= julianday(?2) "
+            "               ELSE m.observed_at <= ?2 END)) "
+            "ORDER BY m.engram_ref ASC, m.clause_id ASC";
+        persistence::Stmt legacy_stmt(conn.raw(), legacy_sql.c_str());
+        legacy_stmt.bind(tenant_id, norm_as_of);
+        while (legacy_stmt.step_row()) {
+            const std::string engram_ref = column_string(legacy_stmt.raw(), 0);
+            if (!visible.contains(engram_ref)) {
+                continue;
+            }
+            const std::string clause_id = column_string(legacy_stmt.raw(), 1);
+            const std::string payload = blob_or_text_string(legacy_stmt.raw(), 8);
+            const auto text = extract_unit_text(payload, clause_id, engram_ref, payload_cache);
+            if (!text.has_value()) {
+                continue;
+            }
+            const std::string speaker = column_string(legacy_stmt.raw(), 2);
+            const std::string session_id = column_string(legacy_stmt.raw(), 3);
+            const std::string audience_json = column_string(legacy_stmt.raw(), 4);
+            const std::int64_t turn_index = sqlite3_column_int64(legacy_stmt.raw(), 5);
+            const std::string observed_at = column_string(legacy_stmt.raw(), 6);
+            const std::string provenance = column_string(legacy_stmt.raw(), 7);
+            const std::string computed_cid = retrieval::source_unit_content_id(
+                session_id, turn_index, speaker, *text,
+                parse_audience_json(audience_json), observed_at, provenance);
+            legacy_units.push_back(ResolvedSourceUnit{
+                .content_id = computed_cid,
+                .engram_ref = engram_ref,
+                .clause_id = clause_id,
+                .speaker = speaker,
+                .text = *text,
+                .observed_at = observed_at,
+                .provenance = provenance,
+            });
+        }
+    }
+
+    std::unique_ptr<persistence::Stmt> exact_stmt;
+    std::unique_ptr<persistence::Stmt> prefix_stmt;
+    if (has_content_id) {
+        exact_stmt = std::make_unique<persistence::Stmt>(
+            conn.raw(),
+            "SELECT m.content_id, m.engram_ref, m.clause_id, m.speaker, "
+            "COALESCE(m.observed_at,''), m.provenance, e.payload_inline "
+            "FROM source_unit_meta AS m "
+            "JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
+            "WHERE m.tenant_id=?1 AND m.content_id=?2 "
+            "AND e.erased_at IS NULL AND e.retention_mode='audit_retain' "
+            "AND e.payload_inline IS NOT NULL "
+            "AND (CASE WHEN julianday(e.created_at) IS NOT NULL AND julianday(?3) IS NOT NULL "
+            "          THEN julianday(e.created_at) <= julianday(?3) "
+            "          ELSE e.created_at <= ?3 END) "
+            "AND (m.observed_at IS NULL OR m.observed_at='' "
+            "     OR (CASE WHEN julianday(m.observed_at) IS NOT NULL AND julianday(?3) IS NOT NULL "
+            "               THEN julianday(m.observed_at) <= julianday(?3) "
+            "               ELSE m.observed_at <= ?3 END)) "
+            "ORDER BY m.engram_ref ASC, m.clause_id ASC");
+
+        prefix_stmt = std::make_unique<persistence::Stmt>(
+            conn.raw(),
+            "SELECT m.content_id, m.engram_ref, m.clause_id, m.speaker, "
+            "COALESCE(m.observed_at,''), m.provenance, e.payload_inline "
+            "FROM source_unit_meta AS m "
+            "JOIN engrams AS e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
+            "WHERE m.tenant_id=?1 AND m.content_id >= ?2 AND m.content_id < ?3 "
+            "AND e.erased_at IS NULL AND e.retention_mode='audit_retain' "
+            "AND e.payload_inline IS NOT NULL "
+            "AND (CASE WHEN julianday(e.created_at) IS NOT NULL AND julianday(?4) IS NOT NULL "
+            "          THEN julianday(e.created_at) <= julianday(?4) "
+            "          ELSE e.created_at <= ?4 END) "
+            "AND (m.observed_at IS NULL OR m.observed_at='' "
+            "     OR (CASE WHEN julianday(m.observed_at) IS NOT NULL AND julianday(?4) IS NOT NULL "
+            "               THEN julianday(m.observed_at) <= julianday(?4) "
+            "               ELSE m.observed_at <= ?4 END)) "
+            "ORDER BY m.content_id ASC, m.engram_ref ASC, m.clause_id ASC");
+    }
 
     for (auto& [req_id, slot] : out) {
         const bool is_exact = req_id.size() == 64U && is_lower_hex(req_id);
@@ -988,37 +1128,38 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
             continue;
         }
 
-        persistence::Stmt* stmt = is_exact ? &exact_stmt : &prefix_stmt;
-        sqlite3_reset(stmt->raw());
-        sqlite3_clear_bindings(stmt->raw());
-        if (is_exact) {
-            stmt->bind(tenant_id, req_id, as_of_iso8601);
-        } else {
-            std::string upper = req_id;
-            upper.back() = static_cast<char>(upper.back() + 1);
-            stmt->bind(tenant_id, req_id, upper, as_of_iso8601);
-        }
-
         std::set<std::string> distinct_visible_cids;
-        std::optional<ResolvedSourceUnit> first_match;
-        while (stmt->step_row()) {
-            const std::string engram_ref = column_string(stmt->raw(), 1);
-            if (!visible.contains(engram_ref)) {
-                continue;
+        std::vector<ResolvedSourceUnit> matches;
+
+        if (has_content_id) {
+            persistence::Stmt* stmt = is_exact ? exact_stmt.get() : prefix_stmt.get();
+            sqlite3_reset(stmt->raw());
+            sqlite3_clear_bindings(stmt->raw());
+            if (is_exact) {
+                stmt->bind(tenant_id, req_id, norm_as_of);
+            } else {
+                std::string upper = req_id;
+                upper.back() = static_cast<char>(upper.back() + 1);
+                stmt->bind(tenant_id, req_id, upper, norm_as_of);
             }
-            const std::string cid = column_string(stmt->raw(), 0);
-            const std::string clause_id = column_string(stmt->raw(), 2);
-            const std::string payload = blob_or_text_string(stmt->raw(), 6);
-            const auto text = extract_unit_text(payload, clause_id, engram_ref, payload_cache);
-            if (!text.has_value()) {
-                continue;
-            }
-            distinct_visible_cids.insert(cid);
-            if (is_prefix && distinct_visible_cids.size() > 1U) {
-                throw std::invalid_argument("ambiguous_source_prefix");
-            }
-            if (!first_match.has_value()) {
-                first_match = ResolvedSourceUnit{
+
+            while (stmt->step_row()) {
+                const std::string engram_ref = column_string(stmt->raw(), 1);
+                if (!visible.contains(engram_ref)) {
+                    continue;
+                }
+                const std::string cid = column_string(stmt->raw(), 0);
+                const std::string clause_id = column_string(stmt->raw(), 2);
+                const std::string payload = blob_or_text_string(stmt->raw(), 6);
+                const auto text = extract_unit_text(payload, clause_id, engram_ref, payload_cache);
+                if (!text.has_value()) {
+                    continue;
+                }
+                distinct_visible_cids.insert(cid);
+                if (is_prefix && distinct_visible_cids.size() > 1U) {
+                    throw std::invalid_argument("ambiguous_source_prefix");
+                }
+                matches.push_back(ResolvedSourceUnit{
                     .content_id = cid,
                     .engram_ref = engram_ref,
                     .clause_id = clause_id,
@@ -1026,10 +1167,31 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
                     .text = *text,
                     .observed_at = column_string(stmt->raw(), 4),
                     .provenance = column_string(stmt->raw(), 5),
-                };
+                });
             }
         }
-        slot = std::move(first_match);
+
+        for (const auto& u : legacy_units) {
+            const bool matched = is_exact
+                ? (u.content_id == req_id)
+                : u.content_id.starts_with(req_id);
+            if (!matched) {
+                continue;
+            }
+            distinct_visible_cids.insert(u.content_id);
+            if (is_prefix && distinct_visible_cids.size() > 1U) {
+                throw std::invalid_argument("ambiguous_source_prefix");
+            }
+            matches.push_back(u);
+        }
+
+        if (!matches.empty()) {
+            std::ranges::sort(matches, [](const ResolvedSourceUnit& a, const ResolvedSourceUnit& b) {
+                return std::tie(a.content_id, a.engram_ref, a.clause_id) <
+                       std::tie(b.content_id, b.engram_ref, b.clause_id);
+            });
+            slot = std::move(matches.front());
+        }
     }
     return out;
 }

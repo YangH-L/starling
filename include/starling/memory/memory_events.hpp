@@ -226,7 +226,8 @@ SharedSourceEventOutcome retain_shared_source_event(
     std::string_view turns_json,
     std::string_view created_at,
     std::string_view epoch_iso = "2026-01-01T00:00:00Z",
-    bool allow_observer_only = false);
+    bool allow_observer_only = false,
+    std::string_view required_holder = "");
 
 struct ResolvedSourceUnit {
     std::string content_id;

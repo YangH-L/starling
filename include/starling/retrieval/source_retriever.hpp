@@ -41,12 +41,14 @@ SourceTurnRetainStats retain_source_turns_stats(
     const std::string& turns_json,
     const std::string& created_at,
     bool preserve_invalid_time = false,
-    bool allow_observer_only = false);
+    bool allow_observer_only = false,
+    std::string required_holder = {});
 
 std::string retain_source_turns(persistence::SqliteAdapter& adapter,
     const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
     const std::string& turns_json, const std::string& created_at,
-    bool preserve_invalid_time = false, bool allow_observer_only = false);
+    bool preserve_invalid_time = false, bool allow_observer_only = false,
+    std::string required_holder = {});
 
 // Return the tenant-scoped holder allowlist used by observer evaluations.
 // The SQL enumeration stays native so Python bindings do not reimplement

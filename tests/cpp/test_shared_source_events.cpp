@@ -510,4 +510,150 @@ TEST(SharedSourceEvents, WriteGateAndClearTenantIsolation) {
     EXPECT_EQ(next_seq(conn, "other"), 1);
 }
 
+TEST(SharedSourceEvents, RequiredHolderEnforcedAtomicallyAfterGroupExpansion) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    // alice was in "team" [00:00:00Z, 00:00:02Z); bob stays in "team" indefinitely.
+    frontier.record_group_membership(kTenant, "alice", "team",
+                                     "2026-01-01T00:00:00Z", conn);
+    conn.exec("UPDATE cognizer_group_membership SET left_at='2026-01-01T00:00:02Z' "
+              "WHERE tenant_id='default' AND cognizer_id='alice' AND group_id='team'");
+    frontier.record_group_membership(kTenant, "bob", "team", "2026-01-01T00:00:00Z", conn);
+
+    // Advance seq clock to 3 (so next retain gets seq=3 => created_at=00:00:03Z after alice departed).
+    const Json pad = Json::array({
+        make_turn("bob", "pad", "s-pad", 0, {"bob"}),
+    });
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(retain_shared_source_event(*adapter, kTenant, "pad-" + std::to_string(i), {"bob"},
+                                             pad.dump(), "", kEpoch).outcome,
+                  "accepted");
+    }
+    const Json team_turn = Json::array({
+        make_turn("bob", "team debrief", "s-race", 0, {"group:team"}),
+    });
+    // alice holds a handle, claims she's allowed, but by seq=3 clock alice already left group:team.
+    EXPECT_THROW((void)retain_shared_source_event(
+                     *adapter, kTenant, "race-key", {"alice", "bob"}, team_turn.dump(),
+                     "", kEpoch, false, "alice"),
+                 std::invalid_argument);
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM shared_source_events WHERE event_key='race-key'"), 0);
+    EXPECT_EQ(next_seq(conn, kTenant), 3);
+
+    // bob IS a member -> succeeds; then replay of same key under carol must NOT leak receipt!
+    const auto bob_ok = retain_shared_source_event(
+        *adapter, kTenant, "race-ok", {"alice", "bob", "carol"}, team_turn.dump(),
+        "", kEpoch, false, "bob");
+    EXPECT_EQ(bob_ok.outcome, "accepted");
+    EXPECT_THROW((void)retain_shared_source_event(
+                     *adapter, kTenant, "race-ok", {"alice", "bob", "carol"}, team_turn.dump(),
+                     "", kEpoch, false, "carol"),
+                 std::invalid_argument);
+}
+
+TEST(SharedSourceEvents, HistoricalResolutionRespectsEngramCreatedAtAndRetention) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+
+    const Json turns = Json::array({
+        make_turn("alice", "backfilled memory", "s-hist", 0, {"alice"},
+                  "2026-06-01T00:00:00Z", "source_time"),
+    });
+    const auto saved = retain_shared_source_event(
+        *adapter, kTenant, "k-hist", {"alice"}, turns.dump(),
+        "2026-06-10T00:00:00Z", kEpoch);
+    const std::string& cid = saved.unit_content_ids.at(0);
+    const std::string prefix = cid.substr(0, 12);
+
+    // Between observed_at (Jun 01) and engram created_at (Jun 10) -> must be "missing" (P1 #10).
+    const auto between = resolve_source_units(
+        *adapter, frontier, kTenant, "alice", {cid, prefix}, "2026-06-05T00:00:00Z");
+    EXPECT_FALSE(between.at(cid).has_value());
+    EXPECT_FALSE(between.at(prefix).has_value());
+
+    // At engram created_at -> resolves both full ID and 12-hex prefix.
+    const auto at_create = resolve_source_units(
+        *adapter, frontier, kTenant, "alice", {cid, prefix}, "2026-06-10T00:00:00Z");
+    ASSERT_TRUE(at_create.at(cid).has_value());
+    ASSERT_TRUE(at_create.at(prefix).has_value());
+
+    // After erasure -> must be "missing".
+    conn.exec("UPDATE engrams SET erased_at='2026-06-11T00:00:00Z'");
+    const auto erased = resolve_source_units(
+        *adapter, frontier, kTenant, "alice", {cid, prefix}, "2026-06-12T00:00:00Z");
+    EXPECT_FALSE(erased.at(cid).has_value());
+    EXPECT_FALSE(erased.at(prefix).has_value());
+}
+
+TEST(SharedSourceEvents, Schema40CompatibilityMigrationBackfillAndActioFractionalOffset) {
+    const TempDir tmp;
+    const std::string db_path = (tmp.path() / "s40.db").string();
+    std::string legacy_engram;
+    std::string expected_cid;
+    {
+        auto adapter = persistence::SqliteAdapter::open(db_path);
+        auto& conn = adapter->connection();
+        const Json turns = Json::array({
+            make_turn("alice", "Legacy schema40 unit", "s40-scene", 0, {"alice"},
+                      "2026-07-02T12:00:00.250000+02:00", "source_time"),
+        });
+        const std::string retained_json = retrieval::retain_source_turns(
+            *adapter, kTenant, {"alice"}, turns.dump(), "2026-07-02T10:00:00.25Z");
+        const auto retained = Json::parse(retained_json);
+        legacy_engram = retained["engram_refs"].at(0).get<std::string>();
+        expected_cid = retained["unit_content_ids"].at(0).get<std::string>();
+        // Ensure a regular event exists in events table for schema-40 next_seq().
+        extractor::FakeLLMAdapter llm;
+        llm.set_default_response(extractor::LLMResponse{.raw_xml = kCannedJson, .ok = true});
+        RememberParams p;
+        p.tenant_id = kTenant;
+        p.holder_id = "alice";
+        p.interlocutor = "bob";
+        p.adapter_name = "facade";
+        p.source_prefix = "mem-";
+        ASSERT_EQ(remember_event(*adapter, llm, p, RememberPrompts{}, "s40-ev", "hi", kEpoch).outcome,
+                  "accepted");
+        // Strip migration 0041 back down to authentic schema-40 shape.
+        conn.exec("DROP TABLE shared_source_events;");
+        conn.exec("DROP INDEX IF EXISTS idx_source_unit_meta_content_id;");
+        conn.exec("ALTER TABLE source_unit_meta DROP COLUMN content_id;");
+        conn.exec("ALTER TABLE events DROP COLUMN audience_json;");
+        conn.exec("DELETE FROM schema_migrations WHERE version=41;");
+        adapter->close();
+    }
+
+    // Read-only open on schema-40 seed works without migration or 0041 tables/columns (P1 #8 & P2 #3).
+    {
+        auto ro = persistence::SqliteAdapter::open_read_only(
+            db_path, persistence::ReadOnlyFreeze::Frozen);
+        EXPECT_TRUE(ro->schema_behind());
+        EXPECT_EQ(next_seq(ro->connection(), kTenant), 1);
+
+        cognizer::KnowledgeFrontier frontier(*ro);
+        const auto hit = resolve_source_units(
+            *ro, frontier, kTenant, "alice", {expected_cid, expected_cid.substr(0, 12)},
+            "2026-07-02T12:00:00.250000+02:00");
+        ASSERT_TRUE(hit.at(expected_cid).has_value());
+        ASSERT_TRUE(hit.at(expected_cid.substr(0, 12)).has_value());
+        EXPECT_EQ(hit.at(expected_cid)->observed_at, "2026-07-02T10:00:00.25Z");
+
+        const auto miss = resolve_source_units(
+            *ro, frontier, kTenant, "alice", {expected_cid}, "2026-07-02T10:00:00Z");
+        EXPECT_FALSE(miss.at(expected_cid).has_value());
+        ro->close();
+    }
+
+    // Opening normally migrates to latest, backfilling source_unit_meta.content_id (P1 #9).
+    {
+        auto rw = persistence::SqliteAdapter::open(db_path);
+        EXPECT_EQ(text_cell(rw->connection(),
+                            "SELECT content_id FROM source_unit_meta WHERE engram_ref=?1",
+                            legacy_engram),
+                  expected_cid);
+        rw->close();
+    }
+}
+
 }  // namespace starling::memoryops

@@ -27,6 +27,7 @@
 #include <sqlite3.h>
 
 #include <cmath>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -507,6 +508,66 @@ TEST(PlannerSourceLane, Pr1aOriginalOnlyReceiptIsSufficient) {
     ASSERT_FALSE(r.abstained); ASSERT_TRUE(r.entries.empty());
     ASSERT_EQ(r.source_entries.size(), 1U);
     EXPECT_EQ(r.receipt.sufficiency_status, Sufficiency::SUFFICIENT);
+}
+
+TEST(PlannerSourceLane, Schema40ReadOnlySeedRecallsSourcesAndComputesContentId) {
+    const std::string db_path = "/tmp/starling_planner_s40_test.db";
+    std::filesystem::remove(db_path);
+    std::string engram_id = "engram-s40";
+    {
+        auto rw = persistence::SqliteAdapter::open(db_path);
+        auto& conn = rw->connection();
+        seed_engram(conn, engram_id, {{"alice", "alpha schema40 source text"}});
+        DirectionalEmbedder emb;
+        vector::SqliteSourceVectorIndex sidx;
+        embed_engram(conn, sidx, engram_id, emb.embed("alpha schema40 source text").vector);
+        cognizer::KnowledgeFrontier frontier(*rw);
+        frontier.record_presence_from_statement("default", {"alice"}, engram_id,
+                                                "2026-06-01T00:00:00Z", conn);
+        // Downgrade to schema 40 shape (drop content_id & shared_source_events).
+        conn.exec("DROP TABLE shared_source_events;");
+        conn.exec("DROP INDEX IF EXISTS idx_source_unit_meta_content_id;");
+        conn.exec("ALTER TABLE source_unit_meta DROP COLUMN content_id;");
+        conn.exec("ALTER TABLE events DROP COLUMN audience_json;");
+        conn.exec("DELETE FROM schema_migrations WHERE version=41;");
+        rw->close();
+    }
+
+    auto ro = persistence::SqliteAdapter::open_read_only(
+        db_path, persistence::ReadOnlyFreeze::Frozen);
+    ASSERT_TRUE(ro->schema_behind());
+    DirectionalEmbedder emb;
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex src_idx;
+    SemanticRetriever sem(*ro, emb, stmt_idx);
+    RetrievalPlanner planner(*ro, sem);
+
+    PlannerQuery q;
+    q.tenant_id = "default";
+    q.querier = "alice";
+    q.perspective = "alice";
+    q.intent = QueryIntent::FACT_LOOKUP;
+    q.text = "alpha schema40 source text";
+    q.as_of_iso8601 = kNow;
+    q.k = 5;
+    q.trace_id = "t-s40";
+    q.query_id = "q-s40";
+    SourceLaneDeps deps;
+    deps.index = &src_idx;
+    deps.embedder = &emb;
+    deps.dim = emb.dim();
+    deps.model = emb.model();
+    deps.tau_source = 0.2;
+    q.source_lane = deps;
+
+    const auto r = planner.run(q);
+    EXPECT_FALSE(r.abstained) << r.receipt.abstention_reason;
+    ASSERT_EQ(r.source_entries.size(), 1U);
+    EXPECT_EQ(r.source_entries[0].content_id.size(), 64U);
+    EXPECT_EQ(r.source_entries[0].text, "alpha schema40 source text");
+
+    ro->close();
+    std::filesystem::remove(db_path);
 }
 
 }  // namespace starling::retrieval

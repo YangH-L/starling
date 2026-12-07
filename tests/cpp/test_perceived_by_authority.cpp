@@ -225,4 +225,14 @@ TEST(PerceivedByAuthority, EndToEndLeftBrainAudienceGovernsBothVisibilityPaths) 
     EXPECT_EQ(sorted, (std::vector<std::string>{"alice", "bob", "carol"}));
 }
 
+TEST(PerceivedByAuthority, ScopePartiesClearedWhenAudienceExcludesInterlocutor) {
+    auto adapter = make_adapter();
+    seed_engram(adapter->connection(), "engram-1", "default");
+    seed_meta(adapter->connection(), "engram-1", "default", "c0", R"(["alice"])");
+    run_once(*adapter, "engram-1", "alice", "default", "bob");
+    const auto scope = column_values(adapter->connection(), "scope_parties_json", "default");
+    ASSERT_EQ(scope.size(), 1U);
+    EXPECT_EQ(scope[0], "<null>");
+}
+
 }  // namespace starling::extractor

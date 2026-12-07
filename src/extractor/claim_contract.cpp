@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <regex>
 #include <ranges>
 #include <set>
@@ -126,12 +127,83 @@ constexpr std::string_view turns_v3_prefix = "@starling/source-turn-v3 ";
 // v4（M5 共享感知）：与 v3 同形，但允许无 speaker（""）或 speaker 不在 audience 的观察者话轮。
 constexpr std::string_view turns_v4_prefix = "@starling/source-turn-v4 ";
 bool valid_utc_time(const std::string& value);
-bool valid_observation_time(const std::string& value) {
-    static const std::regex iso(R"(^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})?$)");
-    if (!std::regex_match(value, iso) || value.substr(0,4) == "0000" ||
-        !valid_utc_time(value.substr(0,19) + "Z")) { return false;
+std::optional<std::string> normalize_utc_components(std::string_view value, bool require_tz) {
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    static const std::regex iso(
+        R"(^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})?$)");
+    std::cmatch match;
+    if (!std::regex_match(value.data(), value.data() + value.size(), match, iso)) {
+        return std::nullopt;
+    }
+    const bool has_tz = match[8].matched;
+    if (require_tz && !has_tz) {
+        return std::nullopt;
+    }
+    const int year = std::stoi(match[1].str());
+    const unsigned month = static_cast<unsigned>(std::stoi(match[2].str()));
+    const unsigned day = static_cast<unsigned>(std::stoi(match[3].str()));
+    const int hour = std::stoi(match[4].str());
+    const int minute = std::stoi(match[5].str());
+    const int second = std::stoi(match[6].str());
+    if (year == 0 || hour >= 24 || minute >= 60 || second >= 60) {
+        return std::nullopt;
+    }
+    const std::chrono::year_month_day ymd{
+        std::chrono::year{year}, std::chrono::month{month}, std::chrono::day{day}};
+    if (!ymd.ok()) {
+        return std::nullopt;
+    }
+    std::string frac = match[7].matched ? match[7].str() : std::string{};
+    while (!frac.empty() && frac.back() == '0') {
+        frac.pop_back();
+    }
+    if (!has_tz) {
+        std::string out(value);
+        return out;
+    }
+    const std::string tz = match[8].str();
+    int offset_seconds = 0;
+    if (tz != "Z") {
+        const int off_h = std::stoi(tz.substr(1, 2));
+        const int off_m = std::stoi(tz.substr(4, 2));
+        if (off_h >= 24 || off_m >= 60) {
+            return std::nullopt;
+        }
+        const int sign = (tz[0] == '+') ? 1 : -1;
+        offset_seconds = sign * (off_h * 3600 + off_m * 60);
+    }
+    const auto utc_tp = std::chrono::sys_days{ymd}
+                      + std::chrono::hours{hour}
+                      + std::chrono::minutes{minute}
+                      + std::chrono::seconds{second}
+                      - std::chrono::seconds{offset_seconds};
+    const auto dp = std::chrono::floor<std::chrono::days>(utc_tp);
+    const std::chrono::year_month_day utc_ymd{dp};
+    const int utc_year = static_cast<int>(utc_ymd.year());
+    if (utc_year < 1 || utc_year > 9999) {
+        return std::nullopt;
+    }
+    const std::chrono::hh_mm_ss<std::chrono::seconds> tod{utc_tp - dp};
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04d-%02u-%02uT%02d:%02d:%02lld",
+                  utc_year,
+                  static_cast<unsigned>(utc_ymd.month()),
+                  static_cast<unsigned>(utc_ymd.day()),
+                  static_cast<int>(tod.hours().count()),
+                  static_cast<int>(tod.minutes().count()),
+                  static_cast<long long>(tod.seconds().count()));
+    std::string out(buf);
+    if (!frac.empty()) {
+        out.push_back('.');
+        out += frac;
+    }
+    out.push_back('Z');
+    return out;
 }
-    return value.size() != 25 || (std::stoi(value.substr(20,2)) < 24 && std::stoi(value.substr(23,2)) < 60);
+bool valid_observation_time(const std::string& value) {
+    return normalize_utc_components(value, /*require_tz=*/false).has_value();
 }
 Json source_turn(const Json& turn, bool preserve_invalid_time = false,
                  bool allow_empty_speaker = false) {
@@ -210,6 +282,13 @@ Json source_turn_with_audience(const Json& turn, bool allow_observer_only) {
         result.emplace("session_id", turn.at("session_id"));
         result.emplace("turn_index", index);
         result.emplace("provenance", provenance);
+        if (result["observed_at"].is_string()) {
+            const auto norm = normalize_explicit_utc_time(
+                result["observed_at"].get<std::string>());
+            require(norm.has_value(), "source_span_failure",
+                    "observed_at in source-turn v3/v4 must include an explicit UTC or offset timezone");
+            result["observed_at"] = *norm;
+        }
         (void)result.dump();
         return result;
     } catch (const std::exception& e) { throw ContractError("source_span_failure",e.what()); }
@@ -830,6 +909,9 @@ std::string claim_extraction_batch_plan(std::string_view payload, const Validati
 }
 
 
+std::optional<std::string> normalize_explicit_utc_time(std::string_view value) {
+    return normalize_utc_components(value, /*require_tz=*/true);
+}
 bool claim_is_explicit_utc_time(const std::string& value) {
     return valid_utc_time(value) && !value.starts_with("0000");
 }

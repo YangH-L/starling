@@ -211,4 +211,125 @@ TEST(MentalizingVisible, WhatDoesXThinkYBelievesIncludeVolatile) {
     EXPECT_EQ(with_vol[0].chain[0].id, "leaf-1");
 }
 
+TEST(MentalizingVisible, NestedBeliefsExcludeForgottenRejectedUnwitnessedAndFutureRows) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    seed_engram(conn, "eng-bob-secret");
+    seed_engram(conn, "eng-alice-bob-shared");
+    frontier.record_presence_from_statement(
+        kTenant, {"bob"}, "eng-bob-secret", "2026-06-01T00:00:00Z", conn);
+    frontier.record_presence_from_statement(
+        kTenant, {"alice", "bob"}, "eng-alice-bob-shared", "2026-06-01T00:00:00Z", conn);
+
+    auto insert_stmt = [&](const std::string& id, const std::string& holder,
+                           const std::string& subject, const std::string& pred,
+                           const std::string& kind, const std::string& obj,
+                           const std::string& observed_at, const std::string& evidence_json,
+                           const std::string& perceived_by_json,
+                           const std::string& state = "consolidated",
+                           const std::string& review = "approved",
+                           int nesting_depth = 0) {
+        const std::string sql =
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,"
+            "predicate,object_kind,object_value,canonical_object_hash,"
+            "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "salience,affect_json,activation,last_accessed,provenance,evidence_json,"
+            "perceived_by_json,consolidation_state,review_status,nesting_depth,"
+            "created_at,updated_at) VALUES("
+            "?1,'t1',?2,'first_person','cognizer',?3,?4,?5,?6,?7,'v1','believes','pos',0.9,"
+            "?8,0.5,'{}',0.0,?8,'user_input',?9,?10,?11,?12,?13,?8,?8)";
+        persistence::Stmt st(conn.raw(), sql.c_str());
+        st.bind(id, holder, subject, pred, kind, obj, "h-" + id,
+                observed_at, evidence_json, perceived_by_json, state, review, nesting_depth);
+        st.step_done();
+    };
+
+    // Valid chain: outer-ok -> inner-ok
+    insert_stmt("inner-ok", "bob", "proj", "status", "str", "visible_ok_text",
+                "2026-06-10T00:00:00Z", R"([{"engram_ref":"eng-alice-bob-shared"}])",
+                R"(["alice","bob"])");
+    insert_stmt("outer-ok", "alice", "bob", "believes", "statement", "inner-ok",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice"])", "consolidated", "approved", 1);
+
+    // 1. Forgotten inner statement
+    insert_stmt("inner-forgotten", "bob", "proj", "status", "str", "forgotten_secret",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice","bob"])", "forgotten", "approved");
+    insert_stmt("outer-forgotten", "alice", "bob", "believes", "statement", "inner-forgotten",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice"])", "consolidated", "approved", 1);
+
+    // 2. Rejected inner statement
+    insert_stmt("inner-rejected", "bob", "proj", "status", "str", "rejected_secret",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice","bob"])", "consolidated", "rejected");
+    insert_stmt("outer-rejected", "alice", "bob", "believes", "statement", "inner-rejected",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice"])", "consolidated", "approved", 1);
+
+    // 3. Unwitnessed inner statement (bob-only engram & bob-only perceived_by)
+    insert_stmt("inner-unwitnessed", "bob", "proj", "status", "str", "bob_private_text",
+                "2026-06-10T00:00:00Z", R"([{"engram_ref":"eng-bob-secret"}])",
+                R"(["bob"])");
+    insert_stmt("outer-unwitnessed", "alice", "bob", "believes", "statement", "inner-unwitnessed",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice"])", "consolidated", "approved", 1);
+
+    // 4. Future observation with NULL valid_from/valid_to (P2 #5)
+    insert_stmt("inner-future", "bob", "proj", "status", "str", "future_inner_text",
+                "2026-06-20T00:00:00Z", "[]", R"(["alice","bob"])");
+    insert_stmt("outer-future", "alice", "bob", "believes", "statement", "inner-future",
+                "2026-06-20T00:00:00Z", "[]", R"(["alice"])", "consolidated", "approved", 1);
+
+    // 5. 2-level chain where mid (level 1) is visible, leaf (level 2) is forgotten -> stops before leaf
+    insert_stmt("leaf-2-forgotten", "carol", "proj", "code", "str", "deep_forgotten_secret",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice","bob","carol"])", "forgotten", "approved");
+    insert_stmt("mid-visible", "bob", "carol", "believes", "statement", "leaf-2-forgotten",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice","bob"])", "consolidated", "approved", 1);
+    insert_stmt("outer-mid", "alice", "bob", "believes", "statement", "mid-visible",
+                "2026-06-10T00:00:00Z", "[]", R"(["alice"])", "consolidated", "approved", 1);
+
+    const auto got = what_does_X_think_Y_believes(
+        *adapter, "alice", "bob", kTenant, "2026-06-12T12:00:00Z");
+    std::set<std::string> out_ids;
+    for (const auto& nb : got) {
+        out_ids.insert(nb.outer.id);
+        EXPECT_NE(nb.inner.object_value, "forgotten_secret");
+        EXPECT_NE(nb.inner.object_value, "rejected_secret");
+        EXPECT_NE(nb.inner.object_value, "bob_private_text");
+        EXPECT_NE(nb.inner.object_value, "future_inner_text");
+        for (const auto& lvl : nb.chain) {
+            EXPECT_NE(lvl.id, "leaf-2-forgotten");
+            EXPECT_NE(lvl.object_value, "deep_forgotten_secret");
+        }
+    }
+    EXPECT_EQ(out_ids, (std::set<std::string>{"outer-ok", "outer-mid"}));
+
+    // Once time reaches 2026-06-20T00:00:00Z, outer-future becomes visible.
+    const auto got_later = what_does_X_think_Y_believes(
+        *adapter, "alice", "bob", kTenant, "2026-06-20T00:00:00Z");
+    std::set<std::string> later_ids;
+    for (const auto& nb : got_later) later_ids.insert(nb.outer.id);
+    EXPECT_TRUE(later_ids.contains("outer-future"));
+}
+
+TEST(MentalizingVisible, SocialQueriesEnforceObservedAtAlongsideValidity) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    cognizer::KnowledgeFrontier frontier(*adapter);
+
+    seed_commitment(conn, "c-fut", "alice", "future deliver ledger", "[]",
+                    "consolidated", "approved", "NULL", "NULL", "ACTIVE", "2026-07-01T00:00:00Z");
+    conn.exec("UPDATE statements SET observed_at='2026-06-20T00:00:00Z' WHERE id='c-fut'");
+
+    EXPECT_TRUE(who_committed(*adapter, "deliver", kTenant, "2026-06-12T12:00:00Z").empty());
+    EXPECT_TRUE(who_committed_visible(*adapter, frontier, "alice", "deliver", kTenant,
+                                      "2026-06-12T12:00:00Z").empty());
+    EXPECT_TRUE(predict_X_would(*adapter, "alice", "deliver", kTenant,
+                                "2026-06-12T12:00:00Z").commitments.empty());
+
+    EXPECT_EQ(who_committed(*adapter, "deliver", kTenant, "2026-06-20T00:00:00Z").size(), 1u);
+    EXPECT_EQ(who_committed_visible(*adapter, frontier, "alice", "deliver", kTenant,
+                                    "2026-06-20T00:00:00Z").size(), 1u);
+    EXPECT_EQ(predict_X_would(*adapter, "alice", "deliver", kTenant,
+                              "2026-06-20T00:00:00Z").commitments.size(), 1u);
+}
+
 }  // namespace starling::tom::mentalizing

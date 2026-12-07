@@ -334,14 +334,14 @@ void maybe_build_relation_edge(
     }
 }
 
-// 形态 S §3.4b：取来源 engram 的权威听众。左脑写入时把展开后的 audience 落进
-// source_unit_meta；右脑抽取必须取用它，而不是自行推断 {holder, interlocutor}。
-// 非来源 engram 返回空，调用方保持原有回退行为。同一 engram 的所有 unit 共享一个
-// 听众集合（写入按 (场景, 听众) 分组保证）；若出现不一致说明数据绕过了写入路径，
-// 取并集而不是静默选一个。
+}  // namespace
+
 std::vector<std::string> lookup_source_audience(
         persistence::Connection& conn, std::string_view engram_ref, std::string_view tenant_id) {
     std::vector<std::string> out;
+    if (!persistence::detail::table_exists(conn.raw(), "source_unit_meta")) {
+        return out;
+    }
     sqlite3_stmt* stmt = nullptr;
     const char* sql =
         "SELECT DISTINCT audience_json FROM source_unit_meta"
@@ -367,8 +367,6 @@ std::vector<std::string> lookup_source_audience(
     out.assign(merged.begin(), merged.end());
     return out;
 }
-
-}  // namespace
 
 std::vector<std::string> canonicalize_audience(
         const std::vector<std::string>& raw,
@@ -992,16 +990,9 @@ ExtractionRunResult Extractor::persist(
             } else {
                 stmt.holder_id = std::string(holder_id);
             }
-            if (!interlocutor.empty()) {
-                std::vector<std::string> pair{std::string(holder_id), std::string(interlocutor)};
-                std::sort(pair.begin(), pair.end());
-                stmt.scope_parties = pair;
-                if (stmt.perceived_by.empty()) stmt.perceived_by = pair;
-            } else if (stmt.perceived_by.empty()) {
-                stmt.perceived_by = {std::string(holder_id)};
-            }
             // 优先级：显式 audience（remember_event 等权威在场集）> 来源 engram 听众 > 默认推断。
-            // scope_parties 是 grounding 群体，语义独立，保持不变。
+            // scope_parties 仅在 interlocutor 与 holder_id 均被最终 perceived_by 覆盖时才保留，
+            // 避免窄受众（如 {"alice"}）把私密陈述误写入 Alice+Bob 的 common_ground。
             bool audience_authoritative = false;
             if (!explicit_audience.empty()) {
                 stmt.perceived_by = explicit_audience;
@@ -1009,6 +1000,24 @@ ExtractionRunResult Extractor::persist(
             } else if (!source_audience.empty()) {
                 stmt.perceived_by = source_audience;
                 audience_authoritative = true;
+            } else if (!interlocutor.empty()) {
+                std::vector<std::string> pair{std::string(holder_id), std::string(interlocutor)};
+                std::sort(pair.begin(), pair.end());
+                stmt.perceived_by = std::move(pair);
+            } else if (stmt.perceived_by.empty()) {
+                stmt.perceived_by = {std::string(holder_id)};
+            }
+
+            if (!interlocutor.empty() && stmt.holder_id != interlocutor &&
+                std::find(stmt.perceived_by.begin(), stmt.perceived_by.end(), stmt.holder_id) !=
+                    stmt.perceived_by.end() &&
+                std::find(stmt.perceived_by.begin(), stmt.perceived_by.end(),
+                          std::string(interlocutor)) != stmt.perceived_by.end()) {
+                std::vector<std::string> pair{stmt.holder_id, std::string(interlocutor)};
+                std::sort(pair.begin(), pair.end());
+                stmt.scope_parties = std::move(pair);
+            } else {
+                stmt.scope_parties.clear();
             }
             const ValidationOutcome v = validate_extracted_statement(stmt, policy_);
             if (!v.ok()) {

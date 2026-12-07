@@ -203,6 +203,13 @@ EpisodicExtractionResult EpisodicExtractor::persist(
         return cognizer::resolve_or_register_cognizer(*hub, tenant, surface);
     };
 
+    const std::vector<std::string> source_audience =
+        explicit_audience.empty()
+            ? lookup_source_audience(conn_, engram_ref, tenant)
+            : std::vector<std::string>{};
+    const bool audience_authoritative =
+        !explicit_audience.empty() || !source_audience.empty();
+
     for (const auto& event : llm_result.events) {
         const bool actor_is_entity = (event.actor_kind == "entity");
         const std::string actor = resolve_actor(event.actor, event.actor_kind);
@@ -235,15 +242,19 @@ EpisodicExtractionResult EpisodicExtractor::persist(
         // chunk_index = seq:让每个事件的 extraction_span_key 互不相同。
         stmt.chunk_index = static_cast<std::int32_t>(event.seq);
         stmt.source_hash = "episodic-" + std::to_string(event.seq);
-        stmt.perceived_by = explicit_audience.empty()
-            ? std::vector<std::string>{std::string(agent_self)}
-            : explicit_audience;
+        if (!explicit_audience.empty()) {
+            stmt.perceived_by = explicit_audience;
+        } else if (!source_audience.empty()) {
+            stmt.perceived_by = source_audience;
+        } else {
+            stmt.perceived_by = {std::string(agent_self)};
+        }
 
         const std::string span_key = compute_extraction_span_key(
             engram_ref, stmt.chunk_index, stmt.predicate, stmt.canonical_object_hash);
         const auto outcome = writer.write(stmt, engram_ref, span_key,
                                           /*causation_parent_event_id=*/std::nullopt,
-                                          !explicit_audience.empty());
+                                          audience_authoritative);
         std::string stmt_id;
         if (std::holds_alternative<StatementWriteAccepted>(outcome)) {
             stmt_id = std::get<StatementWriteAccepted>(outcome).stmt_id;

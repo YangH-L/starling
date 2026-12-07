@@ -15,10 +15,8 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from functools import partial
-from pathlib import Path
 from typing import Literal
 
 from anyio import to_thread
@@ -99,6 +97,13 @@ class OpenBody(_Body):
     holder: str = Field(min_length=1)          # 修复轮 1 F3：空 holder 是 0039 无主旧行的标记，不能当 holder 用
     read_only: bool = False
     settings: dict | None = None
+
+    @field_validator("holder")
+    @classmethod
+    def _check_holder_namespace(cls, value: str) -> str:
+        if value.startswith("__system_tenant__:"):
+            raise ValueError("reserved holder namespace")
+        return value
 
 
 class CloseBody(_Body):
@@ -236,6 +241,12 @@ class _WorkingSetArgs(_Body):
     token_budget: int = Field(default=2000, ge=0)
     recall_k: int = Field(default=5, ge=0)
     include_volatile: bool = True
+    as_of: str | None = None
+
+    @field_validator("as_of")
+    @classmethod
+    def _check_as_of(cls, value: str | None) -> str | None:
+        return _validate_iso_ts(value, "as_of")
 
 
 class _NestedBeliefsArgs(_Body):
@@ -343,6 +354,8 @@ def _recall(engine, holder: str, args: _RecallArgs):
 
 
 def _remember_event(engine, holder: str, args: _RememberEventArgs):
+    if holder.startswith("__system_tenant__:"):
+        raise _fail("invalid_request")
     if args.audience is not None:
         if holder.startswith("group:") or holder not in args.audience:
             raise _fail("invalid_request")
@@ -351,65 +364,9 @@ def _remember_event(engine, holder: str, args: _RememberEventArgs):
                                  epoch=args.epoch, **extra)
 
 
-def _group_contains_holder(conn: sqlite3.Connection, engine, args: _RetainSourceTurnsArgs, turn: dict,
-                           holder: str, group_ids: list[str]) -> bool:
-    """Resolve `group:` entries at the exact `when` timestamp C++ uses for `group_members_at`."""
-    obs = turn.get("observed_at")
-    when = obs if isinstance(obs, str) and obs else None
-    if when is None:
-        row = conn.execute(
-            "SELECT created_at FROM shared_source_events WHERE tenant_id=? AND event_key=?",
-            (engine.tenant, args.key),
-        ).fetchone()
-        if row is not None and row[0]:
-            when = str(row[0])
-        elif args.created_at:
-            when = args.created_at
-        else:
-            seq = int(engine.next_seq())
-            base = datetime.fromisoformat(
-                args.epoch.replace("Z", "+00:00") if args.epoch.endswith("Z") else args.epoch
-            )
-            if base.tzinfo is None:
-                base = base.replace(tzinfo=timezone.utc)
-            when = (base.astimezone(timezone.utc) + timedelta(seconds=seq)).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
-    placeholders = ",".join("?" for _ in group_ids)
-    hit = conn.execute(
-        f"SELECT 1 FROM cognizer_group_membership "
-        f"WHERE tenant_id = ? AND cognizer_id = ? AND group_id IN ({placeholders}) "
-        f"AND joined_at <= ? AND (left_at IS NULL OR left_at > ?) LIMIT 1",
-        (engine.tenant, holder, *group_ids, when, when),
-    ).fetchone()
-    return hit is not None
-
-
 def _retain_source_turns(engine, holder: str, args: _RetainSourceTurnsArgs):
-    if holder.startswith("group:") or holder not in args.allowed_holders:
+    if holder.startswith("group:") or holder.startswith("__system_tenant__:") or holder not in args.allowed_holders:
         raise _fail("invalid_request")
-    ro_conn: sqlite3.Connection | None = None
-    try:
-        for turn in args.turns:
-            members = [m.strip() for m in turn["audience"]]
-            direct_members = [m for m in members if not m.startswith("group:")]
-            if holder in direct_members:
-                continue
-            group_ids = [m[6:] for m in members if m.startswith("group:")]
-            if not group_ids:
-                raise _fail("invalid_request")
-            if ro_conn is None:
-                db_path = getattr(engine, "_db_path", None)
-                if not db_path or db_path == ":memory:":
-                    raise _fail("invalid_request")
-                db_uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-                ro_conn = sqlite3.connect(db_uri, uri=True)
-                ro_conn.execute("PRAGMA busy_timeout = 5000")
-            if not _group_contains_holder(ro_conn, engine, args, turn, holder, group_ids):
-                raise _fail("invalid_request")
-    finally:
-        if ro_conn is not None:
-            ro_conn.close()
     return engine.retain_source_turns(
         args.key,
         args.turns,
@@ -417,6 +374,7 @@ def _retain_source_turns(engine, holder: str, args: _RetainSourceTurnsArgs):
         created_at=args.created_at,
         epoch=args.epoch,
         allow_observer_only=args.allow_observer_only,
+        required_holder=holder,
     )
 
 
@@ -452,6 +410,7 @@ def _working_set(engine, holder: str, args: _WorkingSetArgs):
         holder=holder,
         include_volatile=args.include_volatile,
         strict_holder_scope=True,
+        as_of=args.as_of,
     )
 
 
@@ -603,12 +562,15 @@ def _world_item(pool, rec: dict, open_worlds: set[str], closing: set[str]) -> di
     """list_worlds 的一项（spec §13.3）：名字、标签、seed、read_only、来源、holder 数、语句数、最后写入时间、状态。开着的世界的
     计数由池现读（不算活动），关着的取注册表缓存列。不含路径。"""
     name = rec["name"]
-    counts = {"holders": rec["holders"], "statements": rec["statements"],
-              "source_units": rec["source_units"], "last_write_at": rec["last_write_at"]}
     if name in open_worlds:
         live = pool.live_stats(name)
-        if live is not None:
-            counts = live
+        counts = live if live is not None else {
+            "holders": rec["holders"], "statements": rec["statements"],
+            "source_units": max(0, int(rec["source_units"])), "last_write_at": rec["last_write_at"]}
+    else:
+        resolved = pool.backfill_closed_source_units(rec)
+        counts = {"holders": resolved["holders"], "statements": resolved["statements"],
+                  "source_units": resolved["source_units"], "last_write_at": resolved["last_write_at"]}
     return {"name": name, "label": rec["label"], "labels": dict(rec["labels"]),
             "created_at": rec["created_at"], "seed": rec["seed"], "read_only": rec["read_only"],
             "reclaimable": rec["reclaimable"], "retention_group": _flag(rec["retention_group"]),

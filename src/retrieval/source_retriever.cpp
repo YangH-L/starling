@@ -1277,9 +1277,15 @@ std::string source_unit_content_id(std::string_view session_id,
                                    std::string_view provenance) {
     std::vector<std::string> audience = sorted_audience;
     std::ranges::sort(audience);
+    std::string canonical_observed(observed_at);
+    if (!observed_at.empty()) {
+        if (const auto norm = extractor::normalize_explicit_utc_time(observed_at)) {
+            canonical_observed = *norm;
+        }
+    }
     const Json canonical = {
         {"audience", audience},
-        {"observed_at", observed_at},
+        {"observed_at", canonical_observed},
         {"provenance", provenance},
         {"session_id", session_id},
         {"speaker", speaker},
@@ -1304,12 +1310,17 @@ std::string trim_ascii_copy(std::string_view value) {
 SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapter,
     const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
     const std::string& turns_json, const std::string& created_at,
-    bool preserve_invalid_time, bool allow_observer_only, bool* v3_mode_out) {
+    bool preserve_invalid_time, bool allow_observer_only,
+    const std::string& required_holder, bool* v3_mode_out) {
     scope(tenant_id, allowed_holders);
-    if (!extractor::claim_is_explicit_utc_time(created_at)) {
-        throw std::invalid_argument("created_at must be an explicit UTC timestamp");
-    }
     const std::set<std::string> allowed(allowed_holders.begin(), allowed_holders.end());
+    if (!required_holder.empty()) {
+        if (required_holder.starts_with("group:") ||
+            required_holder.starts_with("__system_tenant__:") ||
+            !allowed.contains(required_holder)) {
+            throw std::invalid_argument("required_holder must be an allowed concrete holder");
+        }
+    }
     // Contract normalizes and validates the entire array before any write.
     const auto validated = extractor::claim_source_turn_payload(
         turns_json, preserve_invalid_time, allow_observer_only);
@@ -1330,9 +1341,23 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
         *v3_mode_out = v3_mode;
     }
 
+    std::string norm_created_at;
+    if (v3_mode) {
+        const auto norm_created_opt = extractor::normalize_explicit_utc_time(created_at);
+        if (!norm_created_opt.has_value()) {
+            throw std::invalid_argument("created_at must be an explicit UTC timestamp");
+        }
+        norm_created_at = *norm_created_opt;
+    } else {
+        if (!extractor::claim_is_explicit_utc_time(created_at)) {
+            throw std::invalid_argument("created_at must be an explicit UTC timestamp");
+        }
+        norm_created_at = created_at;
+    }
+
     auto& conn = adapter.connection();
     auto date_check = prepare(conn.raw(), "SELECT julianday(?1)");
-    bind_sv(date_check.get(), 1, created_at);
+    bind_sv(date_check.get(), 1, norm_created_at);
     if (sqlite3_step(date_check.get()) != SQLITE_ROW ||
         sqlite3_column_type(date_check.get(), 0) == SQLITE_NULL) {
         throw std::invalid_argument("invalid created_at");
@@ -1353,6 +1378,9 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
             if (!allowed.contains(speaker)) {
                 throw std::invalid_argument("source speaker outside allowed_holders");
             }
+            if (!required_holder.empty() && speaker != required_holder) {
+                throw std::invalid_argument("retain_source_turns: handle holder outside turn audience");
+            }
             grouped[speaker].push_back(turn);
         }
         (void)validated;
@@ -1364,7 +1392,7 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
             params.holder_id = holder;
             params.adapter_name = "source_turns";
             params.source_prefix = "source-" + holder + "-";
-            params.created_at_iso8601 = created_at;
+            params.created_at_iso8601 = norm_created_at;
             params.payload.assign(payload.begin(), payload.end());
             const auto stored = memoryops::remember_prepare(adapter, params);
             if (!stored.should_extract || stored.engram_ref.empty()) {
@@ -1375,7 +1403,7 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
             bind_sv(insert.get(), 1, tenant_id);
             bind_sv(insert.get(), 2, holder);
             bind_sv(insert.get(), 3, stored.engram_ref);
-            bind_sv(insert.get(), 4, created_at);
+            bind_sv(insert.get(), 4, norm_created_at);
             if (sqlite3_step(insert.get()) != SQLITE_DONE) {
                 throw make_sqlite_error(conn.raw(), "source registration");
             }
@@ -1394,19 +1422,22 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
         std::vector<Json> turns;
         std::vector<std::string> audience;
     };
-    std::map<std::pair<std::string, std::string>, Group> groups;  // 键：场景 + 排序后听众串
+    std::map<std::pair<std::string, std::vector<std::string>>, Group> groups;  // 键：(场景, 排序后听众集合)
     for (const auto& turn : input) {
         const std::string session = turn.at("session_id").get<std::string>();
         const std::string speaker = turn.at("speaker").get<std::string>();
-        const std::string when =
-            (turn.contains("observed_at") && turn["observed_at"].is_string())
-                ? turn["observed_at"].get<std::string>()
-                : created_at;
+        std::string when = norm_created_at;
+        if (turn.contains("observed_at") && turn["observed_at"].is_string() &&
+            !turn["observed_at"].get_ref<const std::string&>().empty()) {
+            const auto norm_when = extractor::normalize_explicit_utc_time(
+                turn["observed_at"].get_ref<const std::string&>());
+            when = norm_when.value_or(turn["observed_at"].get_ref<const std::string&>());
+        }
         std::set<std::string> members;
         for (const auto& raw : turn.at("audience")) {
             const std::string who = trim_ascii_copy(raw.get<std::string>());
-            if (who.empty()) {
-                throw std::invalid_argument("audience entries must be non-empty strings");
+            if (who.empty() || who.starts_with("__system_tenant__:")) {
+                throw std::invalid_argument("audience entries must be valid non-empty holder ids");
             }
             // group:* 在此刻展开成当时的成员（§3.2b）：感知是当时的事实，
             // 后来入组者不应看到历史组内对话。
@@ -1426,16 +1457,15 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
                 throw std::invalid_argument("audience member outside allowed_holders");
             }
         }
+        if (!required_holder.empty() && !members.contains(required_holder)) {
+            throw std::invalid_argument("retain_source_turns: handle holder outside expanded audience");
+        }
         if (!allow_observer_only && !members.contains(speaker)) {
             throw std::invalid_argument("source speaker outside audience");
         }
-        std::string key;
-        for (const auto& member : members) {
-            if (!key.empty()) { key += '\x1f'; }
-            key += member;
-        }
-        auto& group = groups[{session, key}];
-        if (group.audience.empty()) { group.audience.assign(members.begin(), members.end()); }
+        std::vector<std::string> sorted_members(members.begin(), members.end());
+        auto& group = groups[{session, sorted_members}];
+        if (group.audience.empty()) { group.audience = std::move(sorted_members); }
         // 展开后的成员写回 turn：契约层只认字面 audience，不认识 group:*，
         // 若原样传递会因"说话人不在听众中"被拒（契约不知道展开规则）。
         Json expanded = turn;
@@ -1463,7 +1493,7 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
         params.holder_id = holder;
         params.adapter_name = "source_turns";
         params.source_prefix = "source-" + holder + "-";
-        params.created_at_iso8601 = created_at;
+        params.created_at_iso8601 = norm_created_at;
         params.payload.assign(payload.begin(), payload.end());
         const auto stored = memoryops::remember_prepare(adapter, params);
         if (!stored.should_extract || stored.engram_ref.empty()) {
@@ -1477,7 +1507,7 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
             bind_sv(insert.get(), 1, tenant_id);
             bind_sv(insert.get(), 2, who);
             bind_sv(insert.get(), 3, stored.engram_ref);
-            bind_sv(insert.get(), 4, created_at);
+            bind_sv(insert.get(), 4, norm_created_at);
             if (sqlite3_step(insert.get()) != SQLITE_DONE) {
                 throw make_sqlite_error(conn.raw(), "source registration");
             }
@@ -1547,7 +1577,7 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
         // 且同一事务同一连接——在场是 INSERT OR IGNORE，先写入者胜（§3.4b）。
         frontier.record_presence_from_statement(
             tenant_id, group.audience, stored.engram_ref,
-            earliest.empty() ? created_at : earliest, conn);
+            earliest.empty() ? norm_created_at : earliest, conn);
         stats.engram_refs.push_back(stored.engram_ref);
     }
     stats.documents = groups.size();
@@ -1560,20 +1590,22 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
 SourceTurnRetainStats retain_source_turns_stats(persistence::SqliteAdapter& adapter,
     const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
     const std::string& turns_json, const std::string& created_at,
-    bool preserve_invalid_time, bool allow_observer_only) {
+    bool preserve_invalid_time, bool allow_observer_only,
+    std::string required_holder) {
     return retain_source_turns_impl(
         adapter, tenant_id, allowed_holders, turns_json, created_at,
-        preserve_invalid_time, allow_observer_only, nullptr);
+        preserve_invalid_time, allow_observer_only, required_holder, nullptr);
 }
 
 std::string retain_source_turns(persistence::SqliteAdapter& adapter,
     const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
     const std::string& turns_json, const std::string& created_at,
-    bool preserve_invalid_time, bool allow_observer_only) {
+    bool preserve_invalid_time, bool allow_observer_only,
+    std::string required_holder) {
     bool v3_mode = false;
     const auto stats = retain_source_turns_impl(
         adapter, tenant_id, allowed_holders, turns_json, created_at,
-        preserve_invalid_time, allow_observer_only, &v3_mode);
+        preserve_invalid_time, allow_observer_only, required_holder, &v3_mode);
     if (!v3_mode) {
         return Json({
             {"documents", stats.documents},

@@ -84,7 +84,11 @@ def parse_now(now: "Optional[str | datetime]") -> datetime:
 
 def _utc_iso(ts: "Optional[str | datetime]") -> str:
     """Format an optional ISO-8601 string or datetime as canonical UTC `...Z`."""
-    return parse_now(ts).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    dt = parse_now(ts).astimezone(timezone.utc)
+    if dt.microsecond:
+        frac = f"{dt.microsecond:06d}".rstrip("0")
+        return dt.strftime("%Y-%m-%dT%H:%M:%S") + f".{frac}Z"
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # 左脑 lane 开放的 intent（形态 S spec §2）。converse 固定走 FACT_LOOKUP。
@@ -358,8 +362,7 @@ class MemoryCore:
         q.subject_id = subject or ""
         q.predicate = predicate or ""
         q.target = target or ""
-        q.as_of_iso8601 = parse_now(now).astimezone(timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ")
+        q.as_of_iso8601 = _utc_iso(now)
         q.k = k
         q.trace_id = str(uuid.uuid4())
         q.query_id = str(uuid.uuid4())
@@ -369,8 +372,15 @@ class MemoryCore:
         # 左脑只对「我自己经历过什么」类 intent 开（形态 S spec §2，照搬父 spec）。
         # 他人信念、元信念、共同基础、承诺、规范是右脑的社会推理，不该被原话直接
         # 顶替。planner 本身不按 intent 门控，所以在这里挡。
-        if intent in _SOURCE_LANE_INTENTS:
-            q.source_lane = self.source_lane
+        # 当左脑已配置（enabled=True）但因 embedder 标定不符/未就绪而未激活时，
+        # strict_semantic=True 不得静默回退为空或仅右脑结果，直接抛 RecallDegradedError。
+        if intent in _SOURCE_LANE_INTENTS and self._source_lane_cfg is not None:
+            if self.source_lane is None:
+                if strict_semantic:
+                    reason = self.source_lane_inactive_reason or "source_lane inactive"
+                    raise RecallDegradedError(f"source_lane: {reason}")
+            else:
+                q.source_lane = self.source_lane
         planner = _core.RetrievalPlanner(self.rt.adapter, self.semantic)
         return planner.run(q)
 
@@ -466,7 +476,8 @@ class MemoryCore:
     def build_working_set(self, interlocutor, *, goal=None, token_budget: int = 2000,
                           recall_k: int = 5, holder: str | None = None,
                           include_volatile: bool = False,
-                          strict_holder_scope: bool = False):
+                          strict_holder_scope: bool = False,
+                          as_of=None):
         """Assemble the prompt-ready ContextBlock (P2.e): persona /
         common_ground / relevant_memories / pending_commitments / affect under
         an approximate token budget. A `fired` commitment surfaces as a ⚠ DUE
@@ -476,6 +487,7 @@ class MemoryCore:
         `starling::hippocampus::build_working_set`(2026-06-11 边界归位);
         这里只是绑定转发——Python 层不持有 Working Set 语义。
         """
+        as_of_iso = "" if as_of is None else _utc_iso(as_of)
         return _core.build_working_set(
             self.rt.adapter, self.semantic,
             tenant_id=self.tenant,
@@ -483,7 +495,8 @@ class MemoryCore:
             interlocutor=interlocutor, goal=goal or "",
             token_budget=token_budget, recall_k=recall_k,
             include_volatile=bool(include_volatile),
-            strict_holder_scope=bool(strict_holder_scope))
+            strict_holder_scope=bool(strict_holder_scope),
+            as_of=as_of_iso)
 
     def latest_event_location(self, theme: str) -> str:
         """sub-project A phase 6:主题 `theme` 最高 seq 的 OCCURRED 事件 location
@@ -569,7 +582,8 @@ class MemoryCore:
     def retain_source_turns(self, key: str, turns, allowed_holders, *,
                             created_at: "Optional[str | datetime]" = None,
                             epoch: str = "2026-01-01T00:00:00Z",
-                            allow_observer_only: bool = False) -> dict:
+                            allow_observer_only: bool = False,
+                            holder: Optional[str] = None) -> dict:
         """M5 左脑原子幂等写入，状态机与统一逻辑时钟在 C++ `memoryops::retain_shared_source_event`。"""
         turns_json = turns if isinstance(turns, str) else json.dumps(list(turns), ensure_ascii=False)
         if created_at is None:
@@ -581,7 +595,8 @@ class MemoryCore:
         return _core.memory_retain_shared_source_event(
             self.rt.adapter, self.tenant, key, [str(h) for h in allowed_holders],
             turns_json, created_at=created_iso, epoch_iso=epoch,
-            allow_observer_only=bool(allow_observer_only))
+            allow_observer_only=bool(allow_observer_only),
+            required_holder=holder or "")
 
     def resolve_source_units(self, content_ids, *, holder: str | None = None, as_of=None) -> dict:
         """按 64-hex content_id 或唯一 12-hex 前缀查 holder 可见左脑原文单元，不可见映射为 'missing'。"""

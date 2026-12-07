@@ -181,7 +181,8 @@ void bind_09_brain_dynamics(pybind11::module_& m) {
         .def_readwrite("token_budget",        &starling::hippocampus::WorkingSetParams::token_budget)
         .def_readwrite("recall_k",            &starling::hippocampus::WorkingSetParams::recall_k)
         .def_readwrite("include_volatile",    &starling::hippocampus::WorkingSetParams::include_volatile)
-        .def_readwrite("strict_holder_scope", &starling::hippocampus::WorkingSetParams::strict_holder_scope);
+        .def_readwrite("strict_holder_scope", &starling::hippocampus::WorkingSetParams::strict_holder_scope)
+        .def_readwrite("as_of",               &starling::hippocampus::WorkingSetParams::as_of);
 
     py::class_<starling::hippocampus::ContextBlock>(m, "ContextBlock")
         .def_readonly("blocks",    &starling::hippocampus::ContextBlock::blocks)
@@ -207,7 +208,8 @@ void bind_09_brain_dynamics(pybind11::module_& m) {
              const std::string& tenant_id, const std::string& agent_id,
              const std::string& interlocutor, const std::string& goal,
              int token_budget, int recall_k,
-             bool include_volatile, bool strict_holder_scope) {
+             bool include_volatile, bool strict_holder_scope,
+             const std::string& as_of) {
               starling::hippocampus::WorkingSetParams p;
               p.tenant_id           = tenant_id;
               p.agent_id            = agent_id;
@@ -217,6 +219,7 @@ void bind_09_brain_dynamics(pybind11::module_& m) {
               p.recall_k            = recall_k;
               p.include_volatile    = include_volatile;
               p.strict_holder_scope = strict_holder_scope;
+              p.as_of               = as_of;
               return starling::hippocampus::build_working_set(adapter, retriever, p);
           },
           py::arg("adapter"), py::arg("retriever"),
@@ -225,6 +228,7 @@ void bind_09_brain_dynamics(pybind11::module_& m) {
           py::arg("token_budget") = 2000, py::arg("recall_k") = 5,
           py::arg("include_volatile") = false,
           py::arg("strict_holder_scope") = false,
+          py::arg("as_of") = std::string(),
           py::call_guard<py::gil_scoped_release>());
 
     // ── P3.a3: reconsolidate.requested 显式触发(再巩固触发器 #4) ──

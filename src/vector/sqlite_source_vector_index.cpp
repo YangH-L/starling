@@ -129,7 +129,10 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
         "   AND e.payload_inline IS NOT NULL"
         // 时间三重界里的 unit 级两界（as_of 上界、无可信时间是否放行）在 SQL 内完成
         // ——若留到 C++ 再判，NULL 行已经被 WHERE 丢掉，include_unknown_time 永远无效。
-        "   AND ((m.observed_at IS NOT NULL AND (?3 = '' OR m.observed_at <= ?3))"
+        "   AND ((m.observed_at IS NOT NULL"
+        "         AND (?3 = '' OR (CASE WHEN julianday(m.observed_at) IS NOT NULL AND julianday(?3) IS NOT NULL"
+        "                               THEN julianday(m.observed_at) <= julianday(?3)"
+        "                               ELSE m.observed_at <= ?3 END)))"
         "        OR (?4 = 1 AND m.observed_at IS NULL))"
         // 时间三重界：as_of 同时约束 engram 创建时刻与每句 observed_at。
         "   AND (?3 = '' OR julianday(e.created_at) <= julianday(?3))"

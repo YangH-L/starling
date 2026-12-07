@@ -12,6 +12,7 @@
 
 #include "starling/bus/bus_event.hpp"
 #include "starling/bus/outbox_writer.hpp"
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
@@ -336,6 +337,60 @@ TEST(BeliefTracker, BatchSizeRespected) {
     // Fourth tick: nothing left.
     auto s4 = tick_one_batch(*adapter, /*batch_size=*/2);
     EXPECT_EQ(s4.events_processed, 0);
+}
+
+TEST(BeliefTracker, EvidenceAppendedNeverGrantsHolderMatchingTenantIdPrivateAccess) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+    insert_engram(conn, "eng-alice-priv", "default", "source_turns");
+
+    {
+        sqlite3_stmt* raw = nullptr;
+        ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(
+            conn.raw(),
+            "INSERT INTO source_documents(tenant_id, holder_id, engram_ref, registered_at) "
+            "VALUES('default', 'alice', 'eng-alice-priv', '2026-06-01T00:00:00Z')",
+            -1, &raw, nullptr));
+        StmtHandle h(raw);
+        ASSERT_EQ(SQLITE_DONE, sqlite3_step(h.get()));
+    }
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    frontier.record_presence_from_statement(
+        "default", {"alice"}, "eng-alice-priv", "2026-06-01T00:00:00Z", conn);
+
+    append_bus_event(conn, "evidence.appended", "eng-alice-priv", "default",
+                     R"({"engram_id":"eng-alice-priv","content_hash":"deadbeef","retention_mode":"audit_retain","source_kind":"user_provided","tenant_id":"default"})",
+                     "ikey-ea-priv");
+    auto stats = tick_one_batch(*adapter);
+    EXPECT_EQ(stats.events_processed, 1);
+
+    // Real holder named "default" (same as tenant_id) must NEVER inherit Alice's private engram.
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_frontier_facts "
+        "WHERE tenant_id='default' AND cognizer_id='default' AND source_engram_id='eng-alice-priv'"),
+        0);
+    const auto vis_default = frontier.visible_engrams_at("default", "default", "2026-06-02T00:00:00Z");
+    EXPECT_FALSE(vis_default.contains("eng-alice-priv"));
+    const auto vis_alice = frontier.visible_engrams_at("default", "alice", "2026-06-02T00:00:00Z");
+    EXPECT_TRUE(vis_alice.contains("eng-alice-priv"));
+
+    // Historical poisoned accessible_source row under cognizer_id='default' is excluded on read AND
+    // quarantined upon migration.
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO cognizer_frontier_facts("
+        "id,tenant_id,cognizer_id,statement_id,source_engram_id,fact_kind,asserted_at,metadata_json"
+        ") VALUES('poison-def','default','default',NULL,'eng-alice-priv','accessible_source',"
+        "'2026-06-01T00:00:00Z','{}')",
+        nullptr, nullptr, nullptr));
+    EXPECT_FALSE(frontier.visible_engrams_at("default", "default", "2026-06-02T00:00:00Z")
+                     .contains("eng-alice-priv"));
+
+    persistence::MigrationRunner(conn.raw()).migrate_to_latest();
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_frontier_facts "
+        "WHERE id='poison-def' OR (cognizer_id='default' AND source_engram_id='eng-alice-priv')"),
+        0);
 }
 
 }  // namespace

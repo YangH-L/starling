@@ -45,6 +45,8 @@ SemanticResult SemanticRetriever::vector_recall(persistence::Connection& conn,
     // include_volatile 只放宽巩固状态(volatile 是巩固状态,不是隐私状态);
     // 上面的 holder/perspective 与 review 守卫照旧,不受它影响。
     scope.include_volatile = params.include_volatile;
+    scope.exclude_tom_inferred = params.exclude_tom_inferred;
+    scope.exclude_statement_objects = params.exclude_statement_objects;
 
     // Step 3: top-k search (visibility/privacy predicate pushed into search).
     auto scored = index_.search_topk(conn, q, params.k, scope);

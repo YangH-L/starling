@@ -137,14 +137,15 @@ void add_snapshot_digest_column(pst::Connection& conn) {
     if (!present) { conn.exec("ALTER TABLE snapshots ADD COLUMN digest TEXT NOT NULL DEFAULT ''"); }
 }
 
-// M5：worlds 缓存列补 source_units（列已在时幂等），使已闭合世界列表不打开 SQLite 文件即可展示左脑单元数。
+// M5：worlds 缓存列补 source_units（列已在时幂等），历史既有世界用 -1 标记为「待补算」，
+// 首次被列出时按 world_stats 回填并写回注册表；新建世界仍在 insert_world 中初始化为 0。
 void add_worlds_source_units_column(pst::Connection& conn) {
     bool present = false;
     {
         pst::Stmt cols(conn.raw(), "SELECT 1 FROM pragma_table_info('worlds') WHERE name = 'source_units'");
         present = cols.step_row();
     }
-    if (!present) { conn.exec("ALTER TABLE worlds ADD COLUMN source_units INTEGER NOT NULL DEFAULT 0"); }
+    if (!present) { conn.exec("ALTER TABLE worlds ADD COLUMN source_units INTEGER NOT NULL DEFAULT -1"); }
 }
 
 // 裁定 R40、R51：合并结果里每个继承来的 endpoint（provider_name 非空）对 provider 此刻的种类与地址核对

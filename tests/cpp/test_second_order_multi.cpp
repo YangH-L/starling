@@ -564,16 +564,71 @@ TEST(SecondOrderMulti, NonBooleanAudienceAuthoritativeDoesNotThrow) {
               R"({"stmt_id":"nb-null","engram_ref_id":"","audience_authoritative":null})");
     seed_bare("nb-str", "ev-nb-str", 900102,
               R"({"stmt_id":"nb-str","engram_ref_id":"","audience_authoritative":"true"})");
+    seed_bare("nb-absent", "ev-nb-absent", 900103,
+              R"({"stmt_id":"nb-absent","engram_ref_id":""})");
+    seed_bare("nb-true", "ev-nb-true", 900104,
+              R"({"stmt_id":"nb-true","engram_ref_id":"","audience_authoritative":true})");
 
     belief_tracker::TickStats stats{};
     ASSERT_NO_THROW(stats = belief_tracker::tick_one_batch(*adapter));
-    EXPECT_EQ(stats.events_processed, 2);
-    EXPECT_EQ(stats.second_order_written, 2);
+    EXPECT_EQ(stats.events_processed, 4);
+    // Absent or non-boolean audience_authoritative conservatively defaults to false (P1 #6);
+    // only explicit boolean true generates symmetric second-order beliefs.
+    EXPECT_EQ(stats.second_order_written, 1);
     EXPECT_EQ(count_rows(
         conn,
         "SELECT COUNT(*) FROM statements WHERE holder_id='bob' "
         "AND subject_id='alice' AND provenance='tom_inferred'"),
-        2);
+        1);
+    EXPECT_EQ(count_rows(
+        conn,
+        "SELECT COUNT(*) FROM statements WHERE holder_id='bob' "
+        "AND object_value='nb-true' AND provenance='tom_inferred'"),
+        1);
+}
+
+TEST(SecondOrderMulti, IdenticalHybridWorldsProduceSameDigestAndOuterContentId) {
+    auto a1 = make_adapter();
+    auto a2 = make_adapter();
+    extractor::FakeLLMAdapter llm;
+    llm.set_default_response(extractor::LLMResponse{.raw_xml = kBeliefJson, .ok = true});
+
+    memoryops::RememberParams params;
+    params.tenant_id = kTenant;
+    params.holder_id = "alice";
+    params.interlocutor = "bob";
+    params.adapter_name = "facade";
+    params.source_prefix = "mem-";
+    params.audience = {"alice", "bob"};
+
+    std::string inner_1, inner_2;
+    {
+        const auto r1 = memoryops::remember_event(
+            *a1, llm, params, memoryops::RememberPrompts{}, "ev-1", "alice: launch ready", kEpoch);
+        const auto r2 = memoryops::remember_event(
+            *a2, llm, params, memoryops::RememberPrompts{}, "ev-1", "alice: launch ready", kEpoch);
+        ASSERT_EQ(r1.statement_ids.size(), 1u);
+        ASSERT_EQ(r2.statement_ids.size(), 1u);
+        inner_1 = r1.statement_ids[0];
+        inner_2 = r2.statement_ids[0];
+    }
+    EXPECT_NE(inner_1, inner_2);
+
+    const std::string outer_1 = text_col(
+        a1->connection(),
+        "SELECT id FROM statements WHERE holder_id='bob' AND object_kind='statement' LIMIT 1");
+    const std::string outer_2 = text_col(
+        a2->connection(),
+        "SELECT id FROM statements WHERE holder_id='bob' AND object_kind='statement' LIMIT 1");
+    ASSERT_FALSE(outer_1.empty());
+    ASSERT_FALSE(outer_2.empty());
+    EXPECT_NE(outer_1, outer_2);
+
+    EXPECT_EQ(memoryops::digest(a1->connection(), kTenant),
+              memoryops::digest(a2->connection(), kTenant));
+    // Querying ONLY outer_id (without passing inner_id) must still resolve identical outer content_id.
+    EXPECT_EQ(memoryops::content_ids(a1->connection(), kTenant, {outer_1}).at(outer_1),
+              memoryops::content_ids(a2->connection(), kTenant, {outer_2}).at(outer_2));
 }
 
 }  // namespace starling::tom

@@ -385,8 +385,11 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         sql += extra_where;
         sql += visibility_tail(q.include_volatile);
         sql += (q.intent == QueryIntent::HISTORY)
-                   ? " ORDER BY observed_at ASC LIMIT ?5"
-                   : " ORDER BY observed_at DESC LIMIT ?5";
+                   ? " ORDER BY observed_at ASC"
+                   : " ORDER BY observed_at DESC";
+        if (!need_mask) {
+            sql += " LIMIT ?5";
+        }
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
             throw make_sqlite_error(db, "planner: statement_main prepare");
@@ -398,10 +401,22 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
 }
         if (!q.predicate.empty()) {  bind_sv(h.get(), 4, q.predicate);
 }
-        sqlite3_bind_int(h.get(), 5, step.max_candidates);
+        if (!need_mask) {
+            sqlite3_bind_int(h.get(), 5, step.max_candidates);
+        }
         bind_sv(h.get(), 9, q.as_of_iso8601);
-        while (sqlite3_step(h.get()) == SQLITE_ROW) { fetched.push_back(read_row(h.get()));
-}
+        int kept = 0;
+        while (sqlite3_step(h.get()) == SQLITE_ROW) {
+            auto row = read_row(h.get());
+            if (need_mask && !evidence_is_visible(row.row.evidence_json, visible)) {
+                continue;
+            }
+            fetched.push_back(std::move(row));
+            ++kept;
+            if (need_mask && step.max_candidates >= 0 && kept >= step.max_candidates) {
+                break;
+            }
+        }
     };
     auto fetch_by_id = [&](const std::string& id, const SemanticScored* semantic_row=nullptr) {
         sqlite3_stmt* raw = nullptr;
@@ -432,6 +447,9 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                 f.row=semantic_row->row;
                 f.base=semantic_row->score;
             }
+            if (need_mask && !evidence_is_visible(f.row.evidence_json, visible)) {
+                return;
+            }
             fetched.push_back(std::move(f));
         }
     };
@@ -441,22 +459,64 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                                          rc.scope_plan.stop_policy});
             return;
         }
-        SemanticRetrieverParams sp;
-        sp.tenant_id = q.tenant_id; sp.holder_id = step.holder_scope;
-        sp.query_text = q.text; sp.k = step.max_candidates;
-        sp.trace_id = q.trace_id; sp.query_id = q.query_id;
-        sp.include_volatile = q.include_volatile;
-        const auto sr = semantic_.vector_recall(conn, sp);
-        for (const auto& [identity, reason] : sr.receipt.claim_exclusions)
-            record_claim_exclusion(rc, identity.first, identity.second, reason);
-        if (sr.degraded) {
-            if (q.strict_semantic) {
-                throw RecallDegradedError("semantic_index: embedder_unavailable");
+        int max_want = step.max_candidates;
+        if (need_mask) {
+            sqlite3_stmt* cnt_raw = nullptr;
+            if (sqlite3_prepare_v2(
+                    db,
+                    "SELECT COUNT(*) FROM statement_vectors v "
+                    "JOIN statements s ON s.id=v.stmt_id AND s.tenant_id=v.tenant_id "
+                    "WHERE v.tenant_id=?1 AND v.status='embedded' AND s.holder_id=?2",
+                    -1, &cnt_raw, nullptr) == SQLITE_OK) {
+                StmtHandle ch(cnt_raw);
+                bind_sv(ch.get(), 1, q.tenant_id);
+                bind_sv(ch.get(), 2, step.holder_scope);
+                if (sqlite3_step(ch.get()) == SQLITE_ROW) {
+                    max_want = std::max(max_want, sqlite3_column_int(ch.get(), 0));
+                }
             }
-            rc.degraded_paths.push_back({"semantic_index", "embedder_unavailable",
-                                         "statement_main_only"});
         }
-        for (const auto& s : sr.rows) fetch_by_id(s.row.id,&s);
+        int want = step.max_candidates;
+        SemanticResult sr;
+        std::vector<SemanticScored> visible_rows;
+        while (true) {
+            SemanticRetrieverParams sp;
+            sp.tenant_id = q.tenant_id; sp.holder_id = step.holder_scope;
+            sp.query_text = q.text; sp.k = want;
+            sp.trace_id = q.trace_id; sp.query_id = q.query_id;
+            sp.include_volatile = q.include_volatile;
+            sr = semantic_.vector_recall(conn, sp);
+            if (sr.degraded) {
+                if (q.strict_semantic) {
+                    throw RecallDegradedError("semantic_index: embedder_unavailable");
+                }
+                rc.degraded_paths.push_back({"semantic_index", "embedder_unavailable",
+                                             "statement_main_only"});
+                break;
+            }
+            if (!need_mask) {
+                visible_rows = std::move(sr.rows);
+                break;
+            }
+            visible_rows.clear();
+            for (const auto& s : sr.rows) {
+                if (evidence_is_visible(s.row.evidence_json, visible)) {
+                    visible_rows.push_back(s);
+                }
+            }
+            if (static_cast<int>(visible_rows.size()) >= step.max_candidates ||
+                want >= max_want || sr.rows.empty()) {
+                break;
+            }
+            const int next_want = (want > max_want / 2) ? max_want : want * 2;
+            if (next_want <= want) break;
+            want = next_want;
+        }
+        if (!need_mask) {
+            for (const auto& [identity, reason] : sr.receipt.claim_exclusions)
+                record_claim_exclusion(rc, identity.first, identity.second, reason);
+        }
+        for (const auto& s : visible_rows) fetch_by_id(s.row.id,&s);
     };
     auto fetch_graph_supersedes = [&]() {
         // HISTORY 辅路:从已取行沿 supersedes 边补链上行。
@@ -578,6 +638,8 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         // 的 payload 里、正文非空、且时间与 provenance 取权威元数据。
         std::vector<SourceEntryOut> verified;
         verified.reserve(source_hits.size());
+        const bool sum_has_content_id =
+            persistence::detail::column_exists(db, "source_unit_meta", "content_id");
         std::string loaded_engram;
         std::string loaded_payload;
         for (auto& entry : source_hits) {
@@ -613,13 +675,18 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             }
             entry.text = std::move(text);
 
-            // 时间与 provenance 以权威元数据为准（索引里没有这两列）。
+            // 时间与 provenance 以权威元数据为准（索引里没有这两列）；兼容缺 content_id 的 schema-40 只读库。
             sqlite3_stmt* raw = nullptr;
-            if (sqlite3_prepare_v2(db,
-                    "SELECT observed_at, provenance, session_id, speaker,"
-                    " audience_json, COALESCE(turn_index, -1), content_id"
-                    " FROM source_unit_meta WHERE tenant_id = ?1 AND engram_ref = ?2"
-                    "   AND clause_id = ?3", -1, &raw, nullptr) != SQLITE_OK) {
+            const char* meta_sql = sum_has_content_id
+                ? "SELECT observed_at, provenance, session_id, speaker,"
+                  " audience_json, COALESCE(turn_index, -1), content_id"
+                  " FROM source_unit_meta WHERE tenant_id = ?1 AND engram_ref = ?2"
+                  "   AND clause_id = ?3"
+                : "SELECT observed_at, provenance, session_id, speaker,"
+                  " audience_json, COALESCE(turn_index, -1), ''"
+                  " FROM source_unit_meta WHERE tenant_id = ?1 AND engram_ref = ?2"
+                  "   AND clause_id = ?3";
+            if (sqlite3_prepare_v2(db, meta_sql, -1, &raw, nullptr) != SQLITE_OK) {
                 ++rc.source_rejected;
                 continue;
             }
@@ -671,22 +738,8 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         }
     }
 
-    // mask 应用:rerank 之前(spec :107 位序硬约束);evidence 任一可见即可见。
-    std::int64_t masked = 0;
-    const std::size_t before_mask = fetched.size();
-    if (need_mask) {
-        std::vector<FetchedRow> kept;
-        kept.reserve(fetched.size());
-        for (auto& f : fetched) {
-            if (evidence_is_visible(f.row.evidence_json, visible)) {
-                kept.push_back(std::move(f));
-            } else {
-                ++masked;
-            }
-        }
-        fetched = std::move(kept);
-    }
-    rc.frontier_masked_count = masked;
+    // mask 应用:在 fetch 阶段已前置过滤，不再积累/泄露不可见行的 masked count。
+    rc.frontier_masked_count = 0;
 
     // Direct evidence eligibility is checked after tenant/perspective masking,
     // before ranking; malformed certificates cannot become answer context.
@@ -843,7 +896,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     // 会被语句门槛误杀（阶段 A 冒烟发现）。
     abstain_input.max_score = breakdown.empty() ? 0.0 : breakdown.front().final_score;
     abstain_input.source_evidence = source_is_evidence;
-    abstain_input.frontier_denied = need_mask && before_mask > 0 && cands.empty() && !source_is_evidence;
+    abstain_input.frontier_denied = false;
     if (!cands.empty()) {
         bool all_recanted = true;
         for (const auto& c : cands)

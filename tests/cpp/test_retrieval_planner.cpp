@@ -460,7 +460,7 @@ TEST(RetrievalPlanner, MasksBeliefOfOtherAndPreferenceEvenWhenPerspectiveEqualsQ
     q_belief.target = "B";
     const auto r_belief = rig.planner.run(q_belief);
     ASSERT_FALSE(r_belief.abstained);
-    EXPECT_EQ(r_belief.receipt.frontier_masked_count, 2);
+    EXPECT_EQ(r_belief.receipt.frontier_masked_count, 0);
     std::set<std::string> belief_ids;
     for (const auto& entry : r_belief.entries) { belief_ids.insert(entry.row.id); }
     EXPECT_EQ(belief_ids, (std::set<std::string>{"b-shared", "b-legacy"}));
@@ -472,19 +472,20 @@ TEST(RetrievalPlanner, MasksBeliefOfOtherAndPreferenceEvenWhenPerspectiveEqualsQ
     q_pref.target = "B";
     const auto r_pref = rig.planner.run(q_pref);
     ASSERT_FALSE(r_pref.abstained);
-    EXPECT_EQ(r_pref.receipt.frontier_masked_count, 2);
+    EXPECT_EQ(r_pref.receipt.frontier_masked_count, 0);
     ASSERT_EQ(r_pref.entries.size(), 1u);
     EXPECT_EQ(r_pref.entries[0].row.id, "b-shared");
 
-    // 3. C saw nothing -> all masked -> frontier_deny abstention
+    // 3. C saw nothing -> all filtered before disclosure -> indistinguishable from no match
     auto q_denied = rig.q(QueryIntent::BELIEF_OF_OTHER);
     q_denied.querier = "C";
     q_denied.perspective = "C";
     q_denied.target = "B";
     const auto r_denied = rig.planner.run(q_denied);
     EXPECT_TRUE(r_denied.abstained);
-    EXPECT_EQ(r_denied.receipt.abstention_reason, "frontier_deny");
-    EXPECT_EQ(r_denied.receipt.frontier_masked_count, 4);
+    EXPECT_EQ(r_denied.receipt.abstention_reason, "low_score");
+    EXPECT_EQ(r_denied.receipt.frontier_masked_count, 0);
+    EXPECT_EQ(r_denied.receipt.candidate_counts.fetched, 0);
     EXPECT_TRUE(r_denied.entries.empty());
 }
 
@@ -714,6 +715,68 @@ TEST(RetrievalPlanner, StrictSemanticThrowsOnEmbedderFailure) {
     q_src.strict_semantic = true;
     const auto r_empty_vis = rig.planner.run(q_src);
     EXPECT_EQ(r_empty_vis.receipt.source_degraded_reason, "no_visible_engrams");
+}
+
+TEST(RetrievalPlanner, NewerPrivateRowsNeverDisplaceOlderVisibleRowsAtK1) {
+    Rig rig;
+    auto& conn = rig.a->connection();
+    cognizer::KnowledgeFrontier frontier(*rig.a);
+
+    // 1 older visible statement for B witnessed by A.
+    insert_statement_with_evidence(conn, "b-old-visible", "B", "Carol", "likes", "tea",
+                                   R"([{"engram_ref":"e-shared"}])");
+    conn.exec("UPDATE statements SET observed_at='2026-06-01T00:00:00Z' WHERE id='b-old-visible'");
+    frontier.record_presence_from_statement("default", {"A", "B"}, "e-shared",
+                                            "2026-06-01T00:00:00Z", conn);
+
+    // 10 newer private statements for B (exceeding k*5 = 5 LIMIT when k=1!).
+    for (int i = 0; i < 10; ++i) {
+        const std::string id = "b-new-priv-" + std::to_string(i);
+        const std::string eng = "e-priv-" + std::to_string(i);
+        insert_statement_with_evidence(conn, id.c_str(), "B", "Carol", "likes", "secret",
+                                       ("[{" + std::string("\"engram_ref\":\"") + eng + "\"}]").c_str());
+        const std::string ts = "2026-06-1" + std::to_string(i % 9) + "T00:00:00Z";
+        conn.exec("UPDATE statements SET observed_at='" + ts + "' WHERE id='" + id + "'");
+        frontier.record_presence_from_statement("default", {"B"}, eng, ts, conn);
+    }
+
+    auto q = rig.q(QueryIntent::BELIEF_OF_OTHER);
+    q.querier = "A";
+    q.perspective = "A";
+    q.target = "B";
+    q.k = 1;
+    const auto r = rig.planner.run(q);
+    EXPECT_FALSE(r.abstained);
+    EXPECT_EQ(r.receipt.frontier_masked_count, 0);
+    ASSERT_EQ(r.entries.size(), 1u);
+    EXPECT_EQ(r.entries[0].row.id, "b-old-visible");
+
+    // Semantic lane displacement test: 8 identical-text private rows in cog-self's store + 1 visible row.
+    // Querying from A's perspective (perspective != querier) triggers frontier filtering on semantic_index.
+    for (int i = 0; i < 8; ++i) {
+        const std::string id = "sem-priv-" + std::to_string(i);
+        const std::string eng = "e-sem-priv-" + std::to_string(i);
+        insert_statement_with_evidence(conn, id.c_str(), "cog-self", "Carol", "role", "match topic",
+                                       ("[{" + std::string("\"engram_ref\":\"") + eng + "\"}]").c_str(),
+                                       "consolidated", "approved", "2026-06-10T00:00:00Z");
+        rig.idx.insert(conn, id, "default", rig.emb.embed("match topic").vector);
+        frontier.record_presence_from_statement("default", {"B"}, eng, "2026-06-10T00:00:00Z", conn);
+    }
+    insert_statement_with_evidence(conn, "sem-vis", "cog-self", "Carol", "role", "match topic",
+                                   R"([{"engram_ref":"e-shared"}])",
+                                   "consolidated", "approved", "2026-06-01T00:00:00Z");
+    rig.idx.insert(conn, "sem-vis", "default", rig.emb.embed("match topic").vector);
+
+    auto q_sem = rig.q(QueryIntent::FACT_LOOKUP);
+    q_sem.querier = "cog-self";
+    q_sem.perspective = "A";
+    q_sem.text = "match topic";
+    q_sem.k = 1;
+    const auto r_sem = rig.planner.run(q_sem);
+    EXPECT_FALSE(r_sem.abstained);
+    EXPECT_EQ(r_sem.receipt.frontier_masked_count, 0);
+    ASSERT_EQ(r_sem.entries.size(), 1u);
+    EXPECT_EQ(r_sem.entries[0].row.id, "sem-vis");
 }
 
 }  // namespace starling::retrieval

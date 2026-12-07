@@ -138,4 +138,30 @@ TEST(StatementWriter, RollbackLeavesNothingBehind) {
     EXPECT_EQ(row_count(conn, "bus_events"), 0);
 }
 
+TEST(StatementWriter, BusEventAlwaysEmitsExplicitAudienceAuthoritativeBoolean) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    sqlite3* db = conn.raw();
+    sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+    StatementWriter w(conn);
+    w.write(minimal_stmt("tea", "hash-tea"), "engram-1", "span-f", std::nullopt, false);
+    w.write(minimal_stmt("coffee", "hash-coffee"), "engram-1", "span-t", std::nullopt, true);
+    sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
+
+    sqlite3_stmt* raw = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(
+        db,
+        "SELECT payload_json FROM bus_events WHERE event_type='statement.written' "
+        "ORDER BY outbox_sequence ASC",
+        -1, &raw, nullptr));
+    persistence::StmtHandle h(raw);
+    ASSERT_EQ(sqlite3_step(h.get()), SQLITE_ROW);
+    const std::string p_false = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
+    EXPECT_NE(p_false.find("\"audience_authoritative\":false"), std::string::npos) << p_false;
+
+    ASSERT_EQ(sqlite3_step(h.get()), SQLITE_ROW);
+    const std::string p_true = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
+    EXPECT_NE(p_true.find("\"audience_authoritative\":true"), std::string::npos) << p_true;
+}
+
 }  // namespace starling::bus

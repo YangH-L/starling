@@ -1,5 +1,7 @@
 #include "starling/retrieval/basic_retriever.hpp"
 #include "starling/retrieval/claim_evidence.hpp"
+#include "starling/cognizer/knowledge_frontier.hpp"
+#include <nlohmann/json.hpp>
 
 #include <sqlite3.h>
 
@@ -110,6 +112,30 @@ constexpr const char* kFrontierExistsPredicate =
     "           ) AS visible "
     "          WHERE statements.evidence_json LIKE '%' || visible.engram_id || '%' "
     "       ) ";
+
+// Checks whether evidence_json references at least one engram in `visible`.
+bool basic_evidence_visible(std::string_view evidence_json,
+                            const std::unordered_set<std::string>& visible) {
+    if (evidence_json.empty() || visible.empty()) {
+        return false;
+    }
+    const auto refs = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
+    if (!refs.is_array()) {
+        return false;
+    }
+    for (const auto& item : refs) {
+        if (!item.is_object()) continue;
+        if (const auto it = item.find("engram_ref");
+            it != item.end() && it->is_string() && visible.contains(it->get_ref<const std::string&>())) {
+            return true;
+        }
+        if (const auto it = item.find("engram_id");
+            it != item.end() && it->is_string() && visible.contains(it->get_ref<const std::string&>())) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // Returns true iff `evidence_json` references at least one engram whose
 // engrams.erased_at is non-NULL for the same tenant. Pulled out so the
@@ -294,6 +320,12 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
     // before we materialize them — we never see the drops at the row level.
     // Future versions may move these filters to a wider SELECT + post-filter
     // if per-reason counts become observability-required.
+    std::optional<std::unordered_set<std::string>> strict_tenant_visible;
+    if (params.apply_frontier_filter && params.holder_id == params.tenant_id) {
+        strict_tenant_visible = cognizer::KnowledgeFrontier(adapter_).visible_engrams_at(
+            params.tenant_id, params.holder_id, params.as_of_iso8601);
+    }
+
     while (true) {
         const int rc = sqlite3_step(raw);
         if (rc == SQLITE_DONE) break;
@@ -329,6 +361,12 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
         row.source_spans_json       = col_text(21);
         row.provenance              = col_text(22);
         row.nesting_depth           = sqlite3_column_int(raw, 23);
+
+        if (strict_tenant_visible.has_value() &&
+            !basic_evidence_visible(row.evidence_json, *strict_tenant_visible)) {
+            result.receipt.candidate_counts.fetched -= 1;
+            continue;
+        }
 
         if (any_evidence_erased(conn, row.tenant_id, row.evidence_json)) {
             result.receipt.candidate_counts.dropped_by_evidence_erasure += 1;

@@ -216,3 +216,61 @@ def test_working_set_preserves_pre_m5_dashboard_route_defaults(tmp_path):
     route_render = r.json()["render"]
     assert "## About Alice" not in route_render
     assert "espresso" not in route_render
+
+
+def test_recall_route_preserves_filter_source_by_tau_false(tmp_path):
+    """P2 #10: legacy POST /api/recall keeps filter_source_by_tau=False unlike M5 client route."""
+    cfg = DashboardConfig(
+        db_path=str(tmp_path / "tau_route.db"),
+        token="",
+        source_lane_enabled=True,
+        source_lane_tau_source=0.9999,
+        source_lane_model="stub",
+        source_lane_dim=8,
+    )
+    eng = DashboardEngine(cfg)
+    fake = _core.FakeLLMAdapter()
+    fake.set_default_response(
+        '[{"holder":"self","holder_perspective":"FIRST_PERSON",'
+        '"subject":"Alice","predicate":"owns","object":"roadmap",'
+        '"modality":"BELIEVES","polarity":"POS","nesting_depth":0}]',
+        True,
+        "",
+    )
+    eng.llm = fake
+    try:
+        import sqlite3
+        eng.remember("Alice owns roadmap", interlocutor="Alice")
+        # Consolidate statement so planner does not abstain cleanly, and add a sub-tau source turn.
+        with sqlite3.connect(cfg.db_path) as _c:
+            _c.execute("PRAGMA busy_timeout = 5000")
+            _c.execute(
+                "UPDATE statements SET consolidation_state='consolidated' WHERE subject_id='Alice'"
+            )
+            _c.commit()
+        eng.retain_source_turns(
+            "tau-route-1",
+            [{
+                "speaker": "alice",
+                "text": "Quarterly review Thursday.",
+                "session_id": "s1",
+                "turn_index": 0,
+                "audience": ["self", "alice"],
+                "observed_at": "2026-06-01T00:00:01Z",
+            }],
+            ["self", "alice"],
+        )
+        eng.embed_pending("2026-06-01T00:02:00Z")
+        c = TestClient(create_app(cfg, engine=eng))
+        r = c.post("/api/recall", json={"query": "Alice owns roadmap", "intent": "FACT_LOOKUP", "k": 5})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["abstained"] is False
+        assert len(body["source_results"]) == 1
+
+        # By contrast, default M5 plan_query filters sub-tau source hits before RRF.
+        m5 = eng.plan_query("Alice owns roadmap", holder="self", intent="FACT_LOOKUP", k=5)
+        assert m5["abstained"] is False
+        assert m5["source_results"] == []
+    finally:
+        eng.close()
