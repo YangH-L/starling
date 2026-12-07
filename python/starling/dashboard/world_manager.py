@@ -869,7 +869,7 @@ class WorldPool:
             return _core.world_stats(ctx.db_path, ctx.tenant, frozen=ctx.frozen)
 
     def live_stats(self, world: str) -> dict | None:
-        """开着的世界：{"holders", "statements", "last_write_at"}（C++ world_stats，持一份不建引擎的
+        """开着的世界：{"holders", "statements", "source_units", "last_write_at"}（C++ world_stats，持一份不建引擎的
         租约读库）；关着的返回 None（用注册表的缓存列）。正在关闭时同样 None。"""
         try:
             lease = self.lease(world, build=False, touch=False)   # 列表与去抖的现读：不算活动（R80）
@@ -884,7 +884,7 @@ class WorldPool:
             engine = None
             stats = _core.world_stats(db_path, tenant, frozen=self._frozen(world))
         return {"holders": stats["holders"], "statements": stats["statements"],
-                "last_write_at": stats["last_write_at"]}
+                "source_units": stats["source_units"], "last_write_at": stats["last_write_at"]}
 
     def schema_behind(self, world: str, *, open_only: bool = False) -> bool | None:
         """世界库的 schema 是否落后于本构建（spec §6.3，C++ SqliteAdapter::schema_behind）。开着的世界
@@ -989,7 +989,8 @@ class WorldPool:
         try:
             stats = _core.world_stats(db_path, tenant, frozen=self._frozen(world))
             self._registry.update_stats(world, stats["holders"], stats["statements"],
-                                        stats["last_write_at"], self._clock())
+                                        stats["last_write_at"], self._clock(),
+                                        source_units=stats["source_units"])
         except Exception:  # noqa: BLE001 — 统计缓存是尽力而为
             logger.warning("cannot write stats cache for %s", world, exc_info=True)
 

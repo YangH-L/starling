@@ -82,7 +82,7 @@ def test_engine_event_methods_forward_with_the_handle_holder(tmp_path):
     assert ids["nope"] == "missing" and re.fullmatch(r"[0-9a-f]{64}", ids[out["statement_ids"][0]])
     assert re.fullmatch(r"[0-9a-f]{64}", engine.digest())
     stats = engine.embed_pending("2026-01-01T00:00:05Z")
-    assert set(stats) == {"embedded", "failed"} and stats["embedded"] >= 1
+    assert set(stats) == {"embedded", "failed", "source_embedded", "source_failed"} and stats["embedded"] >= 1
     hits = engine.recall("bob owns auth", holder="carol", strict=True, include_volatile=True)
     assert hits and hits[0]["row"].holder_id == "carol" and "content_id" in hits[0]
     assert engine.recall("bob owns auth", holder="dave", include_volatile=True) == []

@@ -16,6 +16,7 @@
 #include <system_error>
 #include <vector>
 
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/extractor/statement_validator.hpp"
 #include "starling/memory/memory_digest.hpp"
 #include "starling/memory/memory_events.hpp"
@@ -649,6 +650,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
               return std::map<std::string, int>{
                   {"embedded", out.embedded},
                   {"failed", out.failed},
+                  {"source_embedded", out.source_embedded},
+                  {"source_failed", out.source_failed},
               };
           },
           py::arg("adapter"), py::arg("worker"), py::arg("now_iso"),
@@ -759,13 +762,17 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& interlocutor, const std::string& adapter_name,
              const std::string& source_prefix, const std::string& key,
              const std::string& text, const std::string& epoch_iso,
-             const starling::extractor::ValidationPolicy& policy) {
+             const starling::extractor::ValidationPolicy& policy,
+             const std::optional<std::vector<std::string>>& audience) {
               starling::memoryops::RememberParams base;
               base.tenant_id     = tenant_id;
               base.holder_id     = holder_id;
               base.interlocutor  = interlocutor;
               base.adapter_name  = adapter_name;
               base.source_prefix = source_prefix;
+              if (audience) {
+                  base.audience = *audience;
+              }
               // payload 与 created_at_iso8601 由 remember_event 从 key+text 与
               // epoch+seq 推出,这里不填。
               const starling::memoryops::RememberPrompts prompts{
@@ -796,7 +803,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
           py::arg("tenant_id"), py::arg("holder_id"), py::arg("interlocutor"),
           py::arg("adapter_name"), py::arg("source_prefix"), py::arg("key"),
           py::arg("text"), py::arg("epoch_iso"),
-          py::arg("policy") = starling::extractor::ValidationPolicy{});
+          py::arg("policy") = starling::extractor::ValidationPolicy{},
+          py::arg("audience") = py::none());
 
     // remember_event 的三段(修复轮 1,F1):服务端只在 begin 与 finish 持引擎锁,extract(纯 LLM)在锁外。
     // RememberEventBegun 是不透明句柄,只在三段之间传递;done 不为 None 时(committed 重入)后两段不用调。
@@ -814,19 +822,23 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& tenant_id, const std::string& holder_id,
              const std::string& interlocutor, const std::string& adapter_name,
              const std::string& source_prefix, const std::string& key,
-             const std::string& text, const std::string& epoch_iso) {
+             const std::string& text, const std::string& epoch_iso,
+             const std::optional<std::vector<std::string>>& audience) {
               starling::memoryops::RememberParams base;
               base.tenant_id     = tenant_id;
               base.holder_id     = holder_id;
               base.interlocutor  = interlocutor;
               base.adapter_name  = adapter_name;
               base.source_prefix = source_prefix;
+              if (audience) {
+                  base.audience = *audience;
+              }
               const py::gil_scoped_release release;
               return starling::memoryops::remember_event_begin(adapter, base, key, text, epoch_iso);
           },
           py::arg("adapter"), py::arg("tenant_id"), py::arg("holder_id"), py::arg("interlocutor"),
           py::arg("adapter_name"), py::arg("source_prefix"), py::arg("key"), py::arg("text"),
-          py::arg("epoch_iso"));
+          py::arg("epoch_iso"), py::arg("audience") = py::none());
 
     m.def("memory_remember_event_extract",
           // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
@@ -890,6 +902,68 @@ void bind_13_memory_ops(pybind11::module_& m) {
               }
           },
           py::arg("adapter"), py::arg("tenant"), py::arg("holder"), py::arg("key"));
+
+    m.def("memory_retain_shared_source_event",
+          // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+          [](starling::persistence::SqliteAdapter& adapter,
+             const std::string& tenant_id, const std::string& key,
+             const std::vector<std::string>& allowed_holders,
+             const std::string& turns_json, const std::string& created_at,
+             const std::string& epoch_iso, bool allow_observer_only) {
+              starling::memoryops::SharedSourceEventOutcome r;
+              {
+                  py::gil_scoped_release release;
+                  r = starling::memoryops::retain_shared_source_event(
+                      adapter, tenant_id, key, allowed_holders, turns_json,
+                      created_at, epoch_iso, allow_observer_only);
+              }
+              return py::dict("outcome"_a = r.outcome,
+                              "engram_refs"_a = r.engram_refs,
+                              "unit_content_ids"_a = r.unit_content_ids,
+                              "documents"_a = r.documents,
+                              "turns"_a = r.turns,
+                              "audience_rows"_a = r.audience_rows,
+                              "seq"_a = r.seq,
+                              "created_at"_a = r.created_at);
+          },
+          py::arg("adapter"), py::arg("tenant_id"), py::arg("key"),
+          py::arg("allowed_holders"), py::arg("turns_json"),
+          py::arg("created_at") = std::string(),
+          py::arg("epoch_iso") = std::string("2026-01-01T00:00:00Z"),
+          py::arg("allow_observer_only") = false);
+
+    m.def("memory_resolve_source_units",
+          // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+          [](starling::persistence::SqliteAdapter& adapter,
+             starling::cognizer::KnowledgeFrontier& frontier,
+             const std::string& tenant_id, const std::string& holder,
+             const std::vector<std::string>& content_ids,
+             const std::string& as_of_iso8601) {
+              std::map<std::string, std::optional<starling::memoryops::ResolvedSourceUnit>> resolved;
+              {
+                  py::gil_scoped_release release;
+                  resolved = starling::memoryops::resolve_source_units(
+                      adapter, frontier, tenant_id, holder, content_ids, as_of_iso8601);
+              }
+              py::dict out;
+              for (const auto& [cid, unit] : resolved) {
+                  if (!unit.has_value()) {
+                      out[py::str(cid)] = py::str("missing");
+                  } else {
+                      out[py::str(cid)] = py::dict(
+                          "content_id"_a = unit->content_id,
+                          "engram_ref"_a = unit->engram_ref,
+                          "clause_id"_a = unit->clause_id,
+                          "speaker"_a = unit->speaker,
+                          "text"_a = unit->text,
+                          "observed_at"_a = unit->observed_at,
+                          "provenance"_a = unit->provenance);
+                  }
+              }
+              return out;
+          },
+          py::arg("adapter"), py::arg("frontier"), py::arg("tenant_id"),
+          py::arg("holder"), py::arg("content_ids"), py::arg("as_of_iso8601"));
 
     // library 的逻辑摘要与语句的内容 id(memoryops::digest / content_ids)。规范化与
     // 哈希都在 C++,这里只转发。纯本地 SQLite 读,无网络;digest 随库大小线性变长,

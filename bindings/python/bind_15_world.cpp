@@ -85,6 +85,7 @@ py::dict record_out(const gov::WorldRecord& rec) {
                     "fork_of_snapshot"_a = rec.fork_of_snapshot,
                     "settings"_a = to_py(rec.settings_json), "labels"_a = labels,
                     "holders"_a = rec.holders, "statements"_a = rec.statements,
+                    "source_units"_a = rec.source_units,
                     "last_write_at"_a = rec.last_write_at, "stats_at"_a = rec.stats_at);
 }
 
@@ -346,11 +347,11 @@ void bind_15_world(pybind11::module_& m) {
              // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
              [](gov::RegistryDb& reg, const std::string& name, std::int64_t holders,
                 std::int64_t statements, const std::string& last_write_at,
-                const std::string& now_iso) {
+                const std::string& now_iso, std::int64_t source_units) {
                  const py::gil_scoped_release release;
-                 reg.update_stats(name, holders, statements, last_write_at, now_iso);
+                 reg.update_stats(name, holders, statements, last_write_at, now_iso, source_units);
              }, py::arg("name"), py::arg("holders"), py::arg("statements"),
-             py::arg("last_write_at"), py::arg("now_iso"))
+             py::arg("last_write_at"), py::arg("now_iso"), py::arg("source_units") = 0)
         .def("snapshots", [](const gov::RegistryDb& reg, const std::string& world) {
             std::vector<gov::SnapshotEntry> entries;
             {
@@ -467,6 +468,7 @@ void bind_15_world(pybind11::module_& m) {
               }
               return py::dict("db_bytes"_a = stats.db_bytes, "live_bytes"_a = stats.live_bytes,
                               "statements"_a = stats.statements, "engrams"_a = stats.engrams,
+                              "source_units"_a = stats.source_units,
                               "world_time"_a = stats.world_time, "holders"_a = stats.holders,
                               "last_write_at"_a = stats.last_write_at);
           }, py::arg("db_path"), py::arg("tenant"), py::kw_only(), py::arg("frozen") = false);

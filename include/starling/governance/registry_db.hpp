@@ -170,7 +170,8 @@ public:
     void set_labels(const std::string& name, const std::map<std::string, std::string>& labels);
     void update_settings(const std::string& name, const std::string& settings_json);
     void update_stats(const std::string& name, std::int64_t holders, std::int64_t statements,
-                      const std::string& last_write_at, std::string_view now_iso);
+                      const std::string& last_write_at, std::string_view now_iso,
+                      std::int64_t source_units = 0);
     // 快照条目（与 SnapshotEntry 同字段），最新在前：按登记顺序，最后 put_snapshot 的在最前
     // （与 worlds.json 时代「插到列表开头」一致；不按 created_at，同一秒的几份才不会乱序）。
     [[nodiscard]] std::vector<SnapshotEntry> snapshots(const std::string& world) const;

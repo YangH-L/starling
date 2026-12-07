@@ -13,6 +13,7 @@ the embedded facade is single-user by contract.
 """
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from datetime import datetime, timezone
@@ -54,9 +55,9 @@ class LLMNotConfigured(RuntimeError):
     make_anthropic_llm, or the dashboard provider factory)."""
 
 
-class RecallDegradedError(RuntimeError):
-    """recall(strict=True) 时查询词嵌入失败:语义召回退化成只剩词法结果,
-    调用方不能把它当成"没有相关记忆"。信息里不带端点与密钥。"""
+# 语义检索退化异常注册在 C++ 绑定层 (bind_05_retrieval.cpp)，此处统一别名以便
+# MemoryCore.recall(strict=True) 与 RetrievalPlanner::run(strict_semantic=True) 抛同一类型。
+RecallDegradedError = _core.RecallDegradedError
 
 
 def parse_now(now: "Optional[str | datetime]") -> datetime:
@@ -79,6 +80,11 @@ def parse_now(now: "Optional[str | datetime]") -> datetime:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def _utc_iso(ts: "Optional[str | datetime]") -> str:
+    """Format an optional ISO-8601 string or datetime as canonical UTC `...Z`."""
+    return parse_now(ts).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # 左脑 lane 开放的 intent（形态 S spec §2）。converse 固定走 FACT_LOOKUP。
@@ -114,6 +120,7 @@ class MemoryCore:
         self._vector_store_path = vector_store_path
         self.idx = None
         self.policy = _core.PolicyEngine(rt.adapter)
+        self.frontier = _core.KnowledgeFrontier(rt.adapter)
         # Manual commitment transitions (片6): conn-free engine over the same single
         # adapter; fulfill/withdraw are ACTIVE-guarded in C++. Held under the engine
         # lock by the dashboard caller (single writer).
@@ -336,12 +343,15 @@ class MemoryCore:
     def plan_query(self, text: str = "", *, intent: str = "FACT_LOOKUP",
                    perspective: Optional[str] = None, target: Optional[str] = None,
                    subject: Optional[str] = None, predicate: Optional[str] = None,
-                   k: int = 10, now=None):
+                   k: int = 10, now=None, querier: Optional[str] = None,
+                   include_volatile: bool = False,
+                   filter_source_by_tau: bool = False,
+                   strict_semantic: bool = False):
         """P3.a1 检索规划:一行转发 _core.RetrievalPlanner(7 步管线居 C++,
         语义路径网络期间释放 GIL)。"""
         q = _core.PlannerQuery()
         q.tenant_id = self.tenant
-        q.querier = self.agent
+        q.querier = self.agent if querier is None else querier
         q.perspective = perspective or ""
         q.intent = getattr(_core.QueryIntent, intent)
         q.text = text
@@ -353,6 +363,9 @@ class MemoryCore:
         q.k = k
         q.trace_id = str(uuid.uuid4())
         q.query_id = str(uuid.uuid4())
+        q.include_volatile = bool(include_volatile)
+        q.filter_source_by_tau = bool(filter_source_by_tau)
+        q.strict_semantic = bool(strict_semantic)
         # 左脑只对「我自己经历过什么」类 intent 开（形态 S spec §2，照搬父 spec）。
         # 他人信念、元信念、共同基础、承诺、规范是右脑的社会推理，不该被原话直接
         # 顶替。planner 本身不按 intent 门控，所以在这里挡。
@@ -444,13 +457,16 @@ class MemoryCore:
     def embed_pending(self, now: str) -> dict:
         """Run ONLY the embedding stage until the backlog is drained (no
         commitments / replay / projection / outbox, no health gating). Returns
-        {"embedded": int, "failed": int}; embedding failures are counted, not
-        raised. The loop lives in C++ `memoryops::embed_pending` (GIL released
-        during the embedder calls); this is a binding forward."""
+        {"embedded": int, "failed": int, "source_embedded": int, "source_failed": int};
+        embedding failures are counted, not raised. The loop lives in C++
+        `memoryops::embed_pending` (GIL released during the embedder calls);
+        this is a binding forward."""
         return _core.memory_embed_pending(self.rt.adapter, self.worker, now)
 
     def build_working_set(self, interlocutor, *, goal=None, token_budget: int = 2000,
-                          holder: str | None = None):
+                          recall_k: int = 5, holder: str | None = None,
+                          include_volatile: bool = False,
+                          strict_holder_scope: bool = False):
         """Assemble the prompt-ready ContextBlock (P2.e): persona /
         common_ground / relevant_memories / pending_commitments / affect under
         an approximate token budget. A `fired` commitment surfaces as a ⚠ DUE
@@ -462,9 +478,12 @@ class MemoryCore:
         """
         return _core.build_working_set(
             self.rt.adapter, self.semantic,
-            tenant_id=self.tenant, agent_id=holder or self.agent,
+            tenant_id=self.tenant,
+            agent_id=self.agent if holder is None else holder,
             interlocutor=interlocutor, goal=goal or "",
-            token_budget=token_budget)
+            token_budget=token_budget, recall_k=recall_k,
+            include_volatile=bool(include_volatile),
+            strict_holder_scope=bool(strict_holder_scope))
 
     def latest_event_location(self, theme: str) -> str:
         """sub-project A phase 6:主题 `theme` 最高 seq 的 OCCURRED 事件 location
@@ -483,7 +502,8 @@ class MemoryCore:
         return _core.memory_pending_events(self.conn, self.tenant)
 
     def remember_event(self, key: str, text: str, *, interlocutor=None,
-                       epoch: str = "2026-01-01T00:00:00Z", holder: str | None = None) -> dict:
+                       epoch: str = "2026-01-01T00:00:00Z", holder: str | None = None,
+                       audience=None) -> dict:
         """按调用方给的稳定 key 记一次写入,崩溃安全、可重放。三段状态机在 C++
         `memoryops::remember_event`,这里只做 fail-fast 与绑定转发。
 
@@ -501,21 +521,26 @@ class MemoryCore:
             self._extraction.belief_prompt,
             self._extraction.episodic_prompt,
             self._extraction.general_fact_prompt,
-            tenant_id=self.tenant, holder_id=holder or self.agent,
+            tenant_id=self.tenant,
+            holder_id=self.agent if holder is None else holder,
             interlocutor=interlocutor or "", adapter_name=self.adapter_name,
             source_prefix=self.source_prefix, key=key, text=text,
-            epoch_iso=epoch, policy=_build_policy(self._extraction))
+            epoch_iso=epoch, policy=_build_policy(self._extraction),
+            audience=None if audience is None else [str(a) for a in audience])
 
     # ── remember_event 的三段(服务端分相调用,修复轮 1 F1)。状态机全在 C++ memoryops::remember_event_begin /
     #    remember_event_extract / remember_event_finish;remember_event 依次调这三段,Memory 门面仍走上面的单体调用。 ──
 
     def remember_event_begin(self, key: str, text: str, *, holder: str | None = None,
-                             interlocutor=None, epoch: str = "2026-01-01T00:00:00Z"):
+                             interlocutor=None, epoch: str = "2026-01-01T00:00:00Z",
+                             audience=None):
         """第 1 段 + 补齐 + 写 engram(短,调用方持写锁)。返回不透明句柄;`.done` 不为 None 时已完成(committed 重入)。"""
         return _core.memory_remember_event_begin(
-            self.rt.adapter, tenant_id=self.tenant, holder_id=holder or self.agent,
+            self.rt.adapter, tenant_id=self.tenant,
+            holder_id=self.agent if holder is None else holder,
             interlocutor=interlocutor or "", adapter_name=self.adapter_name,
-            source_prefix=self.source_prefix, key=key, text=text, epoch_iso=epoch)
+            source_prefix=self.source_prefix, key=key, text=text, epoch_iso=epoch,
+            audience=None if audience is None else [str(a) for a in audience])
 
     def remember_event_extract(self, begun, llm):
         """第 2 段:纯 LLM,不碰库(调用方在锁外调)。llm 由调用方在第 1 段锁内取好传进来。"""
@@ -538,7 +563,50 @@ class MemoryCore:
         `memoryops::abandon_event`(committed 抛 EventConflict,本 holder 没有这个 key 抛
         KeyError——key 在别的 holder 名下时消息点名它们;空 holder 抛 ValueError;
         已 abandoned 幂等),这里只是绑定转发。holder 缺省是本门面的 agent(裁定 R76)。"""
-        _core.memory_abandon_event(self.rt.adapter, self.tenant, holder or self.agent, key)
+        _core.memory_abandon_event(
+            self.rt.adapter, self.tenant, self.agent if holder is None else holder, key)
+
+    def retain_source_turns(self, key: str, turns, allowed_holders, *,
+                            created_at: "Optional[str | datetime]" = None,
+                            epoch: str = "2026-01-01T00:00:00Z",
+                            allow_observer_only: bool = False) -> dict:
+        """M5 左脑原子幂等写入，状态机与统一逻辑时钟在 C++ `memoryops::retain_shared_source_event`。"""
+        turns_json = turns if isinstance(turns, str) else json.dumps(list(turns), ensure_ascii=False)
+        if created_at is None:
+            created_iso = ""
+        elif isinstance(created_at, datetime):
+            created_iso = _utc_iso(created_at)
+        else:
+            created_iso = str(created_at)
+        return _core.memory_retain_shared_source_event(
+            self.rt.adapter, self.tenant, key, [str(h) for h in allowed_holders],
+            turns_json, created_at=created_iso, epoch_iso=epoch,
+            allow_observer_only=bool(allow_observer_only))
+
+    def resolve_source_units(self, content_ids, *, holder: str | None = None, as_of=None) -> dict:
+        """按 64-hex content_id 或唯一 12-hex 前缀查 holder 可见左脑原文单元，不可见映射为 'missing'。"""
+        as_of_iso = _utc_iso(as_of)
+        return _core.memory_resolve_source_units(
+            self.rt.adapter, self.frontier, self.tenant,
+            self.agent if holder is None else holder,
+            [str(c) for c in content_ids], as_of_iso)
+
+    def nested_beliefs(self, about: str, *, holder: str | None = None, as_of=None,
+                       max_unwrap: int = 4, include_volatile: bool = False) -> list:
+        """二阶 / 多阶心智嵌套查询，转发 C++ `what_does_X_think_Y_believes`。"""
+        as_of_iso = _utc_iso(as_of)
+        return _core.what_does_X_think_Y_believes(
+            self.rt.adapter, self.agent if holder is None else holder, about,
+            self.tenant, as_of_iso, max_unwrap=int(max_unwrap),
+            include_volatile=bool(include_volatile))
+
+    def commitments(self, *, holder: str | None = None, about: str = "", as_of=None,
+                    include_volatile: bool = True) -> list:
+        """视角受限的活跃承诺查询，转发 C++ `who_committed_visible`。"""
+        as_of_iso = _utc_iso(as_of)
+        return _core.who_committed_visible(
+            self.rt.adapter, self.frontier, self.agent if holder is None else holder,
+            about, self.tenant, as_of_iso, include_volatile=bool(include_volatile))
 
     def forget(self, ids: list[str], *, now=None) -> dict:
         """逻辑删除(→forgotten):核心 `memoryops::forget`,这里只签名归一。

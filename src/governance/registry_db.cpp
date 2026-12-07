@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS worlds (
     settings_json TEXT NOT NULL DEFAULT '{}',
     holders INTEGER NOT NULL DEFAULT 0,
     statements INTEGER NOT NULL DEFAULT 0,
+    source_units INTEGER NOT NULL DEFAULT 0,
     last_write_at TEXT NOT NULL DEFAULT '',
     stats_at TEXT NOT NULL DEFAULT ''
 );
@@ -136,6 +137,16 @@ void add_snapshot_digest_column(pst::Connection& conn) {
     if (!present) { conn.exec("ALTER TABLE snapshots ADD COLUMN digest TEXT NOT NULL DEFAULT ''"); }
 }
 
+// M5：worlds 缓存列补 source_units（列已在时幂等），使已闭合世界列表不打开 SQLite 文件即可展示左脑单元数。
+void add_worlds_source_units_column(pst::Connection& conn) {
+    bool present = false;
+    {
+        pst::Stmt cols(conn.raw(), "SELECT 1 FROM pragma_table_info('worlds') WHERE name = 'source_units'");
+        present = cols.step_row();
+    }
+    if (!present) { conn.exec("ALTER TABLE worlds ADD COLUMN source_units INTEGER NOT NULL DEFAULT 0"); }
+}
+
 // 裁定 R40、R51：合并结果里每个继承来的 endpoint（provider_name 非空）对 provider 此刻的种类与地址核对
 // （require_endpoint_unchanged，spec §8.3）。表里没有这个 provider（已被删掉）同样拒绝。
 // 调用方持注册表锁、在写之前调用：抛 endpoint_changed 时什么都没写。
@@ -160,7 +171,7 @@ void require_inherited_endpoints(const WorldSettings& settings, const ProviderEn
 constexpr const char* kWorldColumns =
     "name, dir_id, tenant, db_path, snapshot_dir, label, created_at, seed, read_only, "
     "reclaimable, retention_group, fork_of_world, fork_of_snapshot, settings_json, holders, "
-    "statements, last_write_at, stats_at";
+    "statements, source_units, last_write_at, stats_at";
 
 std::string text_col(sqlite3_stmt* stmt, int col) {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
@@ -186,8 +197,9 @@ WorldRecord read_world(sqlite3_stmt* stmt) {
     rec.settings_json = text_col(stmt, 13);
     rec.holders = sqlite3_column_int64(stmt, 14);
     rec.statements = sqlite3_column_int64(stmt, 15);
-    rec.last_write_at = text_col(stmt, 16);
-    rec.stats_at = text_col(stmt, 17);
+    rec.source_units = sqlite3_column_int64(stmt, 16);
+    rec.last_write_at = text_col(stmt, 17);
+    rec.stats_at = text_col(stmt, 18);
     return rec;
 }
 
@@ -344,14 +356,14 @@ struct RegistryDb::Impl {
         pst::Stmt stmt(db(),
                        "INSERT INTO worlds (name, dir_id, tenant, db_path, snapshot_dir, label, "
                        "created_at, settings_json, seed, read_only, reclaimable, retention_group, "
-                       "fork_of_world, fork_of_snapshot, holders, statements, last_write_at, stats_at) "
-                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                       "fork_of_world, fork_of_snapshot, holders, statements, source_units, last_write_at, stats_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
         // 统计缓存（裁定 R22 M6）：spec 带着就随登记写入，stats_at 记登记时刻；没带时与表的默认值相同。
         stmt.bind(spec.name, home.filename().string(), spec.tenant, (home / "world.db").string(),
                   (home / "snapshots").string(), spec.label, spec.now_iso, settings,
                   static_cast<int>(flags.seed), static_cast<int>(flags.read_only),
                   static_cast<int>(flags.reclaimable), flags.retention_group, flags.fork_of_world,
-                  flags.fork_of_snapshot, spec.holders, spec.statements, spec.last_write_at,
+                  flags.fork_of_snapshot, spec.holders, spec.statements, spec.source_units, spec.last_write_at,
                   spec.has_stats ? spec.now_iso : std::string());
         stmt.step_done();
         insert_labels(spec.name, spec.labels);
@@ -445,6 +457,7 @@ RegistryDb RegistryDb::open(const fs::path& data_dir, const fs::path& default_db
         // 在 BEGIN IMMEDIATE 之内查列、补列：两个进程同时第一次打开旧注册表时，后到的一个等前一个提交，
         // 再查就看得见新列，不会第二次 ALTER（duplicate column → registry_corrupt）。
         add_snapshot_digest_column(*impl->conn);
+        add_worlds_source_units_column(*impl->conn);
         std::optional<std::string> version;
         {
             pst::Stmt stmt(impl->db(), "SELECT value FROM meta WHERE key = 'schema_version'");
@@ -616,11 +629,13 @@ WorldRecord RegistryDb::create_populated(
                                                  pst::ReadOnlyFreeze::Frozen);
             spec.holders = stats.holders;
             spec.statements = stats.statements;
+            spec.source_units = stats.source_units;
             spec.last_write_at = stats.last_write_at;
             spec.has_stats = true;
         } catch (const std::exception&) {
             spec.holders = 0;
             spec.statements = 0;
+            spec.source_units = 0;
             spec.last_write_at.clear();
             spec.has_stats = false;
         }
@@ -756,14 +771,14 @@ void RegistryDb::update_settings(const std::string& name, const std::string& set
 
 void RegistryDb::update_stats(const std::string& name, std::int64_t holders,
                               std::int64_t statements, const std::string& last_write_at,
-                              std::string_view now_iso) {
+                              std::string_view now_iso, std::int64_t source_units) {
     const std::scoped_lock lock(impl_->mutex);
     (void)impl_->require(name);
     pst::TransactionGuard guard(*impl_->conn);
     pst::Stmt stmt(impl_->db(),
-                   "UPDATE worlds SET holders = ?, statements = ?, last_write_at = ?, "
+                   "UPDATE worlds SET holders = ?, statements = ?, source_units = ?, last_write_at = ?, "
                    "stats_at = ? WHERE name = ?");
-    stmt.bind(holders, statements, last_write_at, now_iso, name);
+    stmt.bind(holders, statements, source_units, last_write_at, now_iso, name);
     stmt.step_done();
     guard.commit();
 }

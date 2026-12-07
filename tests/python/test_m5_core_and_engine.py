@@ -1,0 +1,563 @@
+"""M5 Task 5: Starling pybind11 bindings, _memory_core.py, DashboardEngine, and RegistryDb.source_units.
+
+Offline deterministic suite (StubEmbeddingAdapter + FakeLLMAdapter, zero network calls).
+"""
+from __future__ import annotations
+
+import dataclasses
+import re
+import sqlite3
+
+import pytest
+
+import starling
+from starling import _core
+from starling._memory_core import LLMNotConfigured
+from starling.dashboard.config import DashboardConfig
+from starling.dashboard.engine import DashboardEngine, WorldContext
+from starling.dashboard.world_manager import WorldPool
+
+_BELIEF_JSON = (
+    '[{"holder":"self","holder_perspective":"FIRST_PERSON",'
+    '"subject":"launch","predicate":"status","object":"on track",'
+    '"modality":"BELIEVES","polarity":"POS","nesting_depth":0}]'
+)
+
+_LIKE_JSON = (
+    '[{"holder":"self","holder_perspective":"FIRST_PERSON",'
+    '"subject":"carol","predicate":"prefers","object":"espresso",'
+    '"modality":"BELIEVES","polarity":"POS","nesting_depth":0}]'
+)
+
+_COMMIT_JSON = (
+    '[{"holder":"self","holder_perspective":"FIRST_PERSON",'
+    '"subject":"self","predicate":"owes","object":"deliver launch report",'
+    '"modality":"COMMITS","polarity":"POS","nesting_depth":0}]'
+)
+
+_SECRET_COMMIT_JSON = (
+    '[{"holder":"self","holder_perspective":"FIRST_PERSON",'
+    '"subject":"self","predicate":"owes","object":"secret 100% plan",'
+    '"modality":"COMMITS","polarity":"POS","nesting_depth":0}]'
+)
+
+
+def _ctx(tmp_path, *, name="w1", source_lane=None, settings_extra=None, read_only=False) -> WorldContext:
+    settings_in = {"source_lane": source_lane or {"enabled": False}}
+    if settings_extra:
+        settings_in.update(settings_extra)
+    return WorldContext(
+        name=name,
+        dir_id=name,
+        db_path=str(tmp_path / f"{name}.db"),
+        tenant=name,
+        agent="self",
+        settings=_core.world_effective_settings(settings_in),
+        ingest_spool_dir=str(tmp_path / "spool" / name),
+        is_default=False,
+        read_only=read_only,
+    )
+
+
+def test_engine_shared_source_without_extraction(tmp_path, monkeypatch):
+    lane = {
+        "enabled": True,
+        "tau_source": 0.4,
+        "model": "stub",
+        "dim": 8,
+        "k_source": 10,
+        "chunk_byte_budget": 16000,
+    }
+    eng = DashboardEngine(
+        _ctx(tmp_path, name="w-src", source_lane=lane, settings_extra={"extraction": None}),
+        {},
+    )
+    try:
+        assert eng.llm is None
+        assert eng.source_lane_status() == {
+            "configured": True,
+            "active": True,
+            "inactive_reason": "",
+        }
+        commits = []
+        eng.on_commit = lambda: commits.append(1)
+
+        with pytest.raises(LLMNotConfigured):
+            eng.remember_event("k-llm", "alice: owns auth", holder="alice", interlocutor="bob")
+        assert eng.next_seq() == 0
+
+        turns = [
+            {
+                "speaker": "alice",
+                "text": "The deployment key rotates at midnight tonight.",
+                "session_id": "s1",
+                "turn_index": 0,
+                "audience": ["alice", "bob"],
+                "observed_at": "2026-06-01T00:00:01Z",
+            },
+            {
+                "speaker": "carol",
+                "text": "Secret vault passphrase is tangerine.",
+                "session_id": "s1",
+                "turn_index": 1,
+                "audience": ["bob", "carol"],
+                "observed_at": "",
+            },
+        ]
+        r1 = eng.retain_source_turns("src-evt-1", turns, ["alice", "bob", "carol"])
+        assert r1["outcome"] == "accepted"
+        assert len(r1["engram_refs"]) == 2
+        assert len(r1["unit_content_ids"]) == 2
+        assert all(re.fullmatch(r"[0-9a-f]{64}", cid) for cid in r1["unit_content_ids"])
+        assert r1["turns"] == 2
+        assert len(commits) == 1
+
+        # Exact replay -> idempotent, zero duplicate commit notification.
+        r2 = eng.retain_source_turns("src-evt-1", turns, ["alice", "bob", "carol"])
+        assert r2["outcome"] == "idempotent"
+        assert r2["unit_content_ids"] == r1["unit_content_ids"]
+        assert len(commits) == 1
+
+        # Same key, altered payload -> EventConflict.
+        with pytest.raises(_core.EventConflict):
+            eng.retain_source_turns(
+                "src-evt-1",
+                [{**turns[0], "text": "Tampered text"}],
+                ["alice", "bob"],
+            )
+
+        # v4 allow_observer_only support.
+        obs_turns = [
+            {
+                "speaker": "moderator",
+                "text": "System notice only for Alice.",
+                "session_id": "s2",
+                "turn_index": 0,
+                "audience": ["alice"],
+                "observed_at": "",
+            }
+        ]
+        with pytest.raises(ValueError, match="allowed_holders"):
+            eng.retain_source_turns("obs-scope", turns, ["alice"], allow_observer_only=False)
+        with pytest.raises(RuntimeError, match="speaker must be listed in audience"):
+            eng.retain_source_turns("obs-bad", obs_turns, ["alice"], allow_observer_only=False)
+        obs_ok = eng.retain_source_turns("obs-ok", obs_turns, ["alice"], allow_observer_only=True)
+        assert obs_ok["outcome"] == "accepted"
+        assert len(commits) == 2
+
+        # embed_pending runs without extraction LLM, returns source counts, and notifies on source_embedded > 0.
+        stats = eng.embed_pending("2026-06-01T00:01:00Z")
+        assert stats["embedded"] == 0 and stats["failed"] == 0
+        assert stats["source_embedded"] == 3 and stats["source_failed"] == 0
+        assert len(commits) == 3
+
+        # tick also runs cleanly without extraction LLM when source_lane is active.
+        tick_stats = eng.tick("2026-06-01T00:01:30Z")
+        assert isinstance(tick_stats, dict) and "embedded" in tick_stats
+
+        cid_pub, cid_priv = r1["unit_content_ids"][0], r1["unit_content_ids"][1]
+        cid_obs = obs_ok["unit_content_ids"][0]
+
+        res_alice = eng.resolve_source_units(
+            [cid_pub, cid_pub[:12], cid_priv],
+            holder="alice",
+            as_of="2026-06-02T00:00:00Z",
+        )
+        assert res_alice["units"][cid_pub]["text"] == "The deployment key rotates at midnight tonight."
+        assert res_alice["units"][cid_pub[:12]]["content_id"] == cid_pub
+        assert res_alice["units"][cid_priv] == "missing"
+
+        res_bob = eng.resolve_source_units(
+            [cid_priv],
+            holder="bob",
+            as_of="2026-06-02T00:00:00Z",
+        )
+        assert res_bob["units"][cid_priv]["text"] == "Secret vault passphrase is tangerine."
+        assert res_bob["units"][cid_priv]["provenance"] == "ingest_clock"
+
+        # plan_query threads explicit querier=holder (not self.agent) and includes content_id on source_results.
+        pq_alice = eng.plan_query(
+            "The deployment key rotates at midnight tonight.",
+            holder="alice",
+            intent="FACT_LOOKUP",
+            as_of="2026-06-02T00:00:00Z",
+        )
+        alice_cids = {item["content_id"] for item in pq_alice["source_results"]}
+        assert cid_pub in alice_cids
+        assert cid_priv not in alice_cids
+
+        pq_alice_secret = eng.plan_query(
+            "Secret vault passphrase is tangerine.",
+            holder="alice",
+            intent="FACT_LOOKUP",
+            as_of="2026-06-02T00:00:00Z",
+        )
+        assert cid_priv not in {item["content_id"] for item in pq_alice_secret["source_results"]}
+
+        pq_bob = eng.plan_query(
+            "Secret vault passphrase is tangerine.",
+            holder="bob",
+            intent="FACT_LOOKUP",
+            as_of="2026-06-02T00:00:00Z",
+        )
+        assert cid_priv in {item["content_id"] for item in pq_bob["source_results"]}
+
+        # Ambiguous 12-hex prefix check: force cid_obs to share cid_pub[:12].
+        with sqlite3.connect(eng._db_path) as conn:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute(
+                "UPDATE source_unit_meta SET content_id = ? WHERE content_id = ?",
+                (cid_pub[:12] + ("0" * 52), cid_obs),
+            )
+        with pytest.raises(ValueError, match="ambiguous_source_prefix"):
+            eng.resolve_source_units([cid_pub[:12]], holder="alice", as_of="2026-06-02T00:00:00Z")
+
+        # RecallDegradedError is unified across C++ _core and Python starling.
+        assert starling.RecallDegradedError is _core.RecallDegradedError
+        assert issubclass(_core.RecallDegradedError, RuntimeError)
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        eng._core.set_embedder(
+            starling.make_openai_embedder(
+                model="stub",
+                dim=8,
+                timeout_ms=10,
+                base_url="unsupported-starling-test://invalid",
+            )
+        )
+        with pytest.raises(starling.RecallDegradedError):
+            eng.plan_query("anything", holder="alice", strict=True, as_of="2026-06-02T00:00:00Z")
+        non_strict = eng.plan_query(
+            "anything", holder="alice", strict=False, as_of="2026-06-02T00:00:00Z"
+        )
+        assert non_strict["source_results"] == []
+    finally:
+        eng.close()
+
+
+def test_plan_query_filter_source_by_tau_and_statement_ids(tmp_path):
+    # High tau_source (0.9999) verifies filter_source_by_tau drops sub-threshold hits.
+    lane = {
+        "enabled": True,
+        "tau_source": 0.9999,
+        "model": "stub",
+        "dim": 8,
+        "k_source": 10,
+        "chunk_byte_budget": 16000,
+    }
+    eng = DashboardEngine(_ctx(tmp_path, name="w-tau", source_lane=lane), {})
+    fake = _core.FakeLLMAdapter()
+    fake.set_default_response(_BELIEF_JSON, True, "")
+    eng.llm = fake
+    try:
+        eng.retain_source_turns(
+            "tau-1",
+            [{
+                "speaker": "alice",
+                "text": "Quarterly budget review happens Thursday.",
+                "session_id": "s1",
+                "turn_index": 0,
+                "audience": ["alice"],
+                "observed_at": "2026-06-01T00:00:01Z",
+            }],
+            ["alice"],
+        )
+        eng.remember_event("stmt-1", "launch status on track", holder="alice", interlocutor="bob")
+        eng.embed_pending("2026-06-01T00:01:00Z")
+
+        # Unrelated query -> similarity < 0.9999 -> filtered out when filter_source_by_tau=True.
+        filtered = eng.plan_query(
+            "completely unrelated topic",
+            holder="alice",
+            as_of="2026-06-02T00:00:00Z",
+            filter_source_by_tau=True,
+        )
+        assert filtered["source_results"] == []
+
+        unfiltered = eng.plan_query(
+            "completely unrelated topic",
+            holder="alice",
+            as_of="2026-06-02T00:00:00Z",
+            filter_source_by_tau=False,
+        )
+        assert len(unfiltered["source_results"]) == 1
+
+        # Statement entries include statement_id and 64-hex content_id.
+        st_res = eng.plan_query(
+            "launch status on track",
+            holder="alice",
+            as_of="2026-06-02T00:00:00Z",
+            include_volatile=True,
+        )
+        assert st_res["results"]
+        hit = st_res["results"][0]
+        assert hit["kind"] == "statement"
+        assert hit["statement_id"]
+        assert re.fullmatch(r"[0-9a-f]{64}", hit["content_id"])
+    finally:
+        eng.close()
+
+
+def test_engine_working_set_nested_beliefs_and_commitments(tmp_path):
+    eng = DashboardEngine(_ctx(tmp_path, name="w-social"), {})
+    fake = _core.FakeLLMAdapter()
+    eng.llm = fake
+    try:
+        # Absent kind='self' cognizer MUST NOT receive second-order beliefs.
+        with sqlite3.connect(eng._db_path) as conn:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute(
+                "INSERT INTO cognizers(id,tenant_id,kind,canonical_name,"
+                "canonical_name_normalized,external_id,created_at,last_seen_at) "
+                "VALUES('dave','w-social','self','Dave','dave','','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')"
+            )
+
+        # 3-party public vs 2-party private utterances -> nested_beliefs with include_volatile=True.
+        fake.set_default_response(_BELIEF_JSON, True, "")
+        r_pub = eng.remember_event(
+            "k-pub",
+            "alice: launch status is on track",
+            holder="alice",
+            interlocutor="bob",
+            audience=["alice", "bob", "carol"],
+        )
+        r_priv = eng.remember_event(
+            "k-priv",
+            "alice: launch status is secret",
+            holder="alice",
+            interlocutor="bob",
+            audience=["alice", "bob"],
+        )
+        assert r_pub["outcome"] == "accepted" and r_priv["outcome"] == "accepted"
+
+        nb_carol = eng.nested_beliefs(
+            "alice", holder="carol", as_of="2026-06-02T00:00:00Z", include_volatile=True
+        )
+        assert len(nb_carol) == 1
+        assert nb_carol[0]["outer"]["holder_id"] == "carol"
+        assert nb_carol[0]["outer"]["subject_id"] == "alice"
+        assert nb_carol[0]["inner"]["id"] == r_pub["statement_ids"][0]
+        assert len(nb_carol[0]["chain"]) >= 1
+        assert re.fullmatch(r"[0-9a-f]{64}", nb_carol[0]["content_id"])
+
+        nb_bob = eng.nested_beliefs(
+            "alice", holder="bob", as_of="2026-06-02T00:00:00Z", include_volatile=True
+        )
+        assert len(nb_bob) == 2
+
+        nb_dave = eng.nested_beliefs(
+            "alice", holder="dave", as_of="2026-06-02T00:00:00Z", include_volatile=True
+        )
+        assert nb_dave == []
+        assert (
+            eng.nested_beliefs(
+                "alice", holder="carol", as_of="2026-06-02T00:00:00Z", include_volatile=False
+            )
+            == []
+        )
+
+        # Working set: strict_holder_scope=True + include_volatile=True + ## About <interlocutor>, zero leak from dave.
+        fake.set_default_response(_LIKE_JSON, True, "")
+        eng.remember_event(
+            "k-bob-like",
+            "carol prefers espresso",
+            holder="bob",
+            interlocutor="carol",
+            audience=["bob", "carol"],
+        )
+        fake.set_default_response(_SECRET_COMMIT_JSON, True, "")
+        eng.remember_event(
+            "k-dave-secret",
+            "dave owes secret 100% plan",
+            holder="dave",
+            interlocutor="eve",
+            audience=["dave", "eve"],
+        )
+        eng.embed_pending("2026-06-01T00:05:00Z")
+
+        ws = eng.working_set(
+            "carol",
+            holder="bob",
+            goal="espresso",
+            include_volatile=True,
+            strict_holder_scope=True,
+        )
+        assert "## About carol" in ws["render"]
+        persona_blocks = [b for b in ws["blocks"] if b["label"] == "persona"]
+        assert persona_blocks and persona_blocks[0]["title"] == "## About carol"
+        assert "espresso" in ws["render"]
+        assert "secret 100% plan" not in ws["render"]
+
+        # Verify _core.WorkingSetParams + _core.build_working_set directly.
+        wsp = _core.WorkingSetParams()
+        wsp.tenant_id = "w-social"
+        wsp.agent_id = "bob"
+        wsp.interlocutor = "carol"
+        wsp.goal = "espresso"
+        wsp.include_volatile = True
+        wsp.strict_holder_scope = True
+        cb = _core.build_working_set(eng._rt.adapter, eng._core.semantic, wsp)
+        assert any(b.label == "persona" and b.title == "## About carol" for b in cb.blocks)
+
+        # Commitments via who_committed_visible: perspective isolation + LIKE escaping + include_volatile.
+        # Use a dedicated engine so online replay (kOnlineTrigger=3, +2 per remember_event)
+        # has not yet promoted the fresh volatile commitment before checking include_volatile=False.
+        eng_cm = DashboardEngine(_ctx(tmp_path, name="w-commit"), {})
+        fake_cm = _core.FakeLLMAdapter()
+        eng_cm.llm = fake_cm
+        try:
+            fake_cm.set_default_response(_COMMIT_JSON, True, "")
+            c_pub = eng_cm.remember_event(
+                "k-cm-alice",
+                "alice owes deliver launch report",
+                holder="alice",
+                interlocutor="bob",
+                audience=["alice", "bob"],
+            )
+            _core.CommitmentEngine(eng_cm._rt.adapter).create_from_statement(
+                c_pub["statement_ids"][0], "w-commit", "2026-06-02T00:00:00Z", "2026-06-01T00:00:00Z"
+            )
+
+            alice_cm = eng_cm.commitments(holder="alice", about="deliver", as_of="2026-06-01T12:00:00Z")
+            assert len(alice_cm) == 1
+            assert alice_cm[0]["stmt"]["consolidation_state"] == "volatile"
+            assert alice_cm[0]["stmt"]["object_value"] == "deliver launch report"
+            assert alice_cm[0]["state"] == "ACTIVE"
+            assert re.fullmatch(r"[0-9a-f]{64}", alice_cm[0]["content_id"])
+            assert (
+                eng_cm.commitments(
+                    holder="alice", about="deliver", as_of="2026-06-01T12:00:00Z", include_volatile=False
+                )
+                == []
+            )
+
+            bob_cm = eng_cm.commitments(holder="bob", about="deliver", as_of="2026-06-01T12:00:00Z")
+            assert len(bob_cm) == 1
+
+            carol_cm = eng_cm.commitments(holder="carol", about="", as_of="2026-06-01T12:00:00Z")
+            assert carol_cm == []
+
+            # LIKE wildcard '%' must be escaped so literal '%' doesn't match 'deliver launch report'.
+            assert eng_cm.commitments(holder="alice", about="%", as_of="2026-06-01T12:00:00Z") == []
+
+            # Private commitment containing literal '100%' visible only to dave/eve, never alice.
+            fake_cm.set_default_response(_SECRET_COMMIT_JSON, True, "")
+            c_dave = eng_cm.remember_event(
+                "k-cm-dave",
+                "dave owes secret 100% plan",
+                holder="dave",
+                interlocutor="eve",
+                audience=["dave", "eve"],
+            )
+            _core.CommitmentEngine(eng_cm._rt.adapter).create_from_statement(
+                c_dave["statement_ids"][0], "w-commit", "2026-06-02T00:00:00Z", "2026-06-01T00:00:00Z"
+            )
+            assert len(eng_cm.commitments(holder="dave", about="100%", as_of="2026-06-01T12:00:00Z")) == 1
+            assert eng_cm.commitments(holder="alice", about="100%", as_of="2026-06-01T12:00:00Z") == []
+        finally:
+            eng_cm.close()
+    finally:
+        eng.close()
+
+
+def test_registry_source_units_persisted_for_open_and_closed_worlds(tmp_path, monkeypatch):
+    cfg = DashboardConfig(
+        db_path=str(tmp_path / "dashboard.db"),
+        token="",
+        tick_interval_s=0.0,
+        source_lane_enabled=True,
+        source_lane_tau_source=0.4,
+        source_lane_model="stub",
+        source_lane_dim=8,
+        ingest_spool_path=str(tmp_path / "spool"),
+    )
+    reg = _core.WorldRegistry.open(str(tmp_path), cfg.db_path, cfg.tenant)
+    pool = WorldPool(reg, cfg, clock=lambda: "2026-06-01T00:00:00Z")
+    pool.sync_default_settings()
+    try:
+        pool.create_world("w-src", "")
+        with pool.lease("w-src") as eng:
+            eng.retain_source_turns(
+                "evt-1",
+                [
+                    {
+                        "speaker": "alice",
+                        "text": "Turn one",
+                        "session_id": "s1",
+                        "turn_index": 0,
+                        "audience": ["alice", "bob"],
+                        "observed_at": "2026-06-01T00:00:01Z",
+                    },
+                    {
+                        "speaker": "bob",
+                        "text": "Turn two",
+                        "session_id": "s1",
+                        "turn_index": 1,
+                        "audience": ["alice", "bob"],
+                        "observed_at": "2026-06-01T00:00:02Z",
+                    },
+                ],
+                ["alice", "bob"],
+            )
+            eng = None
+        assert pool.live_stats("w-src")["source_units"] == 2
+        assert reg.get("w-src")["source_units"] == 0  # not flushed until close/refresh
+
+        pool.close_world("w-src")
+        assert pool.live_stats("w-src") is None
+        assert reg.get("w-src")["source_units"] == 2
+
+        # list_worlds on closed world uses RegistryDb cache without opening closed DB files.
+        opened = []
+        real_world_stats = _core.world_stats
+
+        def spy_stats(db_path, tenant, *, frozen=False):
+            opened.append(tenant)
+            return real_world_stats(db_path, tenant, frozen=frozen)
+
+        monkeypatch.setattr(_core, "world_stats", spy_stats)
+        listed = {w["name"]: w for w in pool.list_worlds()["worlds"]}
+        assert opened == []
+        assert listed["w-src"]["source_units"] == 2
+
+        monkeypatch.setattr(_core, "world_stats", real_world_stats)
+        forked = pool.fork_world("w-src", "w-fork")
+        assert forked["world"]["source_units"] == 2
+        assert reg.get("w-fork")["source_units"] == 2
+    finally:
+        pool.close_all()
+
+
+def test_read_only_engine_guards(tmp_path):
+    lane = {
+        "enabled": True,
+        "tau_source": 0.4,
+        "model": "stub",
+        "dim": 8,
+        "k_source": 10,
+        "chunk_byte_budget": 16000,
+    }
+    DashboardEngine(_ctx(tmp_path, name="w-ro", source_lane=lane), {}).close()
+    eng = DashboardEngine(_ctx(tmp_path, name="w-ro", source_lane=lane, read_only=True), {})
+    try:
+        with pytest.raises(_core.WorldStoreError) as err:
+            eng.retain_source_turns(
+                "k1",
+                [{
+                    "speaker": "alice",
+                    "text": "hello",
+                    "session_id": "s1",
+                    "turn_index": 0,
+                    "audience": ["alice"],
+                    "observed_at": "",
+                }],
+                ["alice"],
+            )
+        assert _core.world_store_error_code(err.value) == "world_read_only"
+
+        assert eng.resolve_source_units(["a" * 64], holder="alice")["units"] == {"a" * 64: "missing"}
+        assert eng.plan_query("hello", holder="alice")["source_results"] == []
+        assert "render" in eng.working_set("bob", holder="alice")
+        assert eng.nested_beliefs("bob", holder="alice") == []
+        assert eng.commitments(holder="alice") == []
+    finally:
+        eng.close()

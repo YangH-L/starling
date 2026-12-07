@@ -178,10 +178,12 @@ class PendingEvent:
 
 @dataclass
 class EmbedStats:
-    """Counts from `Memory.embed_pending`: statements embedded / statements whose
-    embedding failed (a later call retries failed rows, up to the retry cap)."""
+    """Counts from `Memory.embed_pending`: statements and source units embedded /
+    whose embedding failed (a later call retries failed rows, up to the retry cap)."""
     embedded: int = 0
     failed: int = 0
+    source_embedded: int = 0
+    source_failed: int = 0
 
 
 class MemoryClosed(RuntimeError):
@@ -324,6 +326,7 @@ class Memory:
                          "label": e.label.name, "kind": "statement"}
                         for e in r.entries],
             "source_entries": [{"kind": "source",
+                                "content_id": s.content_id,
                                 "engram_ref": s.engram_ref,
                                 "clause_id": s.clause_id,
                                 "speaker": s.speaker,
@@ -439,7 +442,8 @@ class Memory:
 
     @_guarded
     def remember_event(self, key: str, text: str, *, interlocutor: str,
-                       epoch: str = "2026-01-01T00:00:00Z") -> RememberResult:
+                       epoch: str = "2026-01-01T00:00:00Z",
+                       audience=None) -> RememberResult:
         """Remember `text` once under the caller's stable `key`, idempotently.
 
         A retry with the same key and the same text never extracts twice and
@@ -466,7 +470,7 @@ class Memory:
         when this facade's holder is empty, before anything is written.
         """
         return RememberResult(**self._core.remember_event(
-            key, text, interlocutor=interlocutor, epoch=epoch))
+            key, text, interlocutor=interlocutor, epoch=epoch, audience=audience))
 
     @_guarded
     def abandon_event(self, key: str) -> None:

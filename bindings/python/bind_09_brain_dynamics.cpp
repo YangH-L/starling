@@ -169,7 +169,19 @@ void bind_09_brain_dynamics(pybind11::module_& m) {
     py::class_<starling::hippocampus::WorkingBlock>(m, "WorkingBlock")
         .def_readonly("label",          &starling::hippocampus::WorkingBlock::label)
         .def_readonly("content",        &starling::hippocampus::WorkingBlock::content)
-        .def_readonly("token_estimate", &starling::hippocampus::WorkingBlock::token_estimate);
+        .def_readonly("token_estimate", &starling::hippocampus::WorkingBlock::token_estimate)
+        .def_readonly("title",          &starling::hippocampus::WorkingBlock::title);
+
+    py::class_<starling::hippocampus::WorkingSetParams>(m, "WorkingSetParams")
+        .def(py::init<>())
+        .def_readwrite("tenant_id",           &starling::hippocampus::WorkingSetParams::tenant_id)
+        .def_readwrite("agent_id",            &starling::hippocampus::WorkingSetParams::agent_id)
+        .def_readwrite("interlocutor",        &starling::hippocampus::WorkingSetParams::interlocutor)
+        .def_readwrite("goal",                &starling::hippocampus::WorkingSetParams::goal)
+        .def_readwrite("token_budget",        &starling::hippocampus::WorkingSetParams::token_budget)
+        .def_readwrite("recall_k",            &starling::hippocampus::WorkingSetParams::recall_k)
+        .def_readwrite("include_volatile",    &starling::hippocampus::WorkingSetParams::include_volatile)
+        .def_readwrite("strict_holder_scope", &starling::hippocampus::WorkingSetParams::strict_holder_scope);
 
     py::class_<starling::hippocampus::ContextBlock>(m, "ContextBlock")
         .def_readonly("blocks",    &starling::hippocampus::ContextBlock::blocks)
@@ -183,22 +195,37 @@ void bind_09_brain_dynamics(pybind11::module_& m) {
     m.def("build_working_set",
           [](starling::persistence::SqliteAdapter& adapter,
              starling::retrieval::SemanticRetriever& retriever,
+             const starling::hippocampus::WorkingSetParams& params) {
+              return starling::hippocampus::build_working_set(adapter, retriever, params);
+          },
+          py::arg("adapter"), py::arg("retriever"), py::arg("params"),
+          py::call_guard<py::gil_scoped_release>());
+
+    m.def("build_working_set",
+          [](starling::persistence::SqliteAdapter& adapter,
+             starling::retrieval::SemanticRetriever& retriever,
              const std::string& tenant_id, const std::string& agent_id,
              const std::string& interlocutor, const std::string& goal,
-             int token_budget, int recall_k) {
+             int token_budget, int recall_k,
+             bool include_volatile, bool strict_holder_scope) {
               starling::hippocampus::WorkingSetParams p;
-              p.tenant_id    = tenant_id;
-              p.agent_id     = agent_id;
-              p.interlocutor = interlocutor;
-              p.goal         = goal;
-              p.token_budget = token_budget;
-              p.recall_k     = recall_k;
+              p.tenant_id           = tenant_id;
+              p.agent_id            = agent_id;
+              p.interlocutor        = interlocutor;
+              p.goal                = goal;
+              p.token_budget        = token_budget;
+              p.recall_k            = recall_k;
+              p.include_volatile    = include_volatile;
+              p.strict_holder_scope = strict_holder_scope;
               return starling::hippocampus::build_working_set(adapter, retriever, p);
           },
           py::arg("adapter"), py::arg("retriever"),
           py::arg("tenant_id"), py::arg("agent_id"), py::arg("interlocutor"),
           py::arg("goal") = std::string(),
-          py::arg("token_budget") = 2000, py::arg("recall_k") = 5);
+          py::arg("token_budget") = 2000, py::arg("recall_k") = 5,
+          py::arg("include_volatile") = false,
+          py::arg("strict_holder_scope") = false,
+          py::call_guard<py::gil_scoped_release>());
 
     // ── P3.a3: reconsolidate.requested 显式触发(再巩固触发器 #4) ──
     // audit/用户编辑场景的入口:发一条 reconsolidate.requested 事件,
