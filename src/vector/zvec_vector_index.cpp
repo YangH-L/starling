@@ -159,8 +159,31 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
             throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::insert zvec_vectors step");
     }
 
+    // Pre-v1 stores used bare stmt_id as the global PK. Remove that alias before
+    // the tenant-scoped upsert so rolling re-embedding cannot return duplicates,
+    // and any cleanup failure aborts before mutating the v1 key or SQLite.
+    // A full rebuild is still required to recover historical cross-tenant
+    // collisions because the old key could only retain one tenant's vector.
+    const std::string encoded_pk = detail::encode_zvec_primary_key(tenant_id, stmt_id);
+    if (std::string_view(encoded_pk) != stmt_id) {
+        std::vector<std::string> legacy_pks{std::string(stmt_id)};
+        auto cleanup = coll_->Delete(legacy_pks);
+        if (!cleanup.has_value())
+            throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " +
+                                     cleanup.error().message());
+        const auto& cleanup_statuses = cleanup.value();
+        if (cleanup_statuses.size() != legacy_pks.size() ||
+            (!cleanup_statuses[0].ok() &&
+             cleanup_statuses[0].code() != zvec::StatusCode::NOT_FOUND)) {
+            const std::string err_detail = cleanup_statuses.empty()
+                ? "empty write results"
+                : cleanup_statuses[0].message();
+            throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " + err_detail);
+        }
+    }
+
     zvec::Doc doc;
-    doc.set_pk(detail::encode_zvec_primary_key(tenant_id, stmt_id));
+    doc.set_pk(encoded_pk);
     doc.set<std::string>("tenant_id", std::string(tenant_id));
     doc.set<std::vector<float>>(kVecField, vec);
     std::vector<zvec::Doc> docs{std::move(doc)};
@@ -169,29 +192,10 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
         throw std::runtime_error("ZvecVectorIndex::insert: " + r.error().message());
     const auto& upsert_statuses = r.value();
     if (upsert_statuses.size() != docs.size() || !upsert_statuses[0].ok()) {
-        const std::string detail = upsert_statuses.empty()
+        const std::string err_detail = upsert_statuses.empty()
             ? "empty write results"
             : upsert_statuses[0].message();
-        throw std::runtime_error("ZvecVectorIndex::insert: " + detail);
-    }
-
-    // Pre-v1 stores used bare stmt_id as the global PK. Remove that alias after
-    // the tenant-scoped upsert so rolling re-embedding cannot return duplicates.
-    // A full rebuild is still required to recover historical cross-tenant
-    // collisions because the old key could only retain one tenant's vector.
-    std::vector<std::string> legacy_pks{std::string(stmt_id)};
-    auto cleanup = coll_->Delete(legacy_pks);
-    if (!cleanup.has_value())
-        throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " +
-                                 cleanup.error().message());
-    const auto& cleanup_statuses = cleanup.value();
-    if (cleanup_statuses.size() != legacy_pks.size() ||
-        (!cleanup_statuses[0].ok() &&
-         cleanup_statuses[0].code() != zvec::StatusCode::NOT_FOUND)) {
-        const std::string detail = cleanup_statuses.empty()
-            ? "empty write results"
-            : cleanup_statuses[0].message();
-        throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " + detail);
+        throw std::runtime_error("ZvecVectorIndex::insert: " + err_detail);
     }
 
     if (tx_guard.has_value()) {
@@ -443,9 +447,14 @@ std::size_t ZvecVectorIndex::clear_tenant_external(
         q.target_.set_vector(q_bytes);
         q.filter_ = filter;
         auto r = coll_->Query(q);
-        if (!r.has_value())
+        if (!r.has_value()) {
+            if (failed_out != nullptr) {
+                *failed_out += failed_keys.size() + 1U;
+                return removed;
+            }
             throw std::runtime_error("ZvecVectorIndex::clear_tenant_external: " +
                                      r.error().message());
+        }
         const auto& docs = r.value();
         if (docs.empty()) break;
 
@@ -471,9 +480,14 @@ std::size_t ZvecVectorIndex::clear_tenant_external(
             break;
         }
         auto del = coll_->Delete(pks);
-        if (!del.has_value())
+        if (!del.has_value()) {
+            if (failed_out != nullptr) {
+                *failed_out += failed_keys.size() + pks.size();
+                return removed;
+            }
             throw std::runtime_error("ZvecVectorIndex::clear_tenant_external delete: " +
                                      del.error().message());
+        }
         const auto& statuses = del.value();
         for (std::size_t i = 0; i < pks.size(); ++i) {
             if (i < statuses.size()) {

@@ -15,9 +15,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
-#include <iomanip>
-#include <sstream>
 #include <unordered_map>
 #include <vector>
 
@@ -30,13 +29,21 @@ using starling::persistence::detail::column_text_exact;
 constexpr std::string_view kBackfillContentIdMark = "backfill_source_content_ids_v1";
 
 std::string now_iso8601_utc() {
-    using namespace std::chrono;
-    const auto t = system_clock::to_time_t(system_clock::now());
+    const auto now = std::chrono::system_clock::now();
+    auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
+    if (secs > now) {
+        secs -= std::chrono::seconds{1};
+    }
+    const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(now - secs).count();
+    const std::time_t t = std::chrono::system_clock::to_time_t(secs);
     std::tm tm{};
     gmtime_r(&t, &tm);
-    std::ostringstream oss;
-    oss << std::put_time(&tm, "%Y-%m-%dT%H:%M:%SZ");
-    return oss.str();
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ",
+                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                  tm.tm_hour, tm.tm_min, tm.tm_sec,
+                  static_cast<long long>(nanos));
+    return std::string(buf);
 }
 
 void exec_or_throw(sqlite3* db, const char* sql) {

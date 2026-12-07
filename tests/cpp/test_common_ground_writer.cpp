@@ -462,3 +462,56 @@ TEST(CommonGroundWriter, LegacyGroundedBackfillsDay2AckEvenWhenLaterDay4AckExist
     ASSERT_EQ(d3_after.size(), 1u);
     EXPECT_EQ(d3_after[0].status, "grounded");
 }
+
+TEST(CommonGroundWriter, LegacyGroundedAfterEarlierRepairPromotesBeforeAndAfterReaffirmation) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+    CommonGroundWriter writer(*adapter);
+    ASSERT_EQ(sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "salience,affect_json,activation,last_accessed,provenance,perceived_by_json,audience_authoritative,"
+        "created_at,updated_at) VALUES"
+        "('stmt-leg-rep','default','alice','first_person','cognizer','bob','knows','str','x','h-stmt-leg-rep',"
+        "'v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input',"
+        "'[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z')",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    // Day-1 assert, day-1.5 repair act, legacy day-2 grounded_at (no day-2 ack act), day-4 ack act.
+    ASSERT_EQ(sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO common_ground("
+        "id,tenant_id,statement_id,status,parties_json,grounded_at,last_confirmed_at,created_at,updated_at) VALUES"
+        "('cg-leg-rep','default','stmt-leg-rep','grounded','[\"alice\",\"bob\"]',"
+        "'2026-06-02T00:00:00Z','2026-06-04T00:00:00Z','2026-06-01T00:00:00Z','2026-06-04T00:00:00Z');"
+        "INSERT INTO grounding_acts("
+        "id,tenant_id,common_ground_id,statement_id,act,actor_cognizer_id,occurred_at) VALUES"
+        "('ga-rep-d1','default','cg-leg-rep','stmt-leg-rep','assert','','2026-06-01T00:00:00Z'),"
+        "('ga-rep-d15','default','cg-leg-rep','stmt-leg-rep','repair','bob','2026-06-01T12:00:00Z'),"
+        "('ga-rep-d4','default','cg-leg-rep','stmt-leg-rep','acknowledge','bob','2026-06-04T00:00:00Z');",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    // Day-1.75 (after repair, before legacy grounded_at) remains suspected_diverge.
+    const auto d175_before = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-01T18:00:00Z");
+    ASSERT_EQ(d175_before.size(), 1u);
+    EXPECT_EQ(d175_before[0].status, "suspected_diverge");
+
+    // Day-3 (after legacy grounded_at, BEFORE day-5 reaffirmation) promotes to grounded!
+    const auto d3_before = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-03T00:00:00Z");
+    ASSERT_EQ(d3_before.size(), 1u);
+    EXPECT_EQ(d3_before[0].status, "grounded");
+
+    // Day-5 reaffirmation backfills day-2 ack act and preserves day-3 grounded + day-1.75 suspected_diverge.
+    writer.acknowledge(conn, "cg-leg-rep", "bob", "2026-06-05T00:00:00Z");
+    EXPECT_EQ(icol(conn.raw(),
+        "SELECT COUNT(*) FROM grounding_acts WHERE common_ground_id='cg-leg-rep' AND act='acknowledge'"), 3);
+
+    const auto d175_after = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-01T18:00:00Z");
+    ASSERT_EQ(d175_after.size(), 1u);
+    EXPECT_EQ(d175_after[0].status, "suspected_diverge");
+
+    const auto d3_after = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-03T00:00:00Z");
+    ASSERT_EQ(d3_after.size(), 1u);
+    EXPECT_EQ(d3_after[0].status, "grounded");
+}

@@ -390,6 +390,58 @@ TEST(CommonGroundRead, HistoricalContainerReadIgnoresFutureAckRetainsPreWithdraw
         EXPECT_EQ(cg.read(conn, "default", "alice::bob", "2026-06-05T00:00:00Z").grounded.size(), 1u);
         EXPECT_EQ(cg.read(conn, "default", "alice::bob").grounded.size(), 1u);
     }
+
+    // 4. P2-7: Legacy timeout row with 0 rows in grounding_acts, created_at=day 1,
+    //    status='suspected_diverge', updated_at=day 3 -> day 2 is asserted_unack,
+    //    days 3-4 are suspected_diverge BOTH before AND after a day-5 acknowledge!
+    {
+        auto adapter = SqliteAdapter::open(":memory:");
+        Connection& conn = adapter->connection();
+        sqlite3* db = conn.raw();
+        seed_stmt(db, "s-empty-acts-to", "empty_acts_timeout_target", R"(["alice","bob"])",
+                  /*audience_authoritative=*/1);
+        ASSERT_EQ(sqlite3_exec(db,
+            "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,grounded_at,created_at,updated_at) VALUES"
+            "('cg-empty-to','default','s-empty-acts-to','suspected_diverge','[\"alice\",\"bob\"]',"
+            "NULL,'2026-06-01T00:00:00Z','2026-06-03T00:00:00Z');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+
+        const auto pre_d2 = starling::tom::common_ground::query(
+            *adapter, "alice", "bob", "default", "2026-06-02T00:00:00Z");
+        ASSERT_EQ(pre_d2.size(), 1u);
+        EXPECT_EQ(pre_d2[0].status, "asserted_unack");
+        for (const char* ts : {"2026-06-03T00:00:00Z", "2026-06-04T00:00:00Z"}) {
+            const auto pre_d = starling::tom::common_ground::query(
+                *adapter, "alice", "bob", "default", ts);
+            ASSERT_EQ(pre_d.size(), 1u);
+            EXPECT_EQ(pre_d[0].status, "suspected_diverge") << ts;
+        }
+
+        starling::tom::CommonGroundWriter writer(*adapter);
+        writer.acknowledge(conn, "cg-empty-to", "bob", "2026-06-05T00:00:00Z");
+
+        const auto post_d2 = starling::tom::common_ground::query(
+            *adapter, "alice", "bob", "default", "2026-06-02T00:00:00Z");
+        ASSERT_EQ(post_d2.size(), 1u);
+        EXPECT_EQ(post_d2[0].status, "asserted_unack");
+        for (const char* ts : {"2026-06-03T00:00:00Z", "2026-06-04T00:00:00Z"}) {
+            const auto post_d = starling::tom::common_ground::query(
+                *adapter, "alice", "bob", "default", ts);
+            ASSERT_EQ(post_d.size(), 1u);
+            EXPECT_EQ(post_d[0].status, "suspected_diverge") << ts;
+        }
+        const auto post_d5 = starling::tom::common_ground::query(
+            *adapter, "alice", "bob", "default", "2026-06-05T00:00:00Z");
+        ASSERT_EQ(post_d5.size(), 1u);
+        EXPECT_EQ(post_d5[0].status, "grounded");
+
+        CommonGroundContainer cg(*adapter);
+        cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+        EXPECT_EQ(cg.read(conn, "default", "alice::bob", "2026-06-02T00:00:00Z").asserted_unack.size(), 1u);
+        EXPECT_EQ(cg.read(conn, "default", "alice::bob", "2026-06-03T00:00:00Z").suspected_diverge.size(), 1u);
+        EXPECT_EQ(cg.read(conn, "default", "alice::bob", "2026-06-04T00:00:00Z").suspected_diverge.size(), 1u);
+        EXPECT_EQ(cg.read(conn, "default", "alice::bob", "2026-06-05T00:00:00Z").grounded.size(), 1u);
+    }
 }
 
 TEST(CommonGroundRead, LiveReadMatchesChronologicalReplayAndKeepsMaterializedLegacyAlongsideUnrelatedCg) {
@@ -453,5 +505,50 @@ TEST(CommonGroundRead, LiveReadMatchesChronologicalReplayAndKeepsMaterializedLeg
         ASSERT_EQ(v_live.grounded.size(), 1u);
         EXPECT_NE(v_live.grounded[0].find("mat_legacy_ferry"), std::string::npos);
         ASSERT_EQ(v_live.asserted_unack.size(), 1u);
+
+        // Additional P2 #3: rebuild preserves materialized-only day-2 schedule in containers.content_json
+        // AND day-2 read returns it while hiding day-5 assertion!
+        cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+        {
+            sqlite3_stmt* cr = nullptr;
+            ASSERT_EQ(sqlite3_prepare_v2(
+                db, "SELECT content_json FROM containers WHERE id='c-mat-leg'", -1, &cr, nullptr), SQLITE_OK);
+            ASSERT_EQ(sqlite3_step(cr), SQLITE_ROW);
+            const std::string cj = starling::persistence::detail::column_text_exact(cr, 0);
+            sqlite3_finalize(cr);
+            EXPECT_NE(cj.find("s-mat-legacy"), std::string::npos) << cj;
+            EXPECT_NE(cj.find("s-other-unack"), std::string::npos) << cj;
+        }
+        const auto v_d2 = cg.read(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+        ASSERT_EQ(v_d2.grounded.size(), 1u);
+        EXPECT_NE(v_d2.grounded[0].find("mat_legacy_ferry"), std::string::npos);
+        EXPECT_TRUE(v_d2.asserted_unack.empty());
+    }
+
+    // 3. Additional P2 #2: Materialized container with created_at='2099-01-01T00:00:00Z' returns empty
+    //    for BOTH omitted as_of AND explicit current UTC!
+    {
+        auto adapter = SqliteAdapter::open(":memory:");
+        Connection& conn = adapter->connection();
+        sqlite3* db = conn.raw();
+        seed_stmt(db, "s-fut-container", "future_container_item", R"(["alice","bob"])",
+                  /*audience_authoritative=*/1);
+        ASSERT_EQ(sqlite3_exec(db,
+            "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,"
+            "content_json,version,created_at,updated_at) VALUES("
+            "'c-fut-2099','default','common_ground','alice::bob','{}',"
+            "'{\"grounded\":[\"s-fut-container\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+            "1,'2099-01-01T00:00:00Z','2099-01-01T00:00:00Z');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+
+        CommonGroundContainer cg(*adapter);
+        const std::string explicit_now =
+            starling::persistence::detail::iso8601_utc(std::chrono::system_clock::now());
+        const auto v_omitted = cg.read(conn, "default", "alice::bob");
+        const auto v_explicit = cg.read(conn, "default", "alice::bob", explicit_now);
+        EXPECT_TRUE(v_omitted.found);
+        EXPECT_TRUE(v_omitted.grounded.empty());
+        EXPECT_TRUE(v_explicit.found);
+        EXPECT_TRUE(v_explicit.grounded.empty());
     }
 }

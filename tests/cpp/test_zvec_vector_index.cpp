@@ -616,4 +616,38 @@ TEST(ZvecVectorIndex, SearchTopKMaxIntAvoidsOverflowAndClearTenantExternalHonors
     std::filesystem::remove_all(coll);
 }
 
+TEST(ZvecVectorIndex, ReinsertUpdatesVectorAndAbortsBeforeMutationOnDimError) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    const std::string coll = temp_coll("reinsert_order");
+    std::filesystem::remove_all(coll);
+    auto zvp = std::make_unique<ZvecVectorIndex>(coll, 4);
+
+    const std::vector<float> v1{1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> v2{0.0f, 1.0f, 0.0f, 0.0f};
+    const std::vector<float> bad_dim{1.0f, 0.0f};
+
+    seed_stmt(conn, "s-re", "alice", "consolidated");
+    zvp->insert(conn, "s-re", "default", v1);
+    EXPECT_THROW(zvp->insert(conn, "s-re", "default", bad_dim), std::runtime_error);
+
+    SearchScope scope;
+    scope.tenant_id = "default";
+    scope.holder_id = "alice";
+    scope.visible_only = true;
+    auto hits = zvp->search_topk(conn, v1, 5, scope);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].stmt_id, "s-re");
+    EXPECT_GT(hits[0].score, 0.99);
+
+    zvp->insert(conn, "s-re", "default", v2);
+    hits = zvp->search_topk(conn, v2, 5, scope);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].stmt_id, "s-re");
+    EXPECT_GT(hits[0].score, 0.99);
+
+    zvp.reset();
+    std::filesystem::remove_all(coll);
+}
+
 }  // namespace starling::vector

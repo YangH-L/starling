@@ -1033,6 +1033,47 @@ TEST(ClearTenant, PreservesFailedMirrorTombstoneAndReportsPartialExternalFailure
         1);
 }
 
+namespace {
+
+class MultiBatchSweepFailVectorIndex final : public vector::VectorIndex {
+public:
+    void insert(persistence::Connection& /*conn*/, std::string_view /*stmt_id*/,
+                std::string_view /*tenant_id*/, const std::vector<float>& /*vec*/) override {}
+
+    std::vector<vector::ScoredId> search_topk(persistence::Connection& /*conn*/,
+                                              const std::vector<float>& /*query*/, int /*k*/,
+                                              const vector::SearchScope& /*scope*/) override {
+        return {};
+    }
+
+    void remove(persistence::Connection& /*conn*/, std::string_view /*stmt_id*/,
+                std::string_view /*tenant_id*/) override {}
+
+    std::size_t clear_tenant_external(
+            std::string_view /*tenant_id*/,
+            std::size_t* failed_out,
+            const std::unordered_set<std::string>* /*skip_stmt_ids*/) override {
+        // Batch 1 deletes 3 external keys and records 2 failed keys; batch 2 query fails (+1).
+        const std::size_t removed = 3U;
+        const std::size_t failed_keys_count = 2U;
+        if (failed_out != nullptr) {
+            *failed_out += failed_keys_count + 1U;
+            return removed;
+        }
+        throw std::runtime_error("batch-2 query failed");
+    }
+};
+
+}  // namespace
+
+TEST(ClearTenant, PreservesBatch1RemovedAndFailedCountsWhenBatch2SweepFails) {
+    auto adapter = make_adapter();
+    MultiBatchSweepFailVectorIndex idx;
+    const auto out = clear_tenant(*adapter, "default", &idx);
+    EXPECT_EQ(out.vectors_removed, 3);
+    EXPECT_EQ(out.vector_remove_failed, 3);
+}
+
 // ── backup_to:VACUUM INTO 加只读 integrity_check ────────────────────────────
 
 namespace {

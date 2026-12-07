@@ -91,6 +91,10 @@ void CommonGroundContainer::rebuild(
     std::vector<std::string> grounded;
     std::vector<std::string> asserted_unack;
     std::vector<std::string> suspected_diverge;
+    std::unordered_set<std::string> all_ledger_sids;
+    std::unordered_set<std::string> seen_grounded;
+    std::unordered_set<std::string> seen_unack;
+    std::unordered_set<std::string> seen_div;
 
     {
         // A scoped ref must match the complete canonical party set. Legacy refs
@@ -98,9 +102,8 @@ void CommonGroundContainer::rebuild(
         const auto scoped_parties = schema::common_ground_parties_from_ref(cg_ref);
         std::unordered_map<std::string, std::unordered_set<std::string>> vis_cache;
         const char* sel_sql =
-            "SELECT statement_id, status, parties_json FROM common_ground "
-            "WHERE tenant_id=? AND status IN ('grounded','asserted_unack','suspected_diverge') "
-            "  AND (superseded_by IS NULL OR superseded_by = '')";
+            "SELECT statement_id, status, parties_json, COALESCE(superseded_by, '') "
+            "FROM common_ground WHERE tenant_id=?";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db, sel_sql, -1, &raw, nullptr) != SQLITE_OK)
             throw make_sqlite_error(db, "CommonGroundContainer::rebuild: prepare SELECT");
@@ -108,25 +111,102 @@ void CommonGroundContainer::rebuild(
         bind_sv(h.get(), 1, tenant_id);
         while (sqlite3_step(h.get()) == SQLITE_ROW) {
             if (scoped_parties) {
-                const auto* parties_text = sqlite3_column_text(h.get(), 2);
-                if (parties_text == nullptr) continue;
-                const auto row_parties = schema::parse_common_ground_parties_json(
-                    reinterpret_cast<const char*>(parties_text));
+                const std::string pjson = persistence::detail::column_text_exact(h.get(), 2);
+                if (pjson.empty()) continue;
+                const auto row_parties = schema::parse_common_ground_parties_json(pjson);
                 if (!row_parties || *row_parties != *scoped_parties) continue;
             }
-            const auto* sid_txt = sqlite3_column_text(h.get(), 0);
-            const auto* sta_txt = sqlite3_column_text(h.get(), 1);
-            std::string sid = sid_txt ? reinterpret_cast<const char*>(sid_txt) : "";
-            std::string sta = sta_txt ? reinterpret_cast<const char*>(sta_txt) : "";
+            const std::string sid = persistence::detail::column_text_exact(h.get(), 0);
+            if (!sid.empty()) {
+                all_ledger_sids.insert(sid);
+            }
+            const std::string sta = persistence::detail::column_text_exact(h.get(), 1);
+            const std::string sup = persistence::detail::column_text_exact(h.get(), 3);
+            if (!sup.empty() ||
+                (sta != "grounded" && sta != "asserted_unack" && sta != "suspected_diverge")) {
+                continue;
+            }
             if (scoped_parties &&
                 !tom::common_ground::statement_is_eligible_for_parties(
                     adapter_, tenant_id, sid, *scoped_parties, now_iso,
                     /*include_volatile=*/true, &vis_cache)) {
                 continue;
             }
-            if (sta == "grounded")          grounded.push_back(sid);
-            else if (sta == "asserted_unack") asserted_unack.push_back(sid);
-            else if (sta == "suspected_diverge") suspected_diverge.push_back(sid);
+            if (sta == "grounded") {
+                if (seen_grounded.insert(sid).second) grounded.push_back(sid);
+            } else if (sta == "asserted_unack") {
+                if (seen_unack.insert(sid).second) asserted_unack.push_back(sid);
+            } else if (sta == "suspected_diverge") {
+                if (seen_div.insert(sid).second) suspected_diverge.push_back(sid);
+            }
+        }
+    }
+
+    // Check if a row exists already, and preserve materialized-only legacy items
+    // (entries absent from common_ground whose underlying statement still exists).
+    std::string existing_id;
+    int64_t existing_version = 0;
+    std::string existing_content_json;
+    {
+        const char* sel_sql =
+            "SELECT id, version, COALESCE(content_json, '{}') FROM containers "
+            "WHERE tenant_id=? AND holder_id=? AND kind='common_ground' LIMIT 1";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(db, sel_sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw make_sqlite_error(db, "CommonGroundContainer::rebuild: prepare SELECT containers");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        bind_sv(h.get(), 2, cg_ref);
+        if (sqlite3_step(h.get()) == SQLITE_ROW) {
+            existing_id = persistence::detail::column_text_exact(h.get(), 0);
+            existing_version = sqlite3_column_int64(h.get(), 1);
+            existing_content_json = persistence::detail::column_text_exact(h.get(), 2);
+        }
+    }
+
+    if (!existing_id.empty() && !existing_content_json.empty()) {
+        const auto old_j =
+            nlohmann::json::parse(existing_content_json, nullptr, /*allow_exceptions=*/false);
+        if (old_j.is_object()) {
+            sqlite3_stmt* leg_raw = nullptr;
+            const char* leg_sql =
+                "SELECT 1 FROM statements "
+                "WHERE tenant_id = ?1 AND id = ?2 "
+                "  AND consolidation_state <> 'forgotten' "
+                "  AND review_status NOT IN ('rejected', 'pending_review') "
+                "LIMIT 1";
+            if (sqlite3_prepare_v2(db, leg_sql, -1, &leg_raw, nullptr) != SQLITE_OK) {
+                throw make_sqlite_error(db, "CommonGroundContainer::rebuild: prepare legacy check");
+            }
+            StmtHandle leg_h(leg_raw);
+            auto merge_legacy_bucket = [&](const char* key,
+                                           std::vector<std::string>& out,
+                                           std::unordered_set<std::string>& seen_bucket) {
+                if (!old_j.contains(key) || !old_j[key].is_array()) {
+                    return;
+                }
+                for (const auto& item : old_j[key]) {
+                    if (!item.is_string()) {
+                        continue;
+                    }
+                    const std::string sid = item.get<std::string>();
+                    if (sid.empty() || all_ledger_sids.contains(sid) ||
+                        seen_bucket.contains(sid)) {
+                        continue;
+                    }
+                    sqlite3_reset(leg_h.get());
+                    sqlite3_clear_bindings(leg_h.get());
+                    bind_sv(leg_h.get(), 1, tenant_id);
+                    bind_sv(leg_h.get(), 2, sid);
+                    if (sqlite3_step(leg_h.get()) == SQLITE_ROW) {
+                        seen_bucket.insert(sid);
+                        out.push_back(sid);
+                    }
+                }
+            };
+            merge_legacy_bucket("grounded", grounded, seen_grounded);
+            merge_legacy_bucket("asserted_unack", asserted_unack, seen_unack);
+            merge_legacy_bucket("suspected_diverge", suspected_diverge, seen_div);
         }
     }
 
@@ -150,26 +230,6 @@ void CommonGroundContainer::rebuild(
     const std::string content_json = cj.str();
 
     // ── Step 3: CAS write into containers (kind='common_ground') ─────────────
-
-    // Check if a row exists already.
-    std::string existing_id;
-    int64_t existing_version = 0;
-    {
-        const char* sel_sql =
-            "SELECT id, version FROM containers "
-            "WHERE tenant_id=? AND holder_id=? AND kind='common_ground' LIMIT 1";
-        sqlite3_stmt* raw = nullptr;
-        if (sqlite3_prepare_v2(db, sel_sql, -1, &raw, nullptr) != SQLITE_OK)
-            throw make_sqlite_error(db, "CommonGroundContainer::rebuild: prepare SELECT containers");
-        StmtHandle h(raw);
-        bind_sv(h.get(), 1, tenant_id);
-        bind_sv(h.get(), 2, cg_ref);
-        if (sqlite3_step(h.get()) == SQLITE_ROW) {
-            const auto* txt = sqlite3_column_text(h.get(), 0);
-            existing_id = txt ? reinterpret_cast<const char*>(txt) : "";
-            existing_version = sqlite3_column_int64(h.get(), 1);
-        }
-    }
 
     if (existing_id.empty()) {
         // INSERT new row with version=1
@@ -406,7 +466,7 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
         }
     }
 
-    if (!as_of_iso8601.empty() && !container_created_at.empty()) {
+    if (!container_created_at.empty()) {
         const auto cmp = persistence::try_compare_timestamps(
             container_created_at, effective_as_of);
         if (!cmp.has_value() || *cmp > 0) {

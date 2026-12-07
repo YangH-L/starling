@@ -1416,7 +1416,15 @@ SharedSourceEventOutcome retain_shared_source_event(
             }
         }
 
-        const auto existing_created_key = normalize_audit_ts_key(existing.created_at);
+        std::optional<std::string> v43_applied_key;
+        if (persistence::detail::table_exists(conn.raw(), "schema_migrations")) {
+            persistence::Stmt ms(
+                conn.raw(),
+                "SELECT COALESCE(applied_at, '') FROM schema_migrations WHERE version=43 LIMIT 1");
+            if (ms.step_row()) {
+                v43_applied_key = normalize_audit_ts_key(column_string(ms.raw(), 0));
+            }
+        }
         auto is_compatible_legacy_group_turn = [&](std::size_t idx,
                                                    const std::vector<std::string>& comm_aud) -> bool {
             if (idx >= turn_explicit_members.size() || idx >= turn_group_ids.size() ||
@@ -1438,6 +1446,12 @@ SharedSourceEventOutcome retain_shared_source_event(
                     : effective_created_at;
             const auto turn_obs_key = normalize_audit_ts_key(turn_when);
             std::set<std::string> group_hist_members;
+            struct GroupMembershipRow {
+                std::string member;
+                std::string joined_at;
+                std::string left_at;
+                std::string recorded_at;
+            };
             persistence::Stmt mq(
                 conn.raw(),
                 "SELECT cognizer_id, joined_at, COALESCE(left_at, ''), COALESCE(recorded_at, '') "
@@ -1447,37 +1461,57 @@ SharedSourceEventOutcome retain_shared_source_event(
                 sqlite3_reset(mq.raw());
                 sqlite3_clear_bindings(mq.raw());
                 mq.bind(tenant_id, gid);
-                bool gid_matched_comm = false;
+                std::vector<GroupMembershipRow> gid_rows;
                 while (mq.step_row()) {
                     const std::string m = column_string(mq.raw(), 0);
                     if (m.empty()) {
                         continue;
                     }
-                    group_hist_members.insert(m);
-                    if (comm_set.contains(m)) {
+                    gid_rows.push_back(GroupMembershipRow{
+                        m,
+                        column_string(mq.raw(), 1),
+                        column_string(mq.raw(), 2),
+                        column_string(mq.raw(), 3),
+                    });
+                }
+                bool gid_matched_comm = false;
+                std::optional<std::string> max_comm_rec_key;
+                for (const auto& row : gid_rows) {
+                    group_hist_members.insert(row.member);
+                    if (comm_set.contains(row.member)) {
                         gid_matched_comm = true;
-                        continue;
-                    }
-                    if (turn_obs_key.has_value() && existing_created_key.has_value()) {
-                        const std::string joined_at = column_string(mq.raw(), 1);
-                        const std::string left_at = column_string(mq.raw(), 2);
-                        const std::string recorded_at = column_string(mq.raw(), 3);
-                        const auto rec_key = normalize_audit_ts_key(recorded_at);
-                        const auto join_key = persistence::canonical_utc_timestamp_key(joined_at);
-                        const auto left_key = left_at.empty()
-                            ? std::optional<std::string>{}
-                            : persistence::canonical_utc_timestamp_key(left_at);
-                        if (rec_key.has_value() && join_key.has_value() &&
-                            *rec_key < *existing_created_key &&
-                            *join_key <= *turn_obs_key &&
-                            (left_at.empty() ||
-                             (left_key.has_value() && *left_key > *turn_obs_key))) {
-                            return false;
+                        const auto rec_key = normalize_audit_ts_key(row.recorded_at);
+                        if (rec_key.has_value() &&
+                            (!max_comm_rec_key.has_value() || *rec_key > *max_comm_rec_key)) {
+                            max_comm_rec_key = *rec_key;
                         }
                     }
                 }
                 if (!gid_matched_comm) {
                     return false;
+                }
+                if (turn_obs_key.has_value()) {
+                    for (const auto& row : gid_rows) {
+                        if (comm_set.contains(row.member)) {
+                            continue;
+                        }
+                        const auto join_key =
+                            persistence::canonical_utc_timestamp_key(row.joined_at);
+                        const auto left_key = row.left_at.empty()
+                            ? std::optional<std::string>{}
+                            : persistence::canonical_utc_timestamp_key(row.left_at);
+                        if (join_key.has_value() &&
+                            *join_key <= *turn_obs_key &&
+                            (row.left_at.empty() ||
+                             (left_key.has_value() && *left_key > *turn_obs_key))) {
+                            const auto rec_key = normalize_audit_ts_key(row.recorded_at);
+                            if (rec_key.has_value() &&
+                                ((max_comm_rec_key.has_value() && *rec_key <= *max_comm_rec_key) ||
+                                 (v43_applied_key.has_value() && *rec_key <= *v43_applied_key))) {
+                                return false;
+                            }
+                        }
+                    }
                 }
             }
             return std::ranges::all_of(comm_set, [&](const std::string& m) {

@@ -374,7 +374,7 @@ CommonGroundHistoricalState resolve_state_as_of(
                 }
             }
             if (saw_act) {
-                if (hist_status == "asserted_unack" &&
+                if ((hist_status == "asserted_unack" || hist_status == "suspected_diverge") &&
                     !grounded_at.empty() &&
                     ts_le_as_of(grounded_at, as_of_iso8601)) {
                     bool has_ack_by_grounded = false;
@@ -504,6 +504,12 @@ CommonGroundHistoricalState resolve_state_as_of(
     }
     if (cur_status == "grounded" && !ts_le_as_of(grounded_at, as_of_iso8601)) {
         return CommonGroundHistoricalState{"", false};
+    }
+    if (cur_status == "suspected_diverge" &&
+        grounded_at.empty() &&
+        !updated_at.empty() &&
+        ts_gt_as_of(updated_at, as_of_iso8601)) {
+        return CommonGroundHistoricalState{"asserted_unack", false};
     }
     const bool hist_superseded = !superseded_by.empty() && !ts_gt_as_of(updated_at, as_of_iso8601);
     return CommonGroundHistoricalState{std::string(cur_status), hist_superseded};

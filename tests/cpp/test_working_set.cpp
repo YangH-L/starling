@@ -765,6 +765,32 @@ TEST(WorkingSet, LiveModeChronologicalCgMaterializedLegacyAndFutureFiredAtTrigge
         EXPECT_NE(out.find("- alice promises future_fired_task"), std::string::npos) << out;
         EXPECT_EQ(out.find("DUE: alice promises future_fired_task"), std::string::npos) << out;
     }
+
+    // Additional P2 #3: rebuild preserves materialized-only day-2 schedule in containers.content_json,
+    // and non-strict working_set STILL returns it on day 2!
+    const std::string cg_ref = schema::common_ground_ref({"alice", "bob"});
+    neocortex::CommonGroundContainer cg(*adapter);
+    cg.rebuild(conn, "default", cg_ref, "2026-06-05T00:00:00Z");
+    {
+        persistence::Stmt q(
+            conn.raw(),
+            "SELECT content_json FROM containers "
+            "WHERE tenant_id='default' AND kind='common_ground' AND holder_id=?1 LIMIT 1");
+        q.bind(cg_ref);
+        ASSERT_TRUE(q.step_row());
+        const std::string cj = persistence::detail::column_text_exact(q.raw(), 0);
+        EXPECT_NE(cj.find("s-ws-mat-leg"), std::string::npos) << cj;
+        EXPECT_NE(cj.find("s-ws-unack-other"), std::string::npos) << cj;
+    }
+    WorkingSetParams d2_wp;
+    d2_wp.tenant_id = "default";
+    d2_wp.agent_id = "bob";
+    d2_wp.interlocutor = "alice";
+    d2_wp.as_of = "2026-06-02T00:00:00Z";
+    d2_wp.strict_holder_scope = false;
+    const std::string d2_out = build_working_set(*adapter, retriever, d2_wp).render();
+    EXPECT_NE(d2_out.find("legacy_mat_ferry"), std::string::npos) << d2_out;
+    EXPECT_EQ(d2_out.find("unrelated_draft"), std::string::npos) << d2_out;
 }
 
 }  // namespace starling::hippocampus

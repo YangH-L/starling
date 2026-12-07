@@ -87,17 +87,23 @@ struct CommonGroundPreState {
     std::string status;
     std::string grounded_at;
     std::string statement_id;
+    std::string created_at;
     std::string updated_at;
     std::string superseded_by;
 };
+
+bool ts_le(std::string_view lhs, std::string_view rhs) {
+    const auto cmp = persistence::try_compare_timestamps(lhs, rhs);
+    return cmp.has_value() && *cmp <= 0;
+}
 
 CommonGroundPreState read_cg_pre_state(sqlite3* db,
                                        std::string_view cg_id,
                                        const char* err_ctx) {
     const char* q =
         "SELECT tenant_id, status, COALESCE(grounded_at, ''), "
-        "       COALESCE(statement_id, ''), COALESCE(updated_at, ''), "
-        "       COALESCE(superseded_by, '') "
+        "       COALESCE(statement_id, ''), COALESCE(created_at, ''), "
+        "       COALESCE(updated_at, ''), COALESCE(superseded_by, '') "
         "FROM common_ground WHERE id=? LIMIT 1";
     sqlite3_stmt* qraw = nullptr;
     if (sqlite3_prepare_v2(db, q, -1, &qraw, nullptr) != SQLITE_OK) {
@@ -112,8 +118,9 @@ CommonGroundPreState read_cg_pre_state(sqlite3* db,
         pre.status = persistence::detail::column_text_exact(qh.get(), 1);
         pre.grounded_at = persistence::detail::column_text_exact(qh.get(), 2);
         pre.statement_id = persistence::detail::column_text_exact(qh.get(), 3);
-        pre.updated_at = persistence::detail::column_text_exact(qh.get(), 4);
-        pre.superseded_by = persistence::detail::column_text_exact(qh.get(), 5);
+        pre.created_at = persistence::detail::column_text_exact(qh.get(), 4);
+        pre.updated_at = persistence::detail::column_text_exact(qh.get(), 5);
+        pre.superseded_by = persistence::detail::column_text_exact(qh.get(), 6);
     }
     return pre;
 }
@@ -123,6 +130,7 @@ void backfill_legacy_timeout_if_missing(sqlite3* db,
                                         std::string_view cg_id,
                                         std::string_view old_status,
                                         std::string_view old_grounded_at,
+                                        std::string_view old_created_at,
                                         std::string_view old_updated_at,
                                         std::string_view old_stmt_id) {
     if (old_status != "suspected_diverge" || !old_grounded_at.empty() ||
@@ -141,8 +149,13 @@ void backfill_legacy_timeout_if_missing(sqlite3* db,
     StmtHandle h(raw);
     bind_sv(h.get(), 1, tenant_id);
     bind_sv(h.get(), 2, cg_id);
-    if (sqlite3_step(h.get()) == SQLITE_ROW &&
-        persistence::detail::column_text_exact(h.get(), 0) == "assert") {
+    const int step_rc = sqlite3_step(h.get());
+    if (step_rc != SQLITE_ROW) {
+        if (!old_created_at.empty() && ts_le(old_created_at, old_updated_at)) {
+            log_act(db, tenant_id, cg_id, "assert", "", old_stmt_id, old_created_at);
+        }
+        log_act(db, tenant_id, cg_id, "timeout", "", old_stmt_id, old_updated_at);
+    } else if (persistence::detail::column_text_exact(h.get(), 0) == "assert") {
         log_act(db, tenant_id, cg_id, "timeout", "", old_stmt_id, old_updated_at);
     }
 }
@@ -216,7 +229,8 @@ void CommonGroundWriter::acknowledge(persistence::Connection& conn,
     }
 
     backfill_legacy_timeout_if_missing(
-        db, pre.tenant_id, cg_id, pre.status, pre.grounded_at, pre.updated_at, pre.statement_id);
+        db, pre.tenant_id, cg_id, pre.status, pre.grounded_at,
+        pre.created_at, pre.updated_at, pre.statement_id);
 
     const char* sql =
         "UPDATE common_ground"
@@ -280,7 +294,8 @@ void CommonGroundWriter::repair(persistence::Connection& conn,
         return;
     }
     backfill_legacy_timeout_if_missing(
-        db, pre.tenant_id, cg_id, pre.status, pre.grounded_at, pre.updated_at, pre.statement_id);
+        db, pre.tenant_id, cg_id, pre.status, pre.grounded_at,
+        pre.created_at, pre.updated_at, pre.statement_id);
 
     const char* sql =
         "UPDATE common_ground"
@@ -318,7 +333,8 @@ void CommonGroundWriter::withdraw(persistence::Connection& conn,
         return;
     }
     backfill_legacy_timeout_if_missing(
-        db, pre.tenant_id, cg_id, pre.status, pre.grounded_at, pre.updated_at, pre.statement_id);
+        db, pre.tenant_id, cg_id, pre.status, pre.grounded_at,
+        pre.created_at, pre.updated_at, pre.statement_id);
 
     const char* sql =
         "UPDATE common_ground"
@@ -353,7 +369,8 @@ void CommonGroundWriter::supersede_ground(persistence::Connection& conn,
         return;
     }
     backfill_legacy_timeout_if_missing(
-        db, pre.tenant_id, old_cg_id, pre.status, pre.grounded_at, pre.updated_at, pre.statement_id);
+        db, pre.tenant_id, old_cg_id, pre.status, pre.grounded_at,
+        pre.created_at, pre.updated_at, pre.statement_id);
 
     const char* sql =
         "UPDATE common_ground"

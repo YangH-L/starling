@@ -957,3 +957,130 @@ TEST(MigrationRunner, InitialPresenceBystanderAtEnterAndReversedEpisodicSeqRepai
     }
     fs::remove_all(tmp_dir);
 }
+
+TEST(MigrationRunner, ShelfBystanderRetainedAcrossUpgradeAndKitchenNegativeControl) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() /
+        ("starling-mig-shelf-bystander-" + std::to_string(::getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+
+    auto downgrade_to_v41 = [](starling::persistence::Connection& conn) {
+        conn.exec(
+            "DROP TABLE IF EXISTS holder_read_cutoffs;"
+            "DROP TABLE IF EXISTS commitment_transitions;"
+            "DROP TABLE IF EXISTS source_unit_backfill_unresolved;"
+            "DROP TABLE IF EXISTS zvec_vectors;"
+            "ALTER TABLE shared_source_events DROP COLUMN resolved_audience_json;"
+            "ALTER TABLE shared_source_events DROP COLUMN receipt_version;"
+            "ALTER TABLE shared_source_events DROP COLUMN request_sha256;"
+            "ALTER TABLE statements DROP COLUMN audience_authoritative;"
+            "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;"
+            "ALTER TABLE commitment_triggers DROP COLUMN fired_at;"
+            "DELETE FROM schema_migrations WHERE version >= 42;");
+    };
+
+    // 1. P2-8 positive: Bo places box on "shelf" (no prior enter), then Ann enters "room" ->
+    //    BOTH frozen v41 AND upgraded v44 retain all 3 witness rows (Bo observes Ann's enter)!
+    {
+        const fs::path shelf_db = tmp_dir / "shelf.db";
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(shelf_db);
+            auto& conn = rw->connection();
+            conn.exec(
+                "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+                "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+                "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+                "('eng-bo-shelf','default','user_provided','store','standard','public','ss1','facade','1','1',0,'[]',1,'hs1','keep','2026-06-01T00:00:00Z'),"
+                "('eng-ann-room','default','user_provided','store','standard','public','ss2','facade','1','1',0,'[]',1,'hs2','keep','2026-06-01T00:00:00Z');"
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+                "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+                "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+                "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+                "('ev-bo-shelf','default','cog','first_person','cognizer','Bo','place','entity','box','hbs','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:01Z',0.5,'{}',0.0,'2026-06-01T00:00:01Z','user_input','[{\"engram_id\":\"eng-bo-shelf\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:01Z','2026-06-01T00:00:01Z'),"
+                "('ev-ann-room','default','cog','first_person','cognizer','Ann','enter','entity','room','har2','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z','user_input','[{\"engram_id\":\"eng-ann-room\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z');"
+                "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+                "('ev-bo-shelf','default',1,'shelf','[\"Bo\"]','place'),"
+                "('ev-ann-room','default',2,'room','[\"Ann\"]','enter');");
+            starling::cognizer::PerceptionReconstructor(conn, *rw).reconstruct_strict("default", {"Bo"});
+            EXPECT_EQ(count_rows(conn.raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 3);
+            downgrade_to_v41(conn);
+            rw->close();
+        }
+        {
+            auto ro = starling::persistence::SqliteAdapter::open_read_only(
+                shelf_db, starling::persistence::ReadOnlyFreeze::Frozen);
+            starling::cognizer::KnowledgeFrontier frontier(*ro);
+            const auto vis = frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z");
+            EXPECT_TRUE(vis.contains("eng-bo-shelf"));
+            EXPECT_TRUE(vis.contains("eng-ann-room"));
+            ro->close();
+        }
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(shelf_db);
+            EXPECT_EQ(count_rows(rw->connection().raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 3);
+            EXPECT_EQ(count_rows(rw->connection().raw(),
+                "SELECT COUNT(*) FROM cognizer_presence_log WHERE witness_provenance='authoritative'"), 3);
+            starling::cognizer::KnowledgeFrontier frontier(*rw);
+            EXPECT_TRUE(frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z")
+                            .contains("eng-ann-room"));
+            rw->close();
+        }
+    }
+
+    // 2. P2-8 negative control: Bo enters "kitchen", then Ann enters "room" ->
+    //    Bo does NOT witness Ann (both frozen v41 and upgraded v44 reject Bo's witness row on eng-ann-neg)!
+    {
+        const fs::path kit_db = tmp_dir / "kitchen.db";
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(kit_db);
+            auto& conn = rw->connection();
+            conn.exec(
+                "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+                "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+                "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+                "('eng-bo-kit','default','user_provided','store','standard','public','sk1','facade','1','1',0,'[]',1,'hk1','keep','2026-06-01T00:00:00Z'),"
+                "('eng-ann-neg','default','user_provided','store','standard','public','sk2','facade','1','1',0,'[]',1,'hk2','keep','2026-06-01T00:00:00Z');"
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+                "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+                "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+                "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+                "('ev-bo-kit','default','cog','first_person','cognizer','Bo','enter','entity','kitchen','hbk','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:01Z',0.5,'{}',0.0,'2026-06-01T00:00:01Z','user_input','[{\"engram_id\":\"eng-bo-kit\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:01Z','2026-06-01T00:00:01Z'),"
+                "('ev-ann-neg','default','cog','first_person','cognizer','Ann','enter','entity','room','hak','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z','user_input','[{\"engram_id\":\"eng-ann-neg\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z');"
+                "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+                "('ev-bo-kit','default',1,'kitchen','[\"Bo\"]','enter'),"
+                "('ev-ann-neg','default',2,'room','[\"Ann\"]','enter');"
+                "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) VALUES"
+                "('p-bo-kit','default','Bo','eng-bo-kit','2026-06-01T00:00:01Z','default','legacy'),"
+                "('p-bo-ann-bogus','default','Bo','eng-ann-neg','2026-06-01T00:00:02Z','default','legacy'),"
+                "('p-ann-neg','default','Ann','eng-ann-neg','2026-06-01T00:00:02Z','default','legacy');");
+            downgrade_to_v41(conn);
+            rw->close();
+        }
+        {
+            auto ro = starling::persistence::SqliteAdapter::open_read_only(
+                kit_db, starling::persistence::ReadOnlyFreeze::Frozen);
+            starling::cognizer::KnowledgeFrontier frontier(*ro);
+            const auto vis = frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z");
+            EXPECT_TRUE(vis.contains("eng-bo-kit"));
+            EXPECT_FALSE(vis.contains("eng-ann-neg"));
+            ro->close();
+        }
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(kit_db);
+            EXPECT_EQ(count_rows(rw->connection().raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 2);
+            starling::cognizer::KnowledgeFrontier frontier(*rw);
+            const auto vis = frontier.visible_engrams_at("default", "Bo", "2026-06-05T00:00:00Z");
+            EXPECT_TRUE(vis.contains("eng-bo-kit"));
+            EXPECT_FALSE(vis.contains("eng-ann-neg"));
+            rw->close();
+        }
+    }
+    fs::remove_all(tmp_dir);
+}
