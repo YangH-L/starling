@@ -348,9 +348,13 @@ CommonGroundHistoricalState resolve_state_as_of(
                 "  AND starling_ts_key(occurred_at) IS NOT NULL "
                 "  AND starling_ts_key(occurred_at) <= starling_ts_key(?3) "
                 "ORDER BY starling_ts_key(occurred_at) ASC, "
-                "  CASE WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' "
-                "         OR (act = 'acknowledge' AND COALESCE(actor_cognizer_id, '') = '' AND COALESCE(statement_id, '') <> '') "
-                "       THEN 0 ELSE 1 END ASC, "
+                "  CASE "
+                "    WHEN act = 'assert' THEN 0 "
+                "    WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' "
+                "      OR (act = 'acknowledge' AND COALESCE(actor_cognizer_id, '') = '' AND COALESCE(statement_id, '') <> '') "
+                "      THEN 1 "
+                "    ELSE 2 "
+                "  END ASC, "
                 "  rowid ASC",
                 -1, &acts_raw, nullptr) == SQLITE_OK) {
             StmtHandle acts_h(acts_raw);
@@ -436,9 +440,13 @@ CommonGroundHistoricalState resolve_state_as_of(
                             "SELECT act FROM grounding_acts "
                             "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
                             "ORDER BY starling_ts_key(occurred_at) DESC, "
-                            "  CASE WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' "
-                            "         OR (act = 'acknowledge' AND COALESCE(actor_cognizer_id, '') = '' AND COALESCE(statement_id, '') <> '') "
-                            "       THEN 0 ELSE 1 END DESC, "
+                            "  CASE "
+                            "    WHEN act = 'assert' THEN 0 "
+                            "    WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' "
+                            "      OR (act = 'acknowledge' AND COALESCE(actor_cognizer_id, '') = '' AND COALESCE(statement_id, '') <> '') "
+                            "      THEN 1 "
+                            "    ELSE 2 "
+                            "  END DESC, "
                             "  rowid DESC LIMIT 1",
                             -1, &latest_raw, nullptr) == SQLITE_OK) {
                         StmtHandle latest_h(latest_raw);
@@ -465,9 +473,13 @@ CommonGroundHistoricalState resolve_state_as_of(
                     "  AND starling_ts_key(occurred_at) IS NOT NULL "
                     "  AND starling_ts_key(occurred_at) > starling_ts_key(?3) "
                     "ORDER BY starling_ts_key(occurred_at) ASC, "
-                    "  CASE WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' "
-                    "         OR (act = 'acknowledge' AND COALESCE(actor_cognizer_id, '') = '' AND COALESCE(statement_id, '') <> '') "
-                    "       THEN 0 ELSE 1 END ASC, "
+                    "  CASE "
+                    "    WHEN act = 'assert' THEN 0 "
+                    "    WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' "
+                    "      OR (act = 'acknowledge' AND COALESCE(actor_cognizer_id, '') = '' AND COALESCE(statement_id, '') <> '') "
+                    "      THEN 1 "
+                    "    ELSE 2 "
+                    "  END ASC, "
                     "  rowid ASC LIMIT 1",
                     -1, &fut_raw, nullptr) == SQLITE_OK) {
                 StmtHandle fut_h(fut_raw);

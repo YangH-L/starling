@@ -33,18 +33,54 @@ struct ScanEvent {
 // The OCCURRED statement's evidence_json is a JSON array of evidence anchors. The
 // episodic write path records the engram as {"engram_ref": "<id>", ...}; some test
 // fixtures use {"engram_id": "<id>"}. Return the first anchor's engram id, or "".
-std::string engram_id_of(const std::string& evidence_json) {
-    if (evidence_json.empty()) return {};
+std::vector<std::string> engram_ids_of(std::string_view evidence_json) {
+    std::vector<std::string> out;
+    if (evidence_json.empty()) return out;
     auto j = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
-    if (!j.is_array()) return {};
+    if (!j.is_array()) return out;
     for (const auto& a : j) {
         if (!a.is_object()) continue;
-        if (auto it = a.find("engram_ref"); it != a.end() && it->is_string())
-            return it->get<std::string>();
-        if (auto it = a.find("engram_id"); it != a.end() && it->is_string())
-            return it->get<std::string>();
+        if (auto it = a.find("engram_ref");
+            it != a.end() && it->is_string() && !it->get_ref<const std::string&>().empty()) {
+            out.push_back(it->get<std::string>());
+        } else if (auto it2 = a.find("engram_id");
+                   it2 != a.end() && it2->is_string() && !it2->get_ref<const std::string&>().empty()) {
+            out.push_back(it2->get<std::string>());
+        }
     }
-    return {};
+    return out;
+}
+std::string engram_id_of(const std::string& evidence_json) {
+    auto ids = engram_ids_of(evidence_json);
+    return ids.empty() ? std::string() : std::move(ids.front());
+}
+bool evidence_mentions_engram(std::string_view evidence_json, std::string_view engram_id) {
+    for (const auto& id : engram_ids_of(evidence_json)) {
+        if (id == engram_id) {
+            return true;
+        }
+    }
+    return false;
+}
+bool json_array_contains_str(std::string_view arr_json,
+                             std::string_view needle,
+                             bool* non_empty_out = nullptr) {
+    if (non_empty_out != nullptr) *non_empty_out = false;
+    if (arr_json.empty()) return false;
+    const auto parsed = nlohmann::json::parse(arr_json, nullptr, /*allow_exceptions=*/false);
+    if (!parsed.is_array()) return false;
+    bool any = false;
+    bool found = false;
+    for (const auto& item : parsed) {
+        if (item.is_string() && !item.get_ref<const std::string&>().empty()) {
+            any = true;
+            if (item.get_ref<const std::string&>() == needle) {
+                found = true;
+            }
+        }
+    }
+    if (non_empty_out != nullptr) *non_empty_out = any;
+    return found;
 }
 bool is_leave(const std::string& p) { return p == "leave" || p == "exit" || p == "depart"; }
 bool is_enter(const std::string& p) { return p == "enter" || p == "return" || p == "arrive"; }
@@ -140,7 +176,39 @@ void PerceptionReconstructor::reconstruct_impl(
         if (rc != SQLITE_DONE)
             throw persistence::detail::make_sqlite_error(db, "PerceptionReconstructor scan step");
     }
-    if (events.empty()) return;
+
+    // Collect ALL episodic engram IDs for this tenant — including events whose
+    // statements are now rejected, pending_review, or forgotten — so rerunning
+    // reconstruct/reconstruct_strict prunes stale perception_state and witnesses.
+    std::set<std::string> all_episodic_engrams;
+    bool has_any_episodic_events = !events.empty();
+    {
+        const char* all_ep_sql =
+            "SELECT COALESCE(s.evidence_json, '') "
+            "FROM episodic_events e "
+            "LEFT JOIN statements s ON s.id = e.statement_id AND s.tenant_id = e.tenant_id "
+            "WHERE e.tenant_id = ?1";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(db, all_ep_sql, -1, &raw, nullptr) != SQLITE_OK) {
+            throw persistence::detail::make_sqlite_error(
+                db, "PerceptionReconstructor all episodic scan prepare");
+        }
+        persistence::StmtHandle h(raw);
+        persistence::detail::bind_sv(h.get(), 1, tenant);
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(h.get())) == SQLITE_ROW) {
+            has_any_episodic_events = true;
+            const std::string ev_json = persistence::detail::column_text_exact(h.get(), 0);
+            for (const auto& eng_id : engram_ids_of(ev_json)) {
+                all_episodic_engrams.insert(eng_id);
+            }
+        }
+        if (rc != SQLITE_DONE) {
+            throw persistence::detail::make_sqlite_error(
+                db, "PerceptionReconstructor all episodic scan step");
+        }
+    }
+    if (!has_any_episodic_events) return;
 
     // 2. Legacy reconstruction derives a physical cast from the complete
     // timeline. Strict reconstruction instead starts from the caller-provided
@@ -167,6 +235,25 @@ void PerceptionReconstructor::reconstruct_impl(
     std::unique_ptr<KnowledgeFrontier> frontier;
     if (adapter_) frontier = std::make_unique<KnowledgeFrontier>(*adapter_);
     persistence::TransactionGuard tx(conn_);  // own top-level tx (events already committed)
+    if (persistence::detail::table_exists(db, "perception_state")) {
+        sqlite3_stmt* clr_raw = nullptr;
+        const char* clr_sql =
+            "DELETE FROM perception_state "
+            "WHERE tenant_id = ?1 "
+            "  AND source_event_id IN ("
+            "      SELECT statement_id FROM episodic_events WHERE tenant_id = ?1"
+            "  )";
+        if (sqlite3_prepare_v2(db, clr_sql, -1, &clr_raw, nullptr) != SQLITE_OK) {
+            throw persistence::detail::make_sqlite_error(
+                db, "PerceptionReconstructor clear stale perception_state prepare");
+        }
+        persistence::StmtHandle clr_h(clr_raw);
+        persistence::detail::bind_sv(clr_h.get(), 1, tenant);
+        if (sqlite3_step(clr_h.get()) != SQLITE_DONE) {
+            throw persistence::detail::make_sqlite_error(
+                db, "PerceptionReconstructor clear stale perception_state step");
+        }
+    }
     std::set<std::string> present(cast.begin(), cast.end());
     // Room-scoping (multi-room fix): track each agent's current room so that physical
     // and content events are only witnessed by agents co-located with the event.
@@ -189,6 +276,9 @@ void PerceptionReconstructor::reconstruct_impl(
     // chain belief pick the label instead of the opened truth).
     std::set<std::string> revealed_themes;
     std::unordered_map<std::string, std::set<std::string>> reconstructed_by_engram;
+    for (const auto& eng_id : all_episodic_engrams) {
+        reconstructed_by_engram[eng_id];
+    }
     auto track_reconstructed = [&](const std::string& evidence_json,
                                    const std::set<std::string>& perceived) {
         const std::string eng_id = engram_id_of(evidence_json);
@@ -351,6 +441,105 @@ void PerceptionReconstructor::reconstruct_impl(
             return false;
         };
 
+        const bool has_events_table = persistence::detail::table_exists(db, "events");
+        const bool has_events_holder =
+            has_events_table && persistence::detail::column_exists(db, "events", "holder_id");
+        const bool has_events_aud =
+            has_events_table && persistence::detail::column_exists(db, "events", "audience_json");
+        const bool has_frontier_facts =
+            persistence::detail::table_exists(db, "cognizer_frontier_facts");
+
+        auto is_corroborated_non_episodic = [&](std::string_view cog_id,
+                                                std::string_view engram_id) -> bool {
+            if (has_events_holder || has_events_aud) {
+                const std::string ev_sql = std::string("SELECT ") +
+                    (has_events_holder ? "COALESCE(holder_id, '')" : "''") + ", " +
+                    (has_events_aud ? "COALESCE(audience_json, '')" : "''") +
+                    " FROM events WHERE tenant_id = ?1 AND engram_ref = ?2";
+                sqlite3_stmt* er = nullptr;
+                if (sqlite3_prepare_v2(db, ev_sql.c_str(), -1, &er, nullptr) != SQLITE_OK) {
+                    throw persistence::detail::make_sqlite_error(
+                        db, "PerceptionReconstructor events corroboration prepare");
+                }
+                persistence::StmtHandle eh(er);
+                persistence::detail::bind_sv(eh.get(), 1, tenant);
+                persistence::detail::bind_sv(eh.get(), 2, engram_id);
+                while (sqlite3_step(eh.get()) == SQLITE_ROW) {
+                    const std::string holder = persistence::detail::column_text_exact(eh.get(), 0);
+                    const std::string aud = persistence::detail::column_text_exact(eh.get(), 1);
+                    bool non_empty_aud = false;
+                    const bool in_aud = json_array_contains_str(aud, cog_id, &non_empty_aud);
+                    if (in_aud || (!non_empty_aud && holder == cog_id)) {
+                        return true;
+                    }
+                }
+            }
+
+            if (persistence::detail::table_exists(db, "statements")) {
+                std::string escaped;
+                escaped.reserve(engram_id.size());
+                for (const char ch : engram_id) {
+                    if (ch == '\\' || ch == '%' || ch == '_') escaped.push_back('\\');
+                    escaped.push_back(ch);
+                }
+                const std::string like_pattern = "%" + escaped + "%";
+                const char* st_sql =
+                    "SELECT COALESCE(holder_id, ''), COALESCE(subject_id, ''), "
+                    "       COALESCE(evidence_json, '[]'), COALESCE(perceived_by_json, '[]') "
+                    "FROM statements "
+                    "WHERE tenant_id = ?1 "
+                    "  AND LOWER(COALESCE(modality, '')) <> 'occurred' "
+                    "  AND COALESCE(consolidation_state, '') <> 'forgotten' "
+                    "  AND COALESCE(review_status, '') NOT IN ('rejected', 'pending_review') "
+                    "  AND evidence_json LIKE ?2 ESCAPE '\\'";
+                sqlite3_stmt* sr = nullptr;
+                if (sqlite3_prepare_v2(db, st_sql, -1, &sr, nullptr) != SQLITE_OK) {
+                    throw persistence::detail::make_sqlite_error(
+                        db, "PerceptionReconstructor statement corroboration prepare");
+                }
+                persistence::StmtHandle sh(sr);
+                persistence::detail::bind_sv(sh.get(), 1, tenant);
+                persistence::detail::bind_sv(sh.get(), 2, like_pattern);
+                while (sqlite3_step(sh.get()) == SQLITE_ROW) {
+                    const std::string holder = persistence::detail::column_text_exact(sh.get(), 0);
+                    const std::string subj = persistence::detail::column_text_exact(sh.get(), 1);
+                    const std::string ev = persistence::detail::column_text_exact(sh.get(), 2);
+                    const std::string pb = persistence::detail::column_text_exact(sh.get(), 3);
+                    if (!evidence_mentions_engram(ev, engram_id)) {
+                        continue;
+                    }
+                    bool non_empty_pb = false;
+                    const bool in_pb = json_array_contains_str(pb, cog_id, &non_empty_pb);
+                    if (in_pb || (!non_empty_pb && (holder == cog_id || subj == cog_id))) {
+                        return true;
+                    }
+                }
+            }
+
+            if (has_frontier_facts) {
+                sqlite3_stmt* fr = nullptr;
+                if (sqlite3_prepare_v2(
+                        db,
+                        "SELECT 1 FROM cognizer_frontier_facts "
+                        "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND source_engram_id = ?3 "
+                        "  AND fact_kind IN ('explicit_told', 'accessible_source', 'membership') "
+                        "LIMIT 1",
+                        -1, &fr, nullptr) != SQLITE_OK) {
+                    throw persistence::detail::make_sqlite_error(
+                        db, "PerceptionReconstructor frontier facts corroboration prepare");
+                }
+                persistence::StmtHandle fh(fr);
+                persistence::detail::bind_sv(fh.get(), 1, tenant);
+                persistence::detail::bind_sv(fh.get(), 2, cog_id);
+                persistence::detail::bind_sv(fh.get(), 3, engram_id);
+                if (sqlite3_step(fh.get()) == SQLITE_ROW) {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+
         sqlite3_stmt* sel_raw = nullptr;
         if (sqlite3_prepare_v2(
                 db,
@@ -385,7 +574,8 @@ void PerceptionReconstructor::reconstruct_impl(
             while ((step_rc = sqlite3_step(sel_h.get())) == SQLITE_ROW) {
                 const std::string row_id = persistence::detail::column_text_exact(sel_h.get(), 0);
                 const std::string cog_id = persistence::detail::column_text_exact(sel_h.get(), 1);
-                if (!allowed_cognizers.contains(cog_id)) {
+                if (!allowed_cognizers.contains(cog_id) &&
+                    !is_corroborated_non_episodic(cog_id, eng_id)) {
                     stale_ids.push_back(row_id);
                 }
             }

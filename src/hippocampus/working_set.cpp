@@ -361,7 +361,14 @@ ContextBlock build_working_set(persistence::SqliteAdapter& adapter,
                                     const auto cmp = container_ts.empty()
                                         ? std::nullopt
                                         : persistence::try_compare_timestamps(container_ts, it->second);
-                                    if (!cmp.has_value() || *cmp >= 0) {
+                                    bool allow_pre_ledger = cmp.has_value() && *cmp < 0;
+                                    if (!allow_pre_ledger && cmp.has_value() && *cmp == 0 &&
+                                        !container_created_at.empty() && !container_updated_at.empty()) {
+                                        const auto cmp_crt = persistence::try_compare_timestamps(
+                                            container_created_at, it->second);
+                                        allow_pre_ledger = cmp_crt.has_value() && *cmp_crt < 0;
+                                    }
+                                    if (!allow_pre_ledger) {
                                         continue;
                                     }
                                 }

@@ -359,6 +359,35 @@ bool has_future_visible_sources_after(
                     }
                 }
             }
+            sqlite3_stmt* etr = nullptr;
+            if (sqlite3_prepare_v2(
+                    db,
+                    "SELECT COALESCE(statement_id, ''), COALESCE(asserted_at, '') "
+                    "FROM cognizer_frontier_facts "
+                    "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND source_engram_id = ?3 "
+                    "  AND fact_kind = 'explicit_told'",
+                    -1, &etr, nullptr) == SQLITE_OK) {
+                StmtHandle eth(etr);
+                bind_sv(eth.get(), 1, tenant_id);
+                bind_sv(eth.get(), 2, perspective);
+                bind_sv(eth.get(), 3, engram_ref);
+                while (sqlite3_step(eth.get()) == SQLITE_ROW) {
+                    const std::string stmt_id = persistence::detail::column_text_exact(eth.get(), 0);
+                    const std::string ast = persistence::detail::column_text_exact(eth.get(), 1);
+                    if (const auto w = cognizer::evaluate_explicit_told_grant(
+                            db, tenant_id, perspective, stmt_id, engram_ref);
+                        w.authorized && w.earliest_witness_ts.has_value() &&
+                        !w.earliest_witness_ts->empty()) {
+                        std::string eff = *w.earliest_witness_ts;
+                        if (!ast.empty() && ts_gt(ast, eff)) {
+                            eff = ast;
+                        }
+                        if (ts_gt(eff, effective_as_of)) {
+                            add_clamped_candidate(eff);
+                        }
+                    }
+                }
+            }
         }
         if (const auto w = cognizer::evaluate_engram_witness(db, tenant_id, perspective, engram_ref);
             w.authorized && w.earliest_witness_ts.has_value() && !w.earliest_witness_ts->empty()) {

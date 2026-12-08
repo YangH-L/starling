@@ -1934,6 +1934,33 @@ TEST(SharedSourceEvents, PreMigrationDistinctSecondBackdateBoRejoinAndLegacyV1Re
                          *adapter, kTenant, "k-p21-premig", {"ann", "bo", "di"}, replay_all,
                          "2026-06-03T00:00:00Z", kEpoch, false, "ann"),
                      EventConflict);
+
+        // Round 10 P2 #1: Closing Bo's June 1 interval retroactively at June 2 and rejoining
+        // at June 3 (recorded AFTER Di's backdated June 1 addition) must still pick Bo's
+        // earliest joined<=June 3 recorded_at (10:00:00.100Z) so group:team replays idempotently
+        // while pre-existing group:all stays rejected!
+        conn.exec(
+            "DELETE FROM cognizer_group_membership "
+            "WHERE tenant_id='default' AND group_id='team' AND cognizer_id='bo' "
+            "  AND joined_at IN ('2026-06-02T00:00:00Z', '2026-06-08T00:00:00Z');"
+            "UPDATE cognizer_group_membership SET left_at='2026-06-02T00:00:00Z' "
+            "WHERE tenant_id='default' AND group_id='team' AND cognizer_id='bo' "
+            "  AND joined_at='2026-06-01T00:00:00Z';");
+        frontier.record_group_membership(kTenant, "bo", "team", "2026-06-03T00:00:00Z", conn);
+        conn.exec(
+            "UPDATE cognizer_group_membership SET recorded_at='2026-06-03T10:00:10.000000000Z' "
+            "WHERE tenant_id='default' AND group_id='team' AND cognizer_id='bo' "
+            "  AND joined_at='2026-06-03T00:00:00Z';");
+
+        const auto ok_after_close_rejoin = retain_shared_source_event(
+            *adapter, kTenant, "k-p21-premig", {"ann", "bo", "di"}, replay_team,
+            "2026-06-03T00:00:00Z", kEpoch, false, "ann");
+        EXPECT_EQ(ok_after_close_rejoin.outcome, "idempotent");
+        EXPECT_EQ(ok_after_close_rejoin.resolved_audience, (std::vector<std::string>{"ann", "bo"}));
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-p21-premig", {"ann", "bo", "di"}, replay_all,
+                         "2026-06-03T00:00:00Z", kEpoch, false, "ann"),
+                     EventConflict);
     }
 
     // 2. legacy_v1_replay_only=true: matches v1 receipt, rejects missing key (no write),

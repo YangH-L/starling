@@ -8,8 +8,14 @@
 // TC-CGW-006  TimeoutDowngrades
 
 #include "starling/tom/common_ground_writer.hpp"
+#include "starling/embedding/embedding_adapter.hpp"
+#include "starling/hippocampus/working_set.hpp"
+#include "starling/neocortex/common_ground_container.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
+#include "starling/retrieval/semantic_retriever.hpp"
+#include "starling/schema/common_ground_scope.hpp"
 #include "starling/tom/common_ground.hpp"
+#include "starling/vector/vector_index.hpp"
 
 #include <gtest/gtest.h>
 #include <sqlite3.h>
@@ -720,5 +726,65 @@ TEST(CommonGroundWriter, UntaggedRound8SyntheticAckSortsBeforeRepairAndV13NullGr
         EXPECT_EQ(status_of("2026-06-05T00:00:00Z", "cg-v13-ung"), "suspected_diverge");
         EXPECT_EQ(status_of("2026-06-05T00:00:00Z", "cg-v13-wdr"), "");
         EXPECT_EQ(status_of("2026-06-05T00:00:00Z", "cg-v13-sup"), "");
+    }
+}
+
+TEST(CommonGroundWriter, SyntheticAckTiedWithOriginalAssertAtD1PreservesD2GroundedEverywhere) {
+    // Round 10 P2 #6: Original D1 assert + synthetic D1 acknowledge (legacy_backfill=true)
+    // must sort assert (0) BEFORE synthetic acknowledge (1) BEFORE genuine acts (2),
+    // preserving D2 grounded across ToM query, CommonGroundContainer::read, and build_working_set.
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+    CommonGroundWriter writer(*adapter);
+    ASSERT_EQ(sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "salience,affect_json,activation,last_accessed,provenance,perceived_by_json,audience_authoritative,"
+        "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+        "('s-tie-d1','default','alice','first_person','cognizer','bob','knows','str','pier_ferry_d1',"
+        "'h-tie-d1','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z',"
+        "'user_input','[\"alice\",\"bob\"]',1,'consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+        // Legacy grounded row with grounded_at=NULL that already had a D1 assert act.
+        "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,grounded_at,created_at,updated_at) VALUES"
+        "('cg-tie-d1','default','s-tie-d1','grounded','[\"alice\",\"bob\"]',NULL,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+        "INSERT INTO grounding_acts(id,tenant_id,common_ground_id,statement_id,act,actor_cognizer_id,occurred_at,metadata_json) VALUES"
+        "('ga-tie-assert','default','cg-tie-d1','s-tie-d1','assert','','2026-06-01T00:00:00Z','{}');",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    // D5 repair backfills a synthetic D1 acknowledge tied at exact D1 timestamp with original assert.
+    writer.repair(conn, "cg-tie-d1", "bob", "2026-06-05T00:00:00Z");
+
+    const auto tom_d2 = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-02T00:00:00Z");
+    ASSERT_EQ(tom_d2.size(), 1u);
+    EXPECT_EQ(tom_d2[0].status, "grounded");
+
+    const auto tom_d5 = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-05T00:00:00Z");
+    ASSERT_EQ(tom_d5.size(), 1u);
+    EXPECT_EQ(tom_d5[0].status, "suspected_diverge");
+
+    const std::string ref = starling::schema::common_ground_ref({"alice", "bob"});
+    starling::neocortex::CommonGroundContainer cg(*adapter);
+    cg.rebuild(conn, "default", ref, "2026-06-05T00:00:00Z");
+
+    const auto read_d2 = cg.read(conn, "default", ref, "2026-06-02T00:00:00Z");
+    ASSERT_EQ(read_d2.grounded.size(), 1u);
+    EXPECT_NE(read_d2.grounded[0].find("pier_ferry_d1"), std::string::npos);
+    EXPECT_TRUE(read_d2.asserted_unack.empty());
+
+    starling::embedding::StubEmbeddingAdapter emb(8);
+    starling::vector::SqliteBlobVectorIndex idx;
+    starling::retrieval::SemanticRetriever retriever(*adapter, emb, idx);
+    for (bool strict : {false, true}) {
+        starling::hippocampus::WorkingSetParams wp;
+        wp.tenant_id = "default";
+        wp.agent_id = "bob";
+        wp.interlocutor = "alice";
+        wp.as_of = "2026-06-02T00:00:00Z";
+        wp.strict_holder_scope = strict;
+        const std::string rendered =
+            starling::hippocampus::build_working_set(*adapter, retriever, wp).render();
+        EXPECT_NE(rendered.find("pier_ferry_d1"), std::string::npos) << "strict=" << strict;
     }
 }

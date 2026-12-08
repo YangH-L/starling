@@ -617,6 +617,87 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
     return false;
 }
 
+bool cognizer_same_scene_as_actor_at_episodic_event(sqlite3* db,
+                                                    std::string_view tenant_id,
+                                                    std::string_view cognizer_id,
+                                                    std::string_view target_stmt_id) {
+    if (cognizer_id.empty() || target_stmt_id.empty()) {
+        return false;
+    }
+    sqlite3_stmt* raw = nullptr;
+    const char* sql =
+        "SELECT s.id, COALESCE(s.subject_id, ''), LOWER(COALESCE(s.predicate, '')), "
+        "       LOWER(COALESCE(e.action_raw, '')), COALESCE(s.object_value, ''), "
+        "       COALESCE(e.location, ''), COALESCE(e.participants_json, '[]') "
+        "FROM statements s "
+        "JOIN episodic_events e ON e.statement_id = s.id AND e.tenant_id = s.tenant_id "
+        "WHERE s.tenant_id = ?1 "
+        "  AND LOWER(COALESCE(s.modality, '')) = 'occurred' "
+        "  AND s.consolidation_state <> 'forgotten' "
+        "  AND s.review_status NOT IN ('rejected', 'pending_review') "
+        "ORDER BY COALESCE(starling_ts_key(COALESCE(NULLIF(s.observed_at, ''), s.created_at)), "
+        "                  COALESCE(NULLIF(s.observed_at, ''), s.created_at)) ASC, "
+        "         e.seq ASC, s.rowid ASC";
+    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtHandle h(raw);
+    bind_sv(h.get(), 1, tenant_id);
+
+    std::unordered_map<std::string, std::string> agent_room;
+    auto room_of = [&](const std::string& who) -> std::string {
+        const auto found = agent_room.find(who);
+        return found != agent_room.end() ? found->second : std::string();
+    };
+    auto same_scene = [&](const std::string& w_room, const std::string& ev_room) -> bool {
+        return w_room.empty() || ev_room.empty() || w_room == ev_room;
+    };
+
+    const std::string cog_key(cognizer_id);
+    while (sqlite3_step(h.get()) == SQLITE_ROW) {
+        const std::string sid = column_text_exact(h.get(), 0);
+        const std::string subj = column_text_exact(h.get(), 1);
+        const std::string pred_l = column_text_exact(h.get(), 2);
+        const std::string act_l = column_text_exact(h.get(), 3);
+        const std::string obj = column_text_exact(h.get(), 4);
+        const std::string loc = column_text_exact(h.get(), 5);
+        const std::string participants_json = column_text_exact(h.get(), 6);
+
+        std::vector<std::string> participants;
+        const auto parsed =
+            nlohmann::json::parse(participants_json, nullptr, /*allow_exceptions=*/false);
+        if (parsed.is_array()) {
+            for (const auto& item : parsed) {
+                if (item.is_string() && !item.get_ref<const std::string&>().empty()) {
+                    participants.push_back(item.get<std::string>());
+                }
+            }
+        }
+
+        if (sid == target_stmt_id) {
+            const std::string actor = !subj.empty()
+                ? subj
+                : (!participants.empty() ? participants.front() : std::string());
+            return same_scene(room_of(cog_key), room_of(actor));
+        }
+
+        const std::string_view verb = !pred_l.empty() ? std::string_view(pred_l)
+                                                      : std::string_view(act_l);
+        if (is_episodic_enter_action(verb) || is_episodic_enter_action(act_l)) {
+            const std::string& room = !loc.empty() ? loc : obj;
+            if (!room.empty()) {
+                if (!subj.empty()) {
+                    agent_room[subj] = room;
+                }
+                for (const auto& who : participants) {
+                    agent_room[who] = room;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 void collect_witnesses(sqlite3* db,
                        std::string_view tenant_id,
                        std::string_view cognizer_id,
@@ -763,7 +844,7 @@ void collect_witnesses(sqlite3* db,
                 db,
                 "SELECT COALESCE(s.subject_id, ''), COALESCE(e.participants_json, '[]'), "
                 "       COALESCE(s.evidence_json, '[]'), COALESCE(NULLIF(s.observed_at, ''), s.created_at), "
-                "       s.id "
+                "       s.id, LOWER(COALESCE(s.predicate, '')), LOWER(COALESCE(e.action_raw, '')) "
                 "FROM statements s "
                 "JOIN episodic_events e ON e.statement_id = s.id AND e.tenant_id = s.tenant_id "
                 "WHERE s.tenant_id = ?1 "
@@ -782,12 +863,30 @@ void collect_witnesses(sqlite3* db,
                 const std::string ev = column_text_exact(h.get(), 2);
                 const std::string ts = column_text_exact(h.get(), 3);
                 const std::string stmt_row_id = column_text_exact(h.get(), 4);
+                const std::string pred_l = column_text_exact(h.get(), 5);
+                const std::string act_l = column_text_exact(h.get(), 6);
                 if (!evidence_mentions_engram(ev, engram_id)) {
                     continue;
                 }
                 res.saw_engram_metadata = true;
                 has_independent_meta = true;
-                if (subj == cognizer_id || json_array_contains(participants, cognizer_id)) {
+                const std::string_view verb = !pred_l.empty() ? std::string_view(pred_l)
+                                                              : std::string_view(act_l);
+                const bool is_presence_or_tell_or_close =
+                    is_episodic_enter_action(verb) || is_episodic_enter_action(act_l) ||
+                    is_episodic_leave_action(verb) || is_episodic_leave_action(act_l) ||
+                    is_episodic_close_action(verb) || is_episodic_close_action(act_l) ||
+                    is_episodic_tell_action(verb) || is_episodic_tell_action(act_l);
+                bool participant_authorized = (subj == cognizer_id);
+                if (!participant_authorized && json_array_contains(participants, cognizer_id)) {
+                    if (is_presence_or_tell_or_close) {
+                        participant_authorized = true;
+                    } else if (!stmt_row_id.empty()) {
+                        participant_authorized = cognizer_same_scene_as_actor_at_episodic_event(
+                            db, tenant_id, cognizer_id, stmt_row_id);
+                    }
+                }
+                if (participant_authorized) {
                     authorized_independent = true;
                     update_earliest_ts(
                         earliest_independent_ts,

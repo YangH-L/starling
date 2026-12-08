@@ -272,7 +272,15 @@ void CommonGroundContainer::rebuild(
                         it != min_ledger_created_at.end()) {
                         const auto cmp =
                             persistence::try_compare_timestamps(existing_ts, it->second);
-                        if (cmp.has_value() && *cmp < 0 && stmt_is_live(sid)) {
+                        bool pre_ledger = cmp.has_value() && *cmp < 0;
+                        if (!pre_ledger && cmp.has_value() && *cmp == 0 &&
+                            std::string_view(key) != "asserted_unack" &&
+                            !existing_created_at.empty() && !existing_updated_at.empty()) {
+                            const auto cmp_crt = persistence::try_compare_timestamps(
+                                existing_created_at, it->second);
+                            pre_ledger = cmp_crt.has_value() && *cmp_crt < 0;
+                        }
+                        if (pre_ledger && stmt_is_live(sid)) {
                             legacy_mat_seen.insert(sid);
                             legacy_mat_out.push_back(sid);
                         }
@@ -631,7 +639,15 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
                     const auto cmp = container_ts.empty()
                         ? std::nullopt
                         : persistence::try_compare_timestamps(container_ts, it->second);
-                    if (!cmp.has_value() || *cmp >= 0) {
+                    bool allow_pre_ledger = cmp.has_value() && *cmp < 0;
+                    if (!allow_pre_ledger && cmp.has_value() && *cmp == 0 &&
+                        std::string_view(key) != "asserted_unack" &&
+                        !container_created_at.empty() && !container_updated_at.empty()) {
+                        const auto cmp_crt = persistence::try_compare_timestamps(
+                            container_created_at, it->second);
+                        allow_pre_ledger = cmp_crt.has_value() && *cmp_crt < 0;
+                    }
+                    if (!allow_pre_ledger) {
                         continue;
                     }
                 }

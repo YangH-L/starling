@@ -650,4 +650,49 @@ TEST(ZvecVectorIndex, ReinsertUpdatesVectorAndAbortsBeforeMutationOnDimError) {
     std::filesystem::remove_all(coll);
 }
 
+TEST(ZvecVectorIndex, HashedPkForLongColonIdsAndOuterRollbackRestore) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    const std::string coll = temp_coll("hashed_pk_and_rollback");
+    std::filesystem::remove_all(coll);
+    auto zvp = std::make_unique<ZvecVectorIndex>(coll, 4);
+
+    const std::string colon_tenant = "tenant:alpha:01";
+    const std::string long_sid =
+        "stmt:with:colons:and:length:exceeding:sixty_four_characters_0123456789abcdef";
+    seed_stmt(conn, long_sid.c_str(), "alice", "consolidated", "approved", colon_tenant.c_str());
+
+    const std::vector<float> v1{1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> v2{0.0f, 1.0f, 0.0f, 0.0f};
+    zvp->insert(conn, long_sid, colon_tenant, v1);
+
+    SearchScope scope;
+    scope.tenant_id = colon_tenant;
+    scope.holder_id = "alice";
+    scope.visible_only = true;
+    auto hits = zvp->search_topk(conn, v1, 5, scope);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].stmt_id, long_sid);
+    EXPECT_GT(hits[0].score, 0.99);
+
+    // Outer SQLite rollback must restore the prior vector in zvec as well as SQLite.
+    conn.exec("BEGIN IMMEDIATE");
+    zvp->insert(conn, long_sid, colon_tenant, v2);
+    conn.exec("ROLLBACK");
+
+    hits = zvp->search_topk(conn, v1, 5, scope);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].stmt_id, long_sid);
+    EXPECT_GT(hits[0].score, 0.99);
+    hits = zvp->search_topk(conn, v2, 5, scope);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_LT(std::abs(hits[0].score), 0.01);
+
+    zvp->remove(conn, long_sid, colon_tenant);
+    EXPECT_TRUE(zvp->search_topk(conn, v1, 5, scope).empty());
+
+    zvp.reset();
+    std::filesystem::remove_all(coll);
+}
+
 }  // namespace starling::vector

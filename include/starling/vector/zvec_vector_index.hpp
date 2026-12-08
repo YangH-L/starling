@@ -12,10 +12,15 @@
 // 已是异步 SAVEPOINT 路径);zvec collection 持久化在 store_path(独立于 SQLite ACID 锚)。
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "starling/vector/vector_index.hpp"
+
+struct sqlite3;
 
 namespace zvec { class Collection; }
 
@@ -42,11 +47,29 @@ public:
     // Test hook for exercising cap fallback without seeding 65,536 vectors.
     void set_max_fetch_k_for_test(int cap) { max_fetch_k_ = cap; }
 
+    // Internal hooks invoked by SQLite commit/rollback callbacks for outer transactions.
+    void on_outer_tx_commit(sqlite3* db) noexcept;
+    void on_outer_tx_rollback(sqlite3* db) noexcept;
+
 private:
+    struct OuterTxUndoEntry {
+        std::string tenant_id;
+        std::string stmt_id;
+        std::string encoded_pk;
+        std::optional<std::vector<float>> prev_scoped_vec;
+        bool deleted_bare = false;
+        std::optional<std::vector<float>> prev_bare_vec;
+    };
+
     std::mutex write_mu_;
+    std::mutex state_mu_;
+    std::unordered_map<std::string, std::optional<std::vector<float>>> quarantined_pks_;
+    std::unordered_map<std::string, std::unordered_set<std::string>> outer_tx_touched_;
+    std::unordered_map<sqlite3*, std::vector<OuterTxUndoEntry>> outer_tx_undos_;
     std::shared_ptr<zvec::Collection> coll_;
     int dim_;
     int max_fetch_k_ = 65536;
+    bool has_stmt_id_field_ = false;
 };
 
 }  // namespace starling::vector

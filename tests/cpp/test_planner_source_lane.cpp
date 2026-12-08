@@ -742,6 +742,60 @@ TEST(PlannerSourceLane, HasFutureVisibleSourcesMatchesKnowledgeFrontierParity) {
         q.as_of_iso8601 = "2026-06-20T00:00:00Z";
         EXPECT_FALSE(rig.planner.run(q).receipt.has_future_visible_sources);
     }
+
+    // 5. Round 10 P2 #12: D2 source with D3 + D15 authoritative statements, backdated D1
+    //    explicit_told referencing D15 statement, and D20 denial -> true at D5, false at D20!
+    {
+        Rig rig;
+        auto& conn = rig.adapter->connection();
+        seed_engram(conn, "eng-et-d15-win",
+                    {Turn{.speaker = "alice",
+                          .text = "alpha explicit told window",
+                          .observed_at = "2026-06-02T00:00:00Z",
+                          .audience = {"alice"}}});
+        exec(conn,
+             "UPDATE engrams SET created_at='2026-06-02T00:00:00Z' WHERE id='eng-et-d15-win';"
+             "UPDATE source_unit_meta SET observed_at='2026-06-02T00:00:00Z' WHERE engram_ref='eng-et-d15-win';"
+             "INSERT INTO statements("
+             "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+             "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+             "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+             "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+             "('s-et-d3','default','alice','first_person','cognizer','alice','said','str','early note',"
+             "'het-d3','v1','knows','pos',0.9,'2026-06-03T00:00:00Z',0.5,'{}',0.0,'2026-06-03T00:00:00Z',"
+             "'user_input','[{\"engram_ref\":\"eng-et-d15-win\"}]','[\"cog-self\"]',1,'consolidated','approved',0,"
+             "'2026-06-03T00:00:00Z','2026-06-03T00:00:00Z'),"
+             "('s-et-d15','default','alice','first_person','cognizer','alice','said','str','later told note',"
+             "'het-d15','v1','knows','pos',0.9,'2026-06-15T00:00:00Z',0.5,'{}',0.0,'2026-06-15T00:00:00Z',"
+             "'user_input','[{\"engram_ref\":\"eng-et-d15-win\"}]','[\"cog-self\"]',1,'consolidated','approved',0,"
+             "'2026-06-15T00:00:00Z','2026-06-15T00:00:00Z');");
+        embed_engram(conn, rig.source_index, "eng-et-d15-win",
+                     rig.embedder.embed("alpha explicit told window").vector);
+
+        cognizer::KnowledgeFrontier frontier(*rig.adapter);
+        // Backdated D1 explicit_told pointing to the D15 statement, followed by D20 denial.
+        frontier.record_explicit_told(
+            "default", {"cog-self"}, "s-et-d15", "eng-et-d15-win", "2026-06-01T00:00:00Z", conn);
+        frontier.record_explicit_negation(
+            "default", "cog-self", "s-deny-et-20", "eng-et-d15-win", "2026-06-20T00:00:00Z", conn);
+
+        // Sanity: invisible at D5, visible at D15, invisible at D20.
+        EXPECT_FALSE(frontier.visible_engrams_at("default", "cog-self", "2026-06-05T00:00:00Z")
+                         .contains("eng-et-d15-win"));
+        EXPECT_TRUE(frontier.visible_engrams_at("default", "cog-self", "2026-06-15T00:00:00Z")
+                        .contains("eng-et-d15-win"));
+        EXPECT_FALSE(frontier.visible_engrams_at("default", "cog-self", "2026-06-20T00:00:00Z")
+                         .contains("eng-et-d15-win"));
+
+        auto q = rig.query();
+        q.as_of_iso8601 = "2026-06-05T00:00:00Z";
+        q.text = "alpha";
+        q.source_lane = rig.deps();
+        EXPECT_TRUE(rig.planner.run(q).receipt.has_future_visible_sources);
+
+        q.as_of_iso8601 = "2026-06-20T00:00:00Z";
+        EXPECT_FALSE(rig.planner.run(q).receipt.has_future_visible_sources);
+    }
 }
 
 }  // namespace starling::retrieval

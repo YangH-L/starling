@@ -646,3 +646,45 @@ TEST(CommonGroundRead, MaintenanceRebuildBeforeReassertionAtSameTimestampPreserv
     cg.rebuild(conn, "default", "alice::bob", "2026-06-06T00:00:00Z");
     verify();
 }
+
+TEST(CommonGroundRead, Round9MaintenanceRebuildWithoutLegacyMatSurvivesRound10ReassertionAndNegativeControl) {
+    // Round 10 P2 #7: Simulated Round 9 D5 maintenance rebuild (NO legacy_materialized key,
+    // created_at=D2, updated_at=D5) -> Round 10 D5 reassertion -> second D5 rebuild preserves
+    // D2 grounded; meanwhile a fresh D5 assert_ + D5 rebuild (asserted_unack) is NOT returned at D2!
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    seed_stmt(db, "s-r9-leg", "round9_ferry_sched", R"(["alice","bob"])",
+              /*audience_authoritative=*/1);
+    seed_stmt(db, "s-r10-fresh", "round10_fresh_unack", R"(["alice","bob"])",
+              /*audience_authoritative=*/1);
+    ASSERT_EQ(sqlite3_exec(db,
+        "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,"
+        "content_json,version,created_at,updated_at) VALUES("
+        "'c-r9-maint','default','common_ground','alice::bob','{}',"
+        "'{\"grounded\":[\"s-r9-leg\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+        "2,'2026-06-02T00:00:00Z','2026-06-05T00:00:00Z');",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    starling::tom::CommonGroundWriter writer(*adapter);
+    (void)writer.assert_(conn, "default", "s-r9-leg", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+    (void)writer.assert_(conn, "default", "s-r10-fresh", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+
+    CommonGroundContainer cg(*adapter);
+    auto verify = [&]() {
+        const auto d2 = cg.read(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+        ASSERT_EQ(d2.grounded.size(), 1u);
+        EXPECT_NE(d2.grounded[0].find("round9_ferry_sched"), std::string::npos);
+        EXPECT_TRUE(d2.asserted_unack.empty());
+
+        const auto d5 = cg.read(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+        EXPECT_TRUE(d5.grounded.empty());
+        EXPECT_EQ(d5.asserted_unack.size(), 2u);
+    };
+
+    verify();
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+    verify();
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-06T00:00:00Z");
+    verify();
+}

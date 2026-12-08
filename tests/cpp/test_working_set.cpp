@@ -896,4 +896,64 @@ TEST(WorkingSet, MaintenanceRebuildBeforeReassertionAtSameTimestampPreservesDay2
     check_both();
 }
 
+TEST(WorkingSet, Round9MaintenanceRebuildWithoutLegacyMatSurvivesRound10Reassertion) {
+    // Round 10 P2 #7: Simulated Round 9 D5 maintenance rebuild (NO legacy_materialized,
+    // created_at=D2, updated_at=D5) -> Round 10 D5 reassertion -> second D5 rebuild
+    // preserves D2 grounded in BOTH strict and non-strict working_set modes!
+    auto adapter = persistence::SqliteAdapter::open(":memory:");
+    auto& conn = adapter->connection();
+    embedding::StubEmbeddingAdapter emb(8);
+    vector::SqliteBlobVectorIndex idx;
+    retrieval::SemanticRetriever retriever(*adapter, emb, idx);
+
+    conn.exec(
+        "INSERT INTO statements("
+        "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+        "salience,affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,"
+        "audience_authoritative,consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+        "('s-ws-r9-leg','default','alice','first_person','cognizer','bob','knows','str','r9_maint_ferry',"
+        "'h-ws-r9','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z',"
+        "'user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+        "('s-ws-r10-fresh','default','alice','first_person','cognizer','bob','knows','str','r10_fresh_unack',"
+        "'h-ws-r10','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z',"
+        "'user_input','[]','[\"alice\",\"bob\"]',1,'consolidated','approved',0,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+        "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,content_json,version,created_at,updated_at) VALUES"
+        "('c-ws-r9','default','common_ground','alice::bob','{}',"
+        "'{\"grounded\":[\"s-ws-r9-leg\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+        "2,'2026-06-02T00:00:00Z','2026-06-05T00:00:00Z');");
+
+    tom::CommonGroundWriter writer(*adapter);
+    (void)writer.assert_(conn, "default", "s-ws-r9-leg", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+    (void)writer.assert_(conn, "default", "s-ws-r10-fresh", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+
+    const std::string ref = schema::common_ground_ref({"alice", "bob"});
+    neocortex::CommonGroundContainer cg(*adapter);
+
+    auto check_both = [&]() {
+        for (bool strict : {false, true}) {
+            WorkingSetParams d2;
+            d2.tenant_id = "default";
+            d2.agent_id = "bob";
+            d2.interlocutor = "alice";
+            d2.as_of = "2026-06-02T00:00:00Z";
+            d2.strict_holder_scope = strict;
+            const std::string out_d2 = build_working_set(*adapter, retriever, d2).render();
+            EXPECT_NE(out_d2.find("r9_maint_ferry"), std::string::npos) << "strict=" << strict;
+            EXPECT_EQ(out_d2.find("r10_fresh_unack"), std::string::npos) << "strict=" << strict;
+
+            WorkingSetParams d5 = d2;
+            d5.as_of = "2026-06-05T00:00:00Z";
+            const std::string out_d5 = build_working_set(*adapter, retriever, d5).render();
+            EXPECT_EQ(out_d5.find("r9_maint_ferry"), std::string::npos) << "strict=" << strict;
+        }
+    };
+
+    check_both();
+    cg.rebuild(conn, "default", ref, "2026-06-05T00:00:00Z");
+    check_both();
+    cg.rebuild(conn, "default", ref, "2026-06-06T00:00:00Z");
+    check_both();
+}
+
 }  // namespace starling::hippocampus

@@ -147,9 +147,13 @@ void backfill_legacy_timeout_if_missing(sqlite3* db,
             "SELECT act FROM grounding_acts "
             "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
             "ORDER BY starling_ts_key(occurred_at) DESC, "
-            "  CASE WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' "
-            "         OR (act = 'acknowledge' AND COALESCE(actor_cognizer_id, '') = '' AND COALESCE(statement_id, '') <> '') "
-            "       THEN 0 ELSE 1 END DESC, "
+            "  CASE "
+            "    WHEN act = 'assert' THEN 0 "
+            "    WHEN COALESCE(metadata_json, '{}') LIKE '%\"legacy_backfill\":true%' "
+            "      OR (act = 'acknowledge' AND COALESCE(actor_cognizer_id, '') = '' AND COALESCE(statement_id, '') <> '') "
+            "      THEN 1 "
+            "    ELSE 2 "
+            "  END DESC, "
             "  rowid DESC LIMIT 1",
             -1, &raw, nullptr) != SQLITE_OK) {
         throw make_sqlite_error(db, "backfill_legacy_timeout_if_missing prepare");
