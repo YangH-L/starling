@@ -877,5 +877,50 @@ TEST(PerceptionReconstructor, RejectedOrForgottenTransfersPruneStaleRowsAndPrese
         EXPECT_FALSE(frontier.visible_engrams_at(T, "Bo", "2026-06-05T12:00:00Z").contains("eng-rt4"));
         EXPECT_FALSE(frontier.visible_engrams_at(T, "Bo", "2026-06-06T12:00:00Z").contains("eng-rt4"));
         EXPECT_TRUE(frontier.visible_engrams_at(T, "Bo", "2026-06-07T12:00:00Z").contains("eng-rt4"));
+
+        // 4. Round 12 P2 #8: Adding a second D9 presence row must NOT prevent retiming
+        //    stale D5 to D7 when the transfer is rejected (retains both D7 and D9).
+        a->connection().exec(
+            "UPDATE cognizer_presence_log SET observed_at='2026-06-05T00:00:00Z' "
+            "WHERE tenant_id='t-corrob-retime' AND cognizer_id='Bo' AND engram_id='eng-rt4';"
+            "INSERT INTO cognizer_presence_log("
+            "id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) VALUES("
+            "'p-bo-d9','t-corrob-retime','Bo','eng-rt4','2026-06-09T00:00:00Z','default','authoritative');");
+        PerceptionReconstructor(a->connection(), *a).reconstruct_strict(T, {});
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log "
+                            "WHERE cognizer_id='Bo' AND engram_id='eng-rt4'"),
+                  2);
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log "
+                            "WHERE cognizer_id='Bo' AND engram_id='eng-rt4' "
+                            "  AND observed_at='2026-06-07T00:00:00Z'"),
+                  1);
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log "
+                            "WHERE cognizer_id='Bo' AND engram_id='eng-rt4' "
+                            "  AND observed_at='2026-06-09T00:00:00Z'"),
+                  1);
+        EXPECT_FALSE(frontier.visible_engrams_at(T, "Bo", "2026-06-05T12:00:00Z").contains("eng-rt4"));
+        EXPECT_FALSE(frontier.visible_engrams_at(T, "Bo", "2026-06-06T12:00:00Z").contains("eng-rt4"));
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Bo", "2026-06-07T12:00:00Z").contains("eng-rt4"));
+
+        // 5. Round 12 P2 #9: Reapproving the rejected transfer and reconstructing again
+        //    pulls Bo's earliest witness time back from D7 to D5 while preserving the D9 row.
+        a->connection().exec("UPDATE statements SET review_status='approved' WHERE id='rt3';");
+        PerceptionReconstructor(a->connection(), *a).reconstruct_strict(T, {});
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log "
+                            "WHERE cognizer_id='Bo' AND engram_id='eng-rt4' "
+                            "  AND observed_at='2026-06-05T00:00:00Z'"),
+                  1);
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log "
+                            "WHERE cognizer_id='Bo' AND engram_id='eng-rt4' "
+                            "  AND observed_at='2026-06-09T00:00:00Z'"),
+                  1);
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Bo", "2026-06-05T12:00:00Z").contains("eng-rt4"));
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Bo", "2026-06-06T12:00:00Z").contains("eng-rt4"));
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Bo", "2026-06-07T12:00:00Z").contains("eng-rt4"));
     }
 }

@@ -749,4 +749,80 @@ TEST(ZvecVectorIndex, SavepointRollbackEncodedLiteralCoexistAndOwnerHooksPreserv
     std::filesystem::remove_all(coll);
 }
 
+TEST(ZvecVectorIndex, MirrorAbsentSavepointRollbackAndSecondConnectionIsolation) {
+    // Round 12 P2 #1 & #2: A mirrorless external vector must survive rolled-back outer-tx
+    // savepoint inserts and removals, and an uncommitted outer-tx write on conn1 must never
+    // hide committed data from a second connection conn2.
+    const std::string coll = temp_coll("r12_isolation");
+    const std::string db_path = coll + ".sqlite";
+    std::filesystem::remove_all(coll);
+    std::filesystem::remove(db_path);
+
+    auto a1 = persistence::SqliteAdapter::open(db_path);
+    persistence::MigrationRunner(a1->connection().raw()).migrate_to_latest();
+    auto a2 = persistence::SqliteAdapter::open(db_path);
+    auto& conn1 = a1->connection();
+    auto& conn2 = a2->connection();
+
+    const std::vector<float> v1{1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> v2{0.0f, 1.0f, 0.0f, 0.0f};
+    seed_stmt(conn1, "s1", "alice", "consolidated");
+
+    SearchScope scope;
+    scope.tenant_id = "default";
+    scope.holder_id = "alice";
+    scope.visible_only = true;
+
+    {
+        ZvecVectorIndex idx(coll, 4);
+        idx.insert(conn1, "s1", "default", v1);
+        // Simulate external-only legacy vector (present in zvec, absent in SQLite zvec_vectors).
+        ASSERT_EQ(sqlite3_exec(conn1.raw(),
+                               "DELETE FROM zvec_vectors WHERE tenant_id='default' AND stmt_id='s1'",
+                               nullptr, nullptr, nullptr),
+                  SQLITE_OK);
+
+        // Savepoint-rolled-back insert: conn2 sees v1 throughout, and v1 survives after COMMIT + reopen.
+        conn1.exec("BEGIN IMMEDIATE");
+        conn1.exec("SAVEPOINT sp_ins");
+        idx.insert(conn1, "s1", "default", v2);
+        const auto r_while_ins = idx.search_topk(conn2, v1, 5, scope);
+        ASSERT_EQ(r_while_ins.size(), 1u);
+        EXPECT_GT(r_while_ins[0].score, 0.99);
+        conn1.exec("ROLLBACK TO sp_ins");
+        conn1.exec("RELEASE sp_ins");
+        conn1.exec("COMMIT");
+
+        const auto after_ins_rb = idx.search_topk(conn1, v1, 5, scope);
+        ASSERT_EQ(after_ins_rb.size(), 1u);
+        EXPECT_GT(after_ins_rb[0].score, 0.99);
+
+        // Savepoint-rolled-back remove: conn2 sees v1 throughout, and v1 survives after COMMIT + reopen.
+        conn1.exec("BEGIN IMMEDIATE");
+        conn1.exec("SAVEPOINT sp_rm");
+        idx.remove(conn1, "s1", "default");
+        const auto r_while_rm = idx.search_topk(conn2, v1, 5, scope);
+        ASSERT_EQ(r_while_rm.size(), 1u);
+        EXPECT_GT(r_while_rm[0].score, 0.99);
+        conn1.exec("ROLLBACK TO sp_rm");
+        conn1.exec("RELEASE sp_rm");
+        conn1.exec("COMMIT");
+
+        const auto after_rm_rb = idx.search_topk(conn1, v1, 5, scope);
+        ASSERT_EQ(after_rm_rb.size(), 1u);
+        EXPECT_GT(after_rm_rb[0].score, 0.99);
+    }
+
+    ZvecVectorIndex reopened(coll, 4);
+    const auto after_reopen = reopened.search_topk(conn2, v1, 5, scope);
+    ASSERT_EQ(after_reopen.size(), 1u);
+    EXPECT_EQ(after_reopen[0].stmt_id, "s1");
+    EXPECT_GT(after_reopen[0].score, 0.99);
+
+    a2->close();
+    a1->close();
+    std::filesystem::remove_all(coll);
+    std::filesystem::remove(db_path);
+}
+
 }  // namespace starling::vector

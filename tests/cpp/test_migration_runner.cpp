@@ -1676,5 +1676,70 @@ TEST(MigrationRunner, FreshV44StrictWitnessesStayStableAcrossReopensAndCrossRoom
         }
     }
 
+    // Round 12 P2 #10: Paired v41 initial-cast archives (Ann enters, Bo places milk, Cy enters).
+    // With Bo initially present (7 witnesses), BOTH frozen read and writable migration preserve all 7.
+    // With empty initial cast (5 witnesses), BOTH frozen read and writable migration stay at 5.
+    for (bool with_bo : {true, false}) {
+        const std::string tag = with_bo ? "with_bo" : "without_bo";
+        const std::string db_path = (tmp_dir / ("v41_" + tag + ".db")).string();
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(db_path);
+            auto& conn = rw->connection();
+            conn.exec(
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+                "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+                "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+                "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+                "('ic1','default','cog','first_person','cognizer','ann','enter','entity','kitchen','hic1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:01Z',0.5,'{}',0.0,'2026-06-01T00:00:01Z','user_input','[{\"engram_id\":\"eng-ic1\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:01Z','2026-06-01T00:00:01Z'),"
+                "('ic2','default','cog','first_person','cognizer','bo','place','entity','milk','hic2','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z','user_input','[{\"engram_id\":\"eng-ic2\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z'),"
+                "('ic3','default','cog','first_person','cognizer','cy','enter','entity','kitchen','hic3','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:03Z',0.5,'{}',0.0,'2026-06-01T00:00:03Z','user_input','[{\"engram_id\":\"eng-ic3\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:03Z','2026-06-01T00:00:03Z');"
+                "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+                "('ic1','default',1,'kitchen','[\"ann\"]','enter'),"
+                "('ic2','default',2,'fridge','[\"bo\"]','place'),"
+                "('ic3','default',3,'kitchen','[\"cy\"]','enter');");
+            std::vector<std::string> init_cast;
+            if (with_bo) init_cast.push_back("bo");
+            starling::cognizer::PerceptionReconstructor(conn, *rw).reconstruct_strict("default", init_cast);
+            const int expected = with_bo ? 7 : 5;
+            EXPECT_EQ(count_rows(conn.raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), expected) << tag;
+            // Downgrade provenance to legacy v41 state & clear one-time reconciliation marker.
+            conn.exec(
+                "UPDATE cognizer_presence_log SET witness_provenance='legacy';"
+                "DELETE FROM migration_data_state WHERE name='reconcile_episodic_witnesses_v2';"
+                "DELETE FROM migration_data_state WHERE name='reconcile_legacy_frontier_grants_v1';");
+            // Validate frozen-read semantics (trust_presence_log=false, require_proven_initial=false).
+            EXPECT_EQ(starling::cognizer::evaluate_engram_witness(
+                          conn.raw(), "default", "bo", "eng-ic1", /*trust_presence_log=*/false).authorized,
+                      true)
+                << tag;
+            // Validate synthesis semantics (require_proven_initial=true) does NOT invent bo for without_bo.
+            EXPECT_FALSE(starling::cognizer::evaluate_engram_witness(
+                             conn.raw(), "default", "bo", "eng-ic1",
+                             /*trust_presence_log=*/false, /*require_proven_initial=*/true).authorized)
+                << tag;
+            EXPECT_FALSE(starling::cognizer::evaluate_engram_witness(
+                             conn.raw(), "default", "bo", "eng-ic3",
+                             /*trust_presence_log=*/false, /*require_proven_initial=*/true).authorized)
+                << tag;
+            rw->close();
+        }
+        // Reopen writable triggers legacy migration reconciliation: MUST keep exact 7 vs 5!
+        auto rw2 = starling::persistence::SqliteAdapter::open(db_path);
+        const int expected = with_bo ? 7 : 5;
+        EXPECT_EQ(count_rows(rw2->connection().raw(), "SELECT COUNT(*) FROM cognizer_presence_log"),
+                  expected)
+            << tag;
+        starling::cognizer::KnowledgeFrontier frontier(*rw2);
+        const auto bo_vis = frontier.visible_engrams_at("default", "bo", "2026-06-05T00:00:00Z");
+        EXPECT_EQ(bo_vis.contains("eng-ic1"), with_bo) << tag;
+        EXPECT_TRUE(bo_vis.contains("eng-ic2")) << tag;
+        EXPECT_EQ(bo_vis.contains("eng-ic3"), with_bo) << tag;
+        rw2->close();
+    }
+
     fs::remove_all(tmp_dir);
 }

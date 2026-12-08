@@ -726,3 +726,50 @@ TEST(CommonGroundRead, LaterGroundedItemAtD5RebuildNeverBackdatesToD2) {
     cg.rebuild(conn, "default", "alice::bob", "2026-06-06T00:00:00Z");
     check_d2_only_summer();
 }
+
+TEST(CommonGroundRead, Round12D5AckOnCrossingContainerPreservesD2Grounded) {
+    // Round 12 P2 #7: Acknowledging a reasserted summer statement at D5 on a pre-ledger
+    // D2-created / D5-updated container (without legacy_materialized) must preserve D2
+    // history immediately and across subsequent D5/D6 rebuilds, while a fresh D5 item
+    // grounded at D5 still never backdates to D2.
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    seed_stmt(db, "s-r12-summer", "summer_schedule", R"(["alice","bob"])",
+              /*audience_authoritative=*/1);
+    seed_stmt(db, "s-r12-winter", "winter_schedule", R"(["alice","bob"])",
+              /*audience_authoritative=*/1);
+    ASSERT_EQ(sqlite3_exec(db,
+        "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,"
+        "content_json,version,created_at,updated_at) VALUES("
+        "'c-r12-cross','default','common_ground','alice::bob','{}',"
+        "'{\"grounded\":[\"s-r12-summer\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+        "2,'2026-06-02T00:00:00Z','2026-06-05T00:00:00Z');",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    starling::tom::CommonGroundWriter writer(*adapter);
+    CommonGroundContainer cg(*adapter);
+
+    const std::string cid_sum =
+        writer.assert_(conn, "default", "s-r12-summer", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+    const std::string cid_win =
+        writer.assert_(conn, "default", "s-r12-winter", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+
+    auto check_d2 = [&]() {
+        const auto d2 = cg.read(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+        ASSERT_EQ(d2.grounded.size(), 1u);
+        EXPECT_NE(d2.grounded[0].find("summer_schedule"), std::string::npos);
+        EXPECT_TRUE(d2.asserted_unack.empty());
+    };
+
+    check_d2();
+    writer.acknowledge(conn, cid_sum, "bob", "2026-06-05T00:00:00Z");
+    writer.acknowledge(conn, cid_win, "bob", "2026-06-05T00:00:00Z");
+    check_d2();
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+    check_d2();
+    const auto d5 = cg.read(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+    EXPECT_EQ(d5.grounded.size(), 2u);
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-06T00:00:00Z");
+    check_d2();
+}

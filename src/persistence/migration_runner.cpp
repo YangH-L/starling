@@ -837,7 +837,8 @@ void reconcile_legacy_frontier_grants(sqlite3* db, bool force_episodic_reconcile
                     continue;
                 }
                 const auto w = cognizer::evaluate_engram_witness(
-                    db, tid, cog, eid, /*trust_presence_log=*/false);
+                    db, tid, cog, eid, /*trust_presence_log=*/false,
+                    /*require_proven_initial=*/true);
                 if (!w.authorized) {
                     continue;
                 }

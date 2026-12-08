@@ -655,18 +655,18 @@ void PerceptionReconstructor::reconstruct_impl(
                     continue;
                 }
                 std::vector<std::string> earlier_ids;
-                std::size_t valid_count = 0;
+                bool has_exact_corrob_ts = false;
                 for (const auto& entry : entries) {
                     const auto cmp = entry.observed_at.empty()
                         ? std::nullopt
                         : persistence::try_compare_timestamps(entry.observed_at, *corrob_ts);
                     if (!cmp.has_value() || *cmp < 0) {
                         earlier_ids.push_back(entry.id);
-                    } else {
-                        ++valid_count;
+                    } else if (*cmp == 0) {
+                        has_exact_corrob_ts = true;
                     }
                 }
-                if (valid_count > 0) {
+                if (has_exact_corrob_ts) {
                     for (const auto& id : earlier_ids) {
                         stale_ids.push_back(id);
                     }

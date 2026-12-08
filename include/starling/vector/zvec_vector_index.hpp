@@ -49,20 +49,29 @@ public:
     void set_max_fetch_k_for_test(int cap) { max_fetch_k_ = cap; }
 
 private:
+    struct QuarantinedEntry {
+        std::string tenant_id;
+        std::string stmt_id;
+        std::optional<std::vector<float>> prior_vec;
+    };
+
     struct PendingSyncEntry {
         sqlite3* origin_db = nullptr;
         std::uint64_t generation = 0;
+        bool is_remove = false;
     };
 
     void load_pending_sync_locked();
-    void persist_pending_sync_locked() const;
+    void persist_pending_sync_locked();
     void reconcile_pending_outer_tx(persistence::Connection& conn, std::string_view tenant_id);
 
     std::string store_path_;
     std::mutex write_mu_;
     std::mutex state_mu_;
     std::uint64_t sync_generation_ = 0;
-    std::unordered_map<std::string, std::optional<std::vector<float>>> quarantined_pks_;
+    std::uint64_t tmp_file_seq_ = 0;
+    bool sync_file_dirty_ = false;
+    std::unordered_map<std::string, QuarantinedEntry> quarantined_pks_;
     std::unordered_map<std::string, std::unordered_map<std::string, PendingSyncEntry>>
         pending_outer_tx_;
     std::shared_ptr<zvec::Collection> coll_;

@@ -5,6 +5,8 @@
 #include "starling/persistence/timestamp_util.hpp"
 #include "starling/schema/common_ground_scope.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -241,6 +243,141 @@ std::string CommonGroundWriter::assert_(persistence::Connection& conn,
         if (sqlite3_step(h.get()) != SQLITE_ROW)
             throw std::invalid_argument(
                 "CommonGroundWriter::assert_: statement not found in tenant");
+    }
+
+    // Before writing the FIRST ledger row for (tenant_id, stmt_id, parties), check
+    // whether an older materialized common_ground container (e.g., created at D2 and
+    // later maintenance-rebuilt without a legacy_materialized block) already carried
+    // this statement. Snapshot it into `legacy_materialized` right here so subsequent
+    // same-timestamp acknowledgments or rebuilds never erase its pre-ledger history.
+    const auto canonical_parties = schema::canonical_common_ground_parties(parties);
+    if (canonical_parties.size() >= 2 && persistence::detail::table_exists(db, "containers")) {
+        const std::string cg_ref = schema::common_ground_ref(canonical_parties);
+        const auto target_parties = schema::common_ground_parties_from_ref(cg_ref);
+        bool has_existing_ledger_row = false;
+        {
+            sqlite3_stmt* chk = nullptr;
+            if (sqlite3_prepare_v2(
+                    db,
+                    "SELECT COALESCE(parties_json, '[]') FROM common_ground "
+                    "WHERE tenant_id = ?1 AND statement_id = ?2",
+                    -1, &chk, nullptr) != SQLITE_OK) {
+                throw make_sqlite_error(db, "assert_ existing ledger lookup prepare");
+            }
+            StmtHandle ch(chk);
+            bind_sv(ch.get(), 1, tenant_id);
+            bind_sv(ch.get(), 2, stmt_id);
+            while (sqlite3_step(ch.get()) == SQLITE_ROW) {
+                const auto row_parties = schema::parse_common_ground_parties_json(
+                    persistence::detail::column_text_exact(ch.get(), 0));
+                if (!target_parties || (row_parties && *row_parties == *target_parties)) {
+                    has_existing_ledger_row = true;
+                    break;
+                }
+            }
+        }
+        if (!has_existing_ledger_row && !cg_ref.empty()) {
+            sqlite3_stmt* csel = nullptr;
+            if (sqlite3_prepare_v2(
+                    db,
+                    "SELECT id, holder_id, COALESCE(content_json, '{}'), COALESCE(created_at, '') "
+                    "FROM containers "
+                    "WHERE tenant_id = ?1 AND kind = 'common_ground'",
+                    -1, &csel, nullptr) != SQLITE_OK) {
+                throw make_sqlite_error(db, "assert_ container lookup prepare");
+            }
+            StmtHandle csh(csel);
+            bind_sv(csh.get(), 1, tenant_id);
+            while (sqlite3_step(csh.get()) == SQLITE_ROW) {
+                const std::string cid = persistence::detail::column_text_exact(csh.get(), 0);
+                const std::string holder_id = persistence::detail::column_text_exact(csh.get(), 1);
+                if (holder_id != cg_ref) {
+                    std::optional<std::vector<std::string>> holder_parties;
+                    try {
+                        holder_parties = schema::common_ground_parties_from_ref(holder_id);
+                    } catch (const std::invalid_argument&) {
+                        continue;
+                    }
+                    if (!target_parties || !holder_parties || *holder_parties != *target_parties) {
+                        continue;
+                    }
+                }
+                const std::string cjson = persistence::detail::column_text_exact(csh.get(), 2);
+                const std::string ccreated = persistence::detail::column_text_exact(csh.get(), 3);
+                const auto cmp_created = ccreated.empty()
+                    ? std::nullopt
+                    : persistence::try_compare_timestamps(ccreated, now_iso);
+                if (cmp_created.has_value() && *cmp_created < 0) {
+                    auto j = nlohmann::json::parse(cjson, nullptr, /*allow_exceptions=*/false);
+                    if (j.is_object()) {
+                        std::string found_bucket;
+                        for (const char* bkey :
+                             {"grounded", "asserted_unack", "suspected_diverge"}) {
+                            if (!j.contains(bkey) || !j[bkey].is_array()) continue;
+                            for (const auto& item : j[bkey]) {
+                                if (item.is_string() && item.get_ref<const std::string&>() == stmt_id) {
+                                    found_bucket = bkey;
+                                    break;
+                                }
+                            }
+                            if (!found_bucket.empty()) break;
+                        }
+                        if (!found_bucket.empty()) {
+                            bool already_in_lm = false;
+                            if (j.contains("legacy_materialized") &&
+                                j["legacy_materialized"].is_object()) {
+                                const auto& lm = j["legacy_materialized"];
+                                for (const char* bkey :
+                                     {"grounded", "asserted_unack", "suspected_diverge"}) {
+                                    if (!lm.contains(bkey) || !lm[bkey].is_array()) continue;
+                                    for (const auto& item : lm[bkey]) {
+                                        if (item.is_string() &&
+                                            item.get_ref<const std::string&>() == stmt_id) {
+                                            already_in_lm = true;
+                                            break;
+                                        }
+                                    }
+                                    if (already_in_lm) break;
+                                }
+                            }
+                            if (!already_in_lm) {
+                                if (!j.contains("legacy_materialized") ||
+                                    !j["legacy_materialized"].is_object()) {
+                                    j["legacy_materialized"] = nlohmann::json{
+                                        {"grounded", nlohmann::json::array()},
+                                        {"asserted_unack", nlohmann::json::array()},
+                                        {"suspected_diverge", nlohmann::json::array()},
+                                    };
+                                }
+                                auto& lm_bucket = j["legacy_materialized"][found_bucket];
+                                if (!lm_bucket.is_array()) {
+                                    lm_bucket = nlohmann::json::array();
+                                }
+                                lm_bucket.push_back(std::string(stmt_id));
+                                const std::string updated_json = j.dump();
+                                sqlite3_stmt* cupd = nullptr;
+                                if (sqlite3_prepare_v2(
+                                        db,
+                                        "UPDATE containers SET content_json = ?1 "
+                                        "WHERE id = ?2 AND tenant_id = ?3",
+                                        -1, &cupd, nullptr) != SQLITE_OK) {
+                                    throw make_sqlite_error(
+                                        db, "assert_ container legacy_materialized update prepare");
+                                }
+                                StmtHandle cuh(cupd);
+                                bind_sv(cuh.get(), 1, updated_json);
+                                bind_sv(cuh.get(), 2, cid);
+                                bind_sv(cuh.get(), 3, tenant_id);
+                                if (sqlite3_step(cuh.get()) != SQLITE_DONE) {
+                                    throw make_sqlite_error(
+                                        db, "assert_ container legacy_materialized update step");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     const char* sql =

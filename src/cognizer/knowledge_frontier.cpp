@@ -182,52 +182,107 @@ void insert_presence(
     const bool has_prov_col =
         column_exists(conn.raw(), "cognizer_presence_log", "witness_provenance");
 
-    // Look up an existing row by the exact (tenant_id, cognizer_id, engram_id)
+    // Look up existing rows by the exact (tenant_id, cognizer_id, engram_id)
     // tuple so legacy rows keep idempotency while distinct colon-containing or
-    // cross-tenant identities can never collide or overwrite each other.
-    std::string existing_id;
+    // cross-tenant identities can never collide, and multiple presence rows
+    // (e.g. a later D9 witness alongside a retimed D7 row) never clobber later
+    // witnesses when an equal-or-earlier authoritative witness already exists.
+    struct ExistingPresenceRow {
+        std::string id;
+        std::string obs;
+        std::string prov;
+    };
+    std::vector<ExistingPresenceRow> existing_rows;
     {
         sqlite3_stmt* sel_raw = nullptr;
-        if (sqlite3_prepare_v2(
-                conn.raw(),
-                "SELECT id FROM cognizer_presence_log "
-                "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND engram_id = ?3 "
-                "ORDER BY rowid ASC LIMIT 1",
-                -1, &sel_raw, nullptr) != SQLITE_OK) {
+        const char* sel_sql = has_prov_col
+            ? "SELECT id, COALESCE(observed_at, ''), COALESCE(witness_provenance, '') "
+              "FROM cognizer_presence_log "
+              "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND engram_id = ?3 "
+              "ORDER BY rowid ASC"
+            : "SELECT id, COALESCE(observed_at, ''), '' "
+              "FROM cognizer_presence_log "
+              "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND engram_id = ?3 "
+              "ORDER BY rowid ASC";
+        if (sqlite3_prepare_v2(conn.raw(), sel_sql, -1, &sel_raw, nullptr) != SQLITE_OK) {
             throw make_sqlite_error(conn.raw(), "insert_presence: select prepare");
         }
         StmtHandle sel_h(sel_raw);
         bind_sv(sel_h.get(), 1, tenant_id);
         bind_sv(sel_h.get(), 2, cognizer_id);
         bind_sv(sel_h.get(), 3, engram_id);
-        const int rc = sqlite3_step(sel_h.get());
-        if (rc == SQLITE_ROW) {
-            existing_id = column_text_exact(sel_h.get(), 0);
-        } else if (rc != SQLITE_DONE) {
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(sel_h.get())) == SQLITE_ROW) {
+            existing_rows.push_back({
+                column_text_exact(sel_h.get(), 0),
+                column_text_exact(sel_h.get(), 1),
+                column_text_exact(sel_h.get(), 2),
+            });
+        }
+        if (rc != SQLITE_DONE) {
             throw make_sqlite_error(conn.raw(), "insert_presence: select step");
         }
     }
 
-    if (!existing_id.empty()) {
-        if (has_prov_col && witness_provenance == "authoritative") {
-            sqlite3_stmt* upd_raw = nullptr;
-            if (sqlite3_prepare_v2(
-                    conn.raw(),
-                    "UPDATE cognizer_presence_log "
-                    "   SET witness_provenance = 'authoritative', observed_at = ?1 "
-                    " WHERE id = ?2 AND tenant_id = ?3 AND cognizer_id = ?4 AND engram_id = ?5 "
-                    "   AND witness_provenance IN ('legacy', 'statement_inferred')",
-                    -1, &upd_raw, nullptr) != SQLITE_OK) {
-                throw make_sqlite_error(conn.raw(), "insert_presence: update prepare");
+    if (!existing_rows.empty()) {
+        if (witness_provenance == "authoritative") {
+            bool has_auth_at_or_before = false;
+            const ExistingPresenceRow* target_row = nullptr;
+            const ExistingPresenceRow* upgrade_row = nullptr;
+            for (const auto& row : existing_rows) {
+                const bool is_legacy =
+                    has_prov_col && (row.prov == "legacy" || row.prov == "statement_inferred");
+                const bool is_auth =
+                    !has_prov_col || row.prov.empty() || row.prov == "authoritative";
+                if (is_legacy && upgrade_row == nullptr) {
+                    upgrade_row = &row;
+                }
+                if (is_auth && !row.obs.empty()) {
+                    const auto cmp = persistence::try_compare_timestamps(row.obs, norm_ts);
+                    if (cmp.has_value() && *cmp <= 0) {
+                        has_auth_at_or_before = true;
+                        break;
+                    }
+                    if (cmp.has_value() && *cmp > 0) {
+                        if (target_row == nullptr || target_row->obs.empty()) {
+                            target_row = &row;
+                        } else {
+                            const auto c2 =
+                                persistence::try_compare_timestamps(row.obs, target_row->obs);
+                            if (c2.has_value() && *c2 < 0) {
+                                target_row = &row;
+                            }
+                        }
+                    }
+                } else if (is_auth && row.obs.empty() && target_row == nullptr) {
+                    target_row = &row;
+                }
             }
-            StmtHandle upd_h(upd_raw);
-            bind_sv(upd_h.get(), 1, norm_ts);
-            bind_sv(upd_h.get(), 2, existing_id);
-            bind_sv(upd_h.get(), 3, tenant_id);
-            bind_sv(upd_h.get(), 4, cognizer_id);
-            bind_sv(upd_h.get(), 5, engram_id);
-            if (sqlite3_step(upd_h.get()) != SQLITE_DONE) {
-                throw make_sqlite_error(conn.raw(), "insert_presence: update step");
+            const ExistingPresenceRow* chosen = nullptr;
+            if (!has_auth_at_or_before) {
+                chosen = (upgrade_row != nullptr) ? upgrade_row : target_row;
+            }
+            if (chosen != nullptr) {
+                sqlite3_stmt* upd_raw = nullptr;
+                const char* upd_sql = has_prov_col
+                    ? "UPDATE cognizer_presence_log "
+                      "   SET witness_provenance = 'authoritative', observed_at = ?1 "
+                      " WHERE id = ?2 AND tenant_id = ?3 AND cognizer_id = ?4 AND engram_id = ?5"
+                    : "UPDATE cognizer_presence_log "
+                      "   SET observed_at = ?1 "
+                      " WHERE id = ?2 AND tenant_id = ?3 AND cognizer_id = ?4 AND engram_id = ?5";
+                if (sqlite3_prepare_v2(conn.raw(), upd_sql, -1, &upd_raw, nullptr) != SQLITE_OK) {
+                    throw make_sqlite_error(conn.raw(), "insert_presence: update prepare");
+                }
+                StmtHandle upd_h(upd_raw);
+                bind_sv(upd_h.get(), 1, norm_ts);
+                bind_sv(upd_h.get(), 2, chosen->id);
+                bind_sv(upd_h.get(), 3, tenant_id);
+                bind_sv(upd_h.get(), 4, cognizer_id);
+                bind_sv(upd_h.get(), 5, engram_id);
+                if (sqlite3_step(upd_h.get()) != SQLITE_DONE) {
+                    throw make_sqlite_error(conn.raw(), "insert_presence: update step");
+                }
             }
         }
         return;
@@ -393,7 +448,8 @@ bool is_episodic_tell_action(std::string_view action) {
 bool cognizer_present_at_episodic_event(sqlite3* db,
                                         std::string_view tenant_id,
                                         std::string_view cognizer_id,
-                                        std::string_view target_stmt_id) {
+                                        std::string_view target_stmt_id,
+                                        bool require_proven_initial = false) {
     if (target_stmt_id.empty()) {
         return false;
     }
@@ -544,10 +600,15 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
             const bool involves = row_involves(rows[j], cog_key);
             const bool has_ps = ps_events.contains(rows[j].sid);
             if (has_ps && !involves) {
+                // Observed a physical event before first enter/leave without being
+                // named as actor/participant: proves cognizer was initially present.
                 initially_present = true;
                 break;
             }
-            if (j < *target_idx && (has_ps || involves)) {
+            if (!require_proven_initial && (has_ps || involves)) {
+                // Validating an existing legacy presence row: uncontradicted prior or
+                // subsequent physical involvement before first enter/leave is consistent
+                // with initial presence (e.g. initial=['bo'] witnessing an earlier enter).
                 initially_present = true;
                 break;
             }
@@ -704,7 +765,8 @@ void collect_witnesses(sqlite3* db,
                        std::string_view engram_id,
                        bool include_statements,
                        bool trust_presence_log,
-                       EngramWitnessResult& res) {
+                       EngramWitnessResult& res,
+                       bool require_proven_initial = false) {
     if (cognizer_id.empty() || engram_id.empty()) {
         return;
     }
@@ -919,7 +981,8 @@ void collect_witnesses(sqlite3* db,
                     }
                 }
                 if (!matched_ps && !stmt_row_id.empty() &&
-                    cognizer_present_at_episodic_event(db, tenant_id, cognizer_id, stmt_row_id)) {
+                    cognizer_present_at_episodic_event(
+                        db, tenant_id, cognizer_id, stmt_row_id, require_proven_initial)) {
                     authorized_independent = true;
                     update_earliest_ts(
                         earliest_independent_ts,
@@ -1022,11 +1085,12 @@ EngramWitnessResult evaluate_engram_witness(sqlite3* db,
                                             std::string_view tenant_id,
                                             std::string_view cognizer_id,
                                             std::string_view engram_id,
-                                            bool trust_presence_log) {
+                                            bool trust_presence_log,
+                                            bool require_proven_initial) {
     EngramWitnessResult res;
     collect_witnesses(db, tenant_id, cognizer_id, engram_id,
                       /*include_statements=*/true,
-                      trust_presence_log, res);
+                      trust_presence_log, res, require_proven_initial);
     return res;
 }
 
