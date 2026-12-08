@@ -603,3 +603,46 @@ TEST(CommonGroundRead, ReassertSameStatementOnMaterializedLegacyContainerPreserv
     EXPECT_NE(post2_d2.grounded[0].find("harbor_ferry_schedule"), std::string::npos);
     EXPECT_TRUE(post2_d2.asserted_unack.empty());
 }
+
+TEST(CommonGroundRead, MaintenanceRebuildBeforeReassertionAtSameTimestampPreservesDay2Grounded) {
+    // Round 9 Finding #6: Maintenance rebuild at D5 BEFORE s-sched is asserted at D5
+    // bumps containers.updated_at to D5, yet records s-sched into legacy_materialized
+    // so D2 stays grounded both immediately after assert_(D5) AND after subsequent rebuilds!
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    seed_stmt(db, "s-maint-sched", "harbor_maint_schedule", R"(["alice","bob"])",
+              /*audience_authoritative=*/1);
+    ASSERT_EQ(sqlite3_exec(db,
+        "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,"
+        "content_json,version,created_at,updated_at) VALUES("
+        "'c-maint-leg','default','common_ground','alice::bob','{}',"
+        "'{\"grounded\":[\"s-maint-sched\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+        "1,'2026-06-02T00:00:00Z','2026-06-02T00:00:00Z');",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    CommonGroundContainer cg(*adapter);
+    // Maintenance rebuild at D5 BEFORE assert_(D5).
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+
+    starling::tom::CommonGroundWriter writer(*adapter);
+    (void)writer.assert_(conn, "default", "s-maint-sched", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+
+    auto verify = [&]() {
+        const auto d2 = cg.read(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+        ASSERT_EQ(d2.grounded.size(), 1u);
+        EXPECT_NE(d2.grounded[0].find("harbor_maint_schedule"), std::string::npos);
+        EXPECT_TRUE(d2.asserted_unack.empty());
+
+        const auto d5 = cg.read(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+        EXPECT_TRUE(d5.grounded.empty());
+        ASSERT_EQ(d5.asserted_unack.size(), 1u);
+        EXPECT_NE(d5.asserted_unack[0].find("harbor_maint_schedule"), std::string::npos);
+    };
+
+    verify();
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+    verify();
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-06T00:00:00Z");
+    verify();
+}

@@ -1544,11 +1544,16 @@ SharedSourceEventOutcome retain_shared_source_event(
                 struct MemberRecKeys {
                     bool has_covering = false;
                     bool has_joined_le = false;
-                    std::optional<std::string> max_covering;
-                    std::optional<std::string> max_joined_le;
-                    std::optional<std::string> max_any;
+                    std::optional<std::string> min_covering;
+                    std::optional<std::string> min_joined_le;
+                    std::optional<std::string> min_any;
                 };
                 std::map<std::string, MemberRecKeys> comm_member_recs;
+                auto fold_min = [](std::optional<std::string>& dst, const std::string& val) {
+                    if (!dst.has_value() || val < *dst) {
+                        dst = val;
+                    }
+                };
                 auto fold_max = [](std::optional<std::string>& dst, const std::string& val) {
                     if (!dst.has_value() || val > *dst) {
                         dst = val;
@@ -1569,12 +1574,12 @@ SharedSourceEventOutcome retain_shared_source_event(
                         }
                         const auto rec_key = normalize_audit_ts_key(row.recorded_at);
                         if (rec_key.has_value()) {
-                            fold_max(mrec.max_any, *rec_key);
+                            fold_min(mrec.min_any, *rec_key);
                             if (joined_le) {
-                                fold_max(mrec.max_joined_le, *rec_key);
+                                fold_min(mrec.min_joined_le, *rec_key);
                             }
                             if (covers) {
-                                fold_max(mrec.max_covering, *rec_key);
+                                fold_min(mrec.min_covering, *rec_key);
                             }
                         }
                     }
@@ -1586,8 +1591,8 @@ SharedSourceEventOutcome retain_shared_source_event(
                 for (const auto& [member_id, mrec] : comm_member_recs) {
                     (void)member_id;
                     const auto& chosen = mrec.has_covering
-                        ? mrec.max_covering
-                        : (mrec.has_joined_le ? mrec.max_joined_le : mrec.max_any);
+                        ? mrec.min_covering
+                        : (mrec.has_joined_le ? mrec.min_joined_le : mrec.min_any);
                     if (chosen.has_value()) {
                         fold_max(max_comm_rec_key, *chosen);
                     }

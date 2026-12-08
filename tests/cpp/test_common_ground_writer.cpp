@@ -606,3 +606,119 @@ TEST(CommonGroundWriter, LegacyRepairAtExactGroundedAtAndPreActsRowBetweenCreate
         EXPECT_EQ(status_of("2026-06-05T00:00:00Z", "cg-pre-exp"), "");
     }
 }
+
+TEST(CommonGroundWriter, UntaggedRound8SyntheticAckSortsBeforeRepairAndV13NullGroundedAtPreservesHistory) {
+    // 1. Round 9 Finding #4: Untagged Round 8 synthetic acknowledge (actor='', statement_id=s,
+    //    metadata_json='{}', rowid N+1) at exact D2 repair timestamp (rowid N) still resolves
+    //    suspected_diverge on D3 BOTH before AND after a D7 acknowledgment!
+    {
+        auto adapter = open_fresh();
+        auto& conn = adapter->connection();
+        CommonGroundWriter writer(*adapter);
+        ASSERT_EQ(sqlite3_exec(
+            conn.raw(),
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+            "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "salience,affect_json,activation,last_accessed,provenance,perceived_by_json,audience_authoritative,"
+            "created_at,updated_at) VALUES"
+            "('stmt-r8-untag','default','alice','first_person','cognizer','bob','knows','str','x','h-r8-untag',"
+            "'v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input',"
+            "'[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+            "INSERT INTO common_ground("
+            "id,tenant_id,statement_id,status,parties_json,grounded_at,created_at,updated_at) VALUES"
+            "('cg-r8-untag','default','stmt-r8-untag','grounded','[\"alice\",\"bob\"]',"
+            "'2026-06-02T00:00:00Z','2026-06-01T00:00:00Z','2026-06-05T00:00:00Z');"
+            // Genuine D2 repair at lower rowid, untagged synthetic D2 ack at higher rowid, D5 genuine ack.
+            "INSERT INTO grounding_acts("
+            "id,tenant_id,common_ground_id,statement_id,act,actor_cognizer_id,occurred_at,metadata_json) VALUES"
+            "('ga-u-d1','default','cg-r8-untag','stmt-r8-untag','assert','','2026-06-01T00:00:00Z','{}'),"
+            "('ga-u-d2-rep','default','cg-r8-untag','','repair','bob','2026-06-02T00:00:00Z','{}'),"
+            "('ga-u-d2-syn','default','cg-r8-untag','stmt-r8-untag','acknowledge','','2026-06-02T00:00:00Z','{}'),"
+            "('ga-u-d5-ack','default','cg-r8-untag','','acknowledge','bob','2026-06-05T00:00:00Z','{}');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+
+        const auto d3_before = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-03T00:00:00Z");
+        ASSERT_EQ(d3_before.size(), 1u);
+        EXPECT_EQ(d3_before[0].status, "suspected_diverge");
+
+        writer.acknowledge(conn, "cg-r8-untag", "bob", "2026-06-07T00:00:00Z");
+
+        const auto d3_after = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-03T00:00:00Z");
+        ASSERT_EQ(d3_after.size(), 1u);
+        EXPECT_EQ(d3_after[0].status, "suspected_diverge");
+
+        const auto d5_after = common_ground::query(*adapter, "alice", "bob", "default", "2026-06-05T00:00:00Z");
+        ASSERT_EQ(d5_after.size(), 1u);
+        EXPECT_EQ(d5_after[0].status, "grounded");
+    }
+
+    // 2. Round 9 Finding #5: Pre-acts v13 grounded row with grounded_at IS NULL stays grounded
+    //    on D2 BEFORE and AFTER D5 acknowledge, expire, repair, unground, withdraw, and supersede!
+    {
+        auto adapter = open_fresh();
+        auto& conn = adapter->connection();
+        CommonGroundWriter writer(*adapter);
+        ASSERT_EQ(sqlite3_exec(
+            conn.raw(),
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+            "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,"
+            "salience,affect_json,activation,last_accessed,provenance,perceived_by_json,audience_authoritative,"
+            "created_at,updated_at) VALUES"
+            "('s-v13-ack','default','alice','first_person','cognizer','bob','knows','str','a','hv13a','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('s-v13-exp','default','alice','first_person','cognizer','bob','knows','str','e','hv13e','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('s-v13-rep','default','alice','first_person','cognizer','bob','knows','str','r','hv13r','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('s-v13-ung','default','alice','first_person','cognizer','bob','knows','str','u','hv13u','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('s-v13-wdr','default','alice','first_person','cognizer','bob','knows','str','w','hv13w','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('s-v13-sup','default','alice','first_person','cognizer','bob','knows','str','s','hv13s','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('s-v13-new','default','alice','first_person','cognizer','bob','knows','str','n','hv13n','v1','believes','pos',0.9,'2026-06-05T00:00:00Z',0.5,'{}',0.0,'2026-06-05T00:00:00Z','user_input','[\"alice\",\"bob\"]',1,'2026-06-05T00:00:00Z','2026-06-05T00:00:00Z'),"
+            "('s-v13-preexp','default','alice','first_person','cognizer','bob','knows','str','p','hv13p','v1','believes','pos',0.9,'2026-06-01T00:00:00Z',0.5,'{}',0.0,'2026-06-01T00:00:00Z','user_input','[\"alice\",\"bob\"]',1,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z');"
+            "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,grounded_at,created_at,updated_at) VALUES"
+            "('cg-v13-ack','default','s-v13-ack','grounded','[\"alice\",\"bob\"]',NULL,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('cg-v13-exp','default','s-v13-exp','grounded','[\"alice\",\"bob\"]',NULL,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('cg-v13-rep','default','s-v13-rep','grounded','[\"alice\",\"bob\"]',NULL,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('cg-v13-ung','default','s-v13-ung','grounded','[\"alice\",\"bob\"]',NULL,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('cg-v13-wdr','default','s-v13-wdr','grounded','[\"alice\",\"bob\"]',NULL,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            "('cg-v13-sup','default','s-v13-sup','grounded','[\"alice\",\"bob\"]',NULL,'2026-06-01T00:00:00Z','2026-06-01T00:00:00Z'),"
+            // Pre-existing expired v13 row with grounded_at=NULL and only a D5 expire act (read-only fallback path).
+            "('cg-v13-preexp','default','s-v13-preexp','expired','[\"alice\",\"bob\"]',NULL,'2026-06-01T00:00:00Z','2026-06-05T00:00:00Z');"
+            "INSERT INTO grounding_acts(id,tenant_id,common_ground_id,statement_id,act,actor_cognizer_id,occurred_at) VALUES"
+            "('ga-v13-preexp','default','cg-v13-preexp','','expire','policy','2026-06-05T00:00:00Z');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+
+        auto status_of = [&](const std::string& ts, const std::string& cg_id) -> std::string {
+            for (const auto& row : common_ground::query(*adapter, "alice", "bob", "default", ts)) {
+                if (row.id == cg_id) return row.status;
+            }
+            return "";
+        };
+
+        for (const char* id : {"cg-v13-ack", "cg-v13-exp", "cg-v13-rep", "cg-v13-ung",
+                               "cg-v13-wdr", "cg-v13-sup", "cg-v13-preexp"}) {
+            EXPECT_EQ(status_of("2026-06-02T00:00:00Z", id), "grounded") << "before: " << id;
+        }
+
+        writer.acknowledge(conn, "cg-v13-ack", "bob", "2026-06-05T00:00:00Z");
+        writer.expire_ground(conn, "cg-v13-exp", "policy", "2026-06-05T00:00:00Z");
+        writer.repair(conn, "cg-v13-rep", "bob", "2026-06-05T00:00:00Z");
+        writer.unground(conn, "cg-v13-ung", "erasure", "2026-06-05T00:00:00Z");
+        writer.withdraw(conn, "cg-v13-wdr", "alice", "2026-06-05T00:00:00Z");
+        writer.supersede_ground(conn, "cg-v13-sup", "s-v13-new", "2026-06-05T00:00:00Z");
+
+        // Acknowledge preserves D1 as grounded_at rather than overwriting with D5.
+        EXPECT_EQ(scol(conn.raw(), "SELECT grounded_at FROM common_ground WHERE id='cg-v13-ack'"),
+                  "2026-06-01T00:00:00Z");
+
+        for (const char* id : {"cg-v13-ack", "cg-v13-exp", "cg-v13-rep", "cg-v13-ung",
+                               "cg-v13-wdr", "cg-v13-sup", "cg-v13-preexp"}) {
+            EXPECT_EQ(status_of("2026-06-02T00:00:00Z", id), "grounded") << "after D5: " << id;
+        }
+        EXPECT_EQ(status_of("2026-06-05T00:00:00Z", "cg-v13-ack"), "grounded");
+        EXPECT_EQ(status_of("2026-06-05T00:00:00Z", "cg-v13-exp"), "");
+        EXPECT_EQ(status_of("2026-06-05T00:00:00Z", "cg-v13-rep"), "suspected_diverge");
+        EXPECT_EQ(status_of("2026-06-05T00:00:00Z", "cg-v13-ung"), "suspected_diverge");
+        EXPECT_EQ(status_of("2026-06-05T00:00:00Z", "cg-v13-wdr"), "");
+        EXPECT_EQ(status_of("2026-06-05T00:00:00Z", "cg-v13-sup"), "");
+    }
+}

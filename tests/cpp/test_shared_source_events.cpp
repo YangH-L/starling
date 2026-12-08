@@ -1911,6 +1911,29 @@ TEST(SharedSourceEvents, PreMigrationDistinctSecondBackdateBoRejoinAndLegacyV1Re
             "2026-06-03T00:00:00Z", kEpoch, false, "ann");
         EXPECT_EQ(ok_after_rejoin.outcome, "idempotent");
         EXPECT_EQ(ok_after_rejoin.resolved_audience, (std::vector<std::string>{"ann", "bo"}));
+
+        // Round 9 Finding #1: Recording a second OVERLAPPING covering interval for Bo
+        // (joined June 2 while June 1 is still open) AFTER Di's backdated June 1 addition
+        // must NOT inflate max_comm_rec_key (per-member min_covering stays at 10:00:00.100Z)!
+        conn.exec(
+            "UPDATE cognizer_group_membership SET left_at=NULL "
+            "WHERE tenant_id='default' AND group_id='team' AND cognizer_id='bo' "
+            "  AND joined_at='2026-06-01T00:00:00Z';");
+        frontier.record_group_membership(kTenant, "bo", "team", "2026-06-02T00:00:00Z", conn);
+        conn.exec(
+            "UPDATE cognizer_group_membership SET recorded_at='2026-06-03T10:00:09.000000000Z' "
+            "WHERE tenant_id='default' AND group_id='team' AND cognizer_id='bo' "
+            "  AND joined_at='2026-06-02T00:00:00Z';");
+
+        const auto ok_after_overlap = retain_shared_source_event(
+            *adapter, kTenant, "k-p21-premig", {"ann", "bo", "di"}, replay_team,
+            "2026-06-03T00:00:00Z", kEpoch, false, "ann");
+        EXPECT_EQ(ok_after_overlap.outcome, "idempotent");
+        EXPECT_EQ(ok_after_overlap.resolved_audience, (std::vector<std::string>{"ann", "bo"}));
+        EXPECT_THROW((void)retain_shared_source_event(
+                         *adapter, kTenant, "k-p21-premig", {"ann", "bo", "di"}, replay_all,
+                         "2026-06-03T00:00:00Z", kEpoch, false, "ann"),
+                     EventConflict);
     }
 
     // 2. legacy_v1_replay_only=true: matches v1 receipt, rejects missing key (no write),

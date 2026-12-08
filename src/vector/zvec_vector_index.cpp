@@ -128,6 +128,7 @@ ZvecVectorIndex::~ZvecVectorIndex() = default;
 void ZvecVectorIndex::insert(persistence::Connection& conn,
                              std::string_view stmt_id, std::string_view tenant_id,
                              const std::vector<float>& vec) {
+    std::lock_guard<std::mutex> write_lock(write_mu_);
     if (static_cast<int>(vec.size()) != dim_)
         throw std::runtime_error("ZvecVectorIndex::insert: vector dim mismatch (got " +
                                  std::to_string(vec.size()) + ", expect " +
@@ -138,9 +139,17 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
     const std::string encoded_pk = detail::encode_zvec_primary_key(tenant_id, stmt_id);
     const bool has_legacy_alias = (std::string_view(encoded_pk) != stmt_id);
 
-    // Inspect prior state BEFORE mutating SQLite or zvec so a failed legacy-key
-    // delete can cleanly compensate encoded_pk without clobbering prior vectors.
-    std::optional<zvec::Doc> prev_scoped;
+    // Acquire SQLite BEGIN IMMEDIATE write lock BEFORE Fetch so concurrent writers
+    // serialize prior-state inspection, zvec mutation, and SQLite commit.
+    std::optional<persistence::TransactionGuard> tx_guard;
+    if (has_zvec_table) {
+        tx_guard.emplace(conn);
+    }
+
+    // Inspect prior state BEFORE mutating SQLite or zvec so Case A (existing
+    // encoded_pk) can remove the legacy alias before overwriting encoded_pk,
+    // and Case B (bare-only legacy) can cleanly roll back on failed cleanup.
+    bool has_prev_scoped = false;
     std::optional<zvec::Doc> prev_bare;
     if (has_legacy_alias) {
         const std::vector<std::string> fetch_pks{encoded_pk, std::string(stmt_id)};
@@ -149,8 +158,7 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
             const auto& docs_map = fetch.value();
             if (const auto it = docs_map.find(encoded_pk);
                 it != docs_map.end() && it->second != nullptr) {
-                prev_scoped = *it->second;
-                prev_scoped->set_pk(encoded_pk);
+                has_prev_scoped = true;
             }
             if (const auto it = docs_map.find(std::string(stmt_id));
                 it != docs_map.end() && it->second != nullptr) {
@@ -176,13 +184,9 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
                     const int bb = sqlite3_column_bytes(ph.get(), 0);
                     if (bp != nullptr && bb > 0) {
                         std::string blob(static_cast<const char*>(bp), static_cast<std::size_t>(bb));
-                        std::vector<float> old_vec = from_blob(blob);
+                        const std::vector<float> old_vec = from_blob(blob);
                         if (static_cast<int>(old_vec.size()) == dim_) {
-                            zvec::Doc restored;
-                            restored.set_pk(encoded_pk);
-                            restored.set<std::string>("tenant_id", std::string(tenant_id));
-                            restored.set<std::vector<float>>(kVecField, std::move(old_vec));
-                            prev_scoped = std::move(restored);
+                            has_prev_scoped = true;
                         }
                     }
                 }
@@ -193,9 +197,7 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
         }
     }
 
-    std::optional<persistence::TransactionGuard> tx_guard;
     if (has_zvec_table) {
-        tx_guard.emplace(conn);
         const char* sql = has_deleted_col
             ? "INSERT INTO zvec_vectors(tenant_id, stmt_id, vector_blob, deleted) "
               "VALUES(?1, ?2, ?3, 0) "
@@ -217,68 +219,107 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
             throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::insert zvec_vectors step");
     }
 
-    zvec::Doc doc;
-    doc.set_pk(encoded_pk);
-    doc.set<std::string>("tenant_id", std::string(tenant_id));
-    doc.set<std::vector<float>>(kVecField, vec);
-    std::vector<zvec::Doc> docs{std::move(doc)};
-    auto r = coll_->Upsert(docs);
-    if (!r.has_value())
-        throw std::runtime_error("ZvecVectorIndex::insert: " + r.error().message());
-    const auto& upsert_statuses = r.value();
-    if (upsert_statuses.size() != docs.size() || !upsert_statuses[0].ok()) {
-        const std::string err_detail = upsert_statuses.empty()
-            ? "empty write results"
-            : upsert_statuses[0].message();
-        throw std::runtime_error("ZvecVectorIndex::insert: " + err_detail);
-    }
+    auto upsert_scoped = [&]() {
+        zvec::Doc doc;
+        doc.set_pk(encoded_pk);
+        doc.set<std::string>("tenant_id", std::string(tenant_id));
+        doc.set<std::vector<float>>(kVecField, vec);
+        std::vector<zvec::Doc> docs{std::move(doc)};
+        auto r = coll_->Upsert(docs);
+        if (!r.has_value())
+            throw std::runtime_error("ZvecVectorIndex::insert: " + r.error().message());
+        const auto& upsert_statuses = r.value();
+        if (upsert_statuses.size() != docs.size() || !upsert_statuses[0].ok()) {
+            const std::string err_detail = upsert_statuses.empty()
+                ? "empty write results"
+                : upsert_statuses[0].message();
+            throw std::runtime_error("ZvecVectorIndex::insert: " + err_detail);
+        }
+    };
 
-    // Pre-v1 stores used bare stmt_id as the global PK. Remove that alias AFTER
-    // the tenant-scoped upsert succeeds so a failed upsert never deletes the
-    // legacy key, and compensate encoded_pk if legacy-key deletion fails.
-    // A full rebuild is still required to recover historical cross-tenant
-    // collisions because the old key could only retain one tenant's vector.
-    if (has_legacy_alias) {
+    auto delete_legacy_alias = [&]() -> std::optional<std::string> {
         std::vector<std::string> legacy_pks{std::string(stmt_id)};
         auto cleanup = coll_->Delete(legacy_pks);
-        std::optional<std::string> cleanup_err;
         if (!cleanup.has_value()) {
-            cleanup_err = cleanup.error().message();
-        } else {
-            const auto& cleanup_statuses = cleanup.value();
-            if (cleanup_statuses.size() != legacy_pks.size() ||
-                (!cleanup_statuses[0].ok() &&
-                 cleanup_statuses[0].code() != zvec::StatusCode::NOT_FOUND)) {
-                cleanup_err = cleanup_statuses.empty()
-                    ? std::string("empty write results")
-                    : cleanup_statuses[0].message();
-            }
+            return cleanup.error().message();
         }
-        if (cleanup_err.has_value()) {
-            if (prev_scoped.has_value()) {
-                std::vector<zvec::Doc> restore{*prev_scoped};
-                (void)coll_->Upsert(restore);
-            } else {
+        const auto& cleanup_statuses = cleanup.value();
+        if (cleanup_statuses.size() != legacy_pks.size() ||
+            (!cleanup_statuses[0].ok() &&
+             cleanup_statuses[0].code() != zvec::StatusCode::NOT_FOUND)) {
+            return cleanup_statuses.empty()
+                ? std::string("empty write results")
+                : cleanup_statuses[0].message();
+        }
+        return std::nullopt;
+    };
+
+    // Pre-v1 stores used bare stmt_id as the global PK.
+    // Case A (encoded_pk already exists): delete bare alias FIRST so a failed
+    // delete leaves encoded_pk untouched without needing a compensating Upsert,
+    // then Upsert encoded_pk.
+    // Case B (bare-only legacy or no alias): Upsert encoded_pk FIRST so a failed
+    // upsert leaves bare_pk intact and searchable, then delete bare alias and
+    // verify rollback on failure.
+    if (has_legacy_alias && has_prev_scoped) {
+        if (const auto cleanup_err = delete_legacy_alias(); cleanup_err.has_value()) {
+            throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " + *cleanup_err);
+        }
+        upsert_scoped();
+    } else {
+        upsert_scoped();
+        if (has_legacy_alias) {
+            if (const auto cleanup_err = delete_legacy_alias(); cleanup_err.has_value()) {
                 auto undo = coll_->Delete(std::vector<std::string>{encoded_pk});
                 const bool undo_ok = undo.has_value() && !undo.value().empty() &&
                     (undo.value()[0].ok() ||
                      undo.value()[0].code() == zvec::StatusCode::NOT_FOUND);
-                if (!undo_ok && prev_bare.has_value()) {
-                    const auto bare_tenant = prev_bare->get<std::string>("tenant_id");
-                    const auto bare_vec = prev_bare->get<std::vector<float>>(kVecField);
-                    if ((!bare_tenant.has_value() || *bare_tenant == tenant_id) &&
-                        bare_vec.has_value() &&
-                        static_cast<int>(bare_vec->size()) == dim_) {
-                        zvec::Doc fallback_doc;
-                        fallback_doc.set_pk(encoded_pk);
-                        fallback_doc.set<std::string>("tenant_id", std::string(tenant_id));
-                        fallback_doc.set<std::vector<float>>(kVecField, *bare_vec);
-                        std::vector<zvec::Doc> restore_bare{std::move(fallback_doc)};
-                        (void)coll_->Upsert(restore_bare);
+                if (!undo_ok) {
+                    std::string rollback_detail = !undo.has_value()
+                        ? ("undo delete: " + undo.error().message())
+                        : (undo.value().empty()
+                               ? "undo delete: empty write results"
+                               : ("undo delete: " + undo.value()[0].message()));
+                    bool restore_ok = false;
+                    if (prev_bare.has_value()) {
+                        const auto bare_tenant = prev_bare->get<std::string>("tenant_id");
+                        const auto bare_vec = prev_bare->get<std::vector<float>>(kVecField);
+                        if ((!bare_tenant.has_value() || *bare_tenant == tenant_id) &&
+                            bare_vec.has_value() &&
+                            static_cast<int>(bare_vec->size()) == dim_) {
+                            zvec::Doc fallback_doc;
+                            fallback_doc.set_pk(encoded_pk);
+                            fallback_doc.set<std::string>("tenant_id", std::string(tenant_id));
+                            fallback_doc.set<std::vector<float>>(kVecField, *bare_vec);
+                            std::vector<zvec::Doc> restore_bare{std::move(fallback_doc)};
+                            auto res = coll_->Upsert(restore_bare);
+                            restore_ok = res.has_value() && !res.value().empty() &&
+                                         res.value()[0].ok();
+                            if (!restore_ok) {
+                                rollback_detail += "; restore bare vector: ";
+                                if (!res.has_value()) {
+                                    rollback_detail += res.error().message();
+                                } else if (res.value().empty()) {
+                                    rollback_detail += "empty write results";
+                                } else {
+                                    rollback_detail += res.value()[0].message();
+                                }
+                            }
+                        } else {
+                            rollback_detail += "; prior bare vector incompatible for restore";
+                        }
+                    } else {
+                        rollback_detail += "; no prior bare vector to restore";
+                    }
+                    if (!restore_ok) {
+                        throw std::runtime_error(
+                            "ZvecVectorIndex::insert legacy-key cleanup: " + *cleanup_err +
+                            " (rollback failed: " + rollback_detail + ")");
                     }
                 }
+                throw std::runtime_error(
+                    "ZvecVectorIndex::insert legacy-key cleanup: " + *cleanup_err);
             }
-            throw std::runtime_error("ZvecVectorIndex::insert legacy-key cleanup: " + *cleanup_err);
         }
     }
 
@@ -511,6 +552,7 @@ std::size_t ZvecVectorIndex::clear_tenant_external(
         std::string_view tenant_id,
         std::size_t* failed_out,
         const std::unordered_set<std::string>* skip_stmt_ids) {
+    std::lock_guard<std::mutex> write_lock(write_mu_);
     validate_tenant_filter_id(tenant_id);
     if (dim_ <= 0) return 0;
 
@@ -600,6 +642,7 @@ std::size_t ZvecVectorIndex::clear_tenant_external(
 void ZvecVectorIndex::remove(persistence::Connection& conn,
                              std::string_view stmt_id,
                              std::string_view tenant_id) {
+    std::lock_guard<std::mutex> write_lock(write_mu_);
     const bool has_zvec_table = persistence::detail::table_exists(conn.raw(), "zvec_vectors");
     const bool has_deleted_col =
         has_zvec_table && persistence::detail::column_exists(conn.raw(), "zvec_vectors", "deleted");

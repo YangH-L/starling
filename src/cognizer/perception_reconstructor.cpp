@@ -21,6 +21,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 namespace starling::cognizer {
 namespace {
@@ -110,8 +111,13 @@ void PerceptionReconstructor::reconstruct_impl(
         "e.seq, e.location, e.participants_json, s.evidence_json "
         "FROM statements s JOIN episodic_events e "
         "ON e.statement_id=s.id AND e.tenant_id=s.tenant_id "
-        "WHERE s.tenant_id=? AND s.modality='occurred' "
-        "ORDER BY COALESCE(starling_ts_key(s.observed_at), s.observed_at), e.seq";
+        "WHERE s.tenant_id=? "
+        "  AND LOWER(COALESCE(s.modality, '')) = 'occurred' "
+        "  AND COALESCE(s.consolidation_state, '') <> 'forgotten' "
+        "  AND COALESCE(s.review_status, '') NOT IN ('rejected', 'pending_review') "
+        "ORDER BY COALESCE(starling_ts_key(COALESCE(NULLIF(s.observed_at, ''), s.created_at)), "
+        "                  COALESCE(NULLIF(s.observed_at, ''), s.created_at)) ASC, "
+        "         e.seq ASC, s.rowid ASC";
     std::vector<ScanEvent> events;
     {
         sqlite3_stmt* raw = nullptr;
@@ -182,6 +188,16 @@ void PerceptionReconstructor::reconstruct_impl(
     // position (the cabbage->hat->cabbage thrash that made latest_actual / the deepest
     // chain belief pick the label instead of the opened truth).
     std::set<std::string> revealed_themes;
+    std::unordered_map<std::string, std::set<std::string>> reconstructed_by_engram;
+    auto track_reconstructed = [&](const std::string& evidence_json,
+                                   const std::set<std::string>& perceived) {
+        const std::string eng_id = engram_id_of(evidence_json);
+        if (eng_id.empty()) {
+            return;
+        }
+        auto& allowed = reconstructed_by_engram[eng_id];
+        allowed.insert(perceived.begin(), perceived.end());
+    };
     long long position = 0;
     for (const auto& ev : events) {
         const auto evp = participants_of(ev);
@@ -205,6 +221,7 @@ void PerceptionReconstructor::reconstruct_impl(
                     perceived_set.insert(evp[i]);  // the recipient learns the told engram
                 }
             }
+            track_reconstructed(ev.evidence_json, perceived_set);
             record_frontier(frontier.get(), tenant, perceived_set, ev.evidence_json, ev.observed_at, conn_);
             ++position; continue;  // skip presence update and physical witness branch
         } else if (is_presence_change(ev.predicate)) {
@@ -286,8 +303,107 @@ void PerceptionReconstructor::reconstruct_impl(
                 perceived_set.insert(w);
             }
         }
+        track_reconstructed(ev.evidence_json, perceived_set);
         record_frontier(frontier.get(), tenant, perceived_set, ev.evidence_json, ev.observed_at, conn_);
         ++position;
+    }
+    if (adapter_ != nullptr && !reconstructed_by_engram.empty() &&
+        persistence::detail::table_exists(db, "cognizer_presence_log")) {
+        const bool has_source_unit_meta =
+            persistence::detail::table_exists(db, "source_unit_meta");
+        const bool has_source_documents =
+            persistence::detail::table_exists(db, "source_documents");
+        auto is_source_turn_engram = [&](std::string_view engram_id) -> bool {
+            if (has_source_unit_meta) {
+                sqlite3_stmt* sr = nullptr;
+                if (sqlite3_prepare_v2(
+                        db,
+                        "SELECT 1 FROM source_unit_meta "
+                        "WHERE tenant_id = ?1 AND engram_ref = ?2 LIMIT 1",
+                        -1, &sr, nullptr) != SQLITE_OK) {
+                    throw persistence::detail::make_sqlite_error(
+                        db, "PerceptionReconstructor source_unit_meta check prepare");
+                }
+                persistence::StmtHandle sh(sr);
+                persistence::detail::bind_sv(sh.get(), 1, tenant);
+                persistence::detail::bind_sv(sh.get(), 2, engram_id);
+                if (sqlite3_step(sh.get()) == SQLITE_ROW) {
+                    return true;
+                }
+            }
+            if (has_source_documents) {
+                sqlite3_stmt* sr = nullptr;
+                if (sqlite3_prepare_v2(
+                        db,
+                        "SELECT 1 FROM source_documents "
+                        "WHERE tenant_id = ?1 AND engram_ref = ?2 LIMIT 1",
+                        -1, &sr, nullptr) != SQLITE_OK) {
+                    throw persistence::detail::make_sqlite_error(
+                        db, "PerceptionReconstructor source_documents check prepare");
+                }
+                persistence::StmtHandle sh(sr);
+                persistence::detail::bind_sv(sh.get(), 1, tenant);
+                persistence::detail::bind_sv(sh.get(), 2, engram_id);
+                if (sqlite3_step(sh.get()) == SQLITE_ROW) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        sqlite3_stmt* sel_raw = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT id, cognizer_id FROM cognizer_presence_log "
+                "WHERE tenant_id = ?1 AND engram_id = ?2",
+                -1, &sel_raw, nullptr) != SQLITE_OK) {
+            throw persistence::detail::make_sqlite_error(
+                db, "PerceptionReconstructor stale witness select prepare");
+        }
+        persistence::StmtHandle sel_h(sel_raw);
+
+        sqlite3_stmt* del_raw = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "DELETE FROM cognizer_presence_log WHERE tenant_id = ?1 AND id = ?2",
+                -1, &del_raw, nullptr) != SQLITE_OK) {
+            throw persistence::detail::make_sqlite_error(
+                db, "PerceptionReconstructor stale witness delete prepare");
+        }
+        persistence::StmtHandle del_h(del_raw);
+
+        for (const auto& [eng_id, allowed_cognizers] : reconstructed_by_engram) {
+            if (is_source_turn_engram(eng_id)) {
+                continue;
+            }
+            sqlite3_reset(sel_h.get());
+            sqlite3_clear_bindings(sel_h.get());
+            persistence::detail::bind_sv(sel_h.get(), 1, tenant);
+            persistence::detail::bind_sv(sel_h.get(), 2, eng_id);
+            std::vector<std::string> stale_ids;
+            int step_rc = SQLITE_OK;
+            while ((step_rc = sqlite3_step(sel_h.get())) == SQLITE_ROW) {
+                const std::string row_id = persistence::detail::column_text_exact(sel_h.get(), 0);
+                const std::string cog_id = persistence::detail::column_text_exact(sel_h.get(), 1);
+                if (!allowed_cognizers.contains(cog_id)) {
+                    stale_ids.push_back(row_id);
+                }
+            }
+            if (step_rc != SQLITE_DONE) {
+                throw persistence::detail::make_sqlite_error(
+                    db, "PerceptionReconstructor stale witness select step");
+            }
+            for (const auto& stale_id : stale_ids) {
+                sqlite3_reset(del_h.get());
+                sqlite3_clear_bindings(del_h.get());
+                persistence::detail::bind_sv(del_h.get(), 1, tenant);
+                persistence::detail::bind_sv(del_h.get(), 2, stale_id);
+                if (sqlite3_step(del_h.get()) != SQLITE_DONE) {
+                    throw persistence::detail::make_sqlite_error(
+                        db, "PerceptionReconstructor stale witness delete step");
+                }
+            }
+        }
     }
     tx.commit();  // TransactionGuard dtor rolls back unless committed (see episodic_extractor.cpp).
 }

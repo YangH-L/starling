@@ -254,12 +254,13 @@ void CommonGroundContainer::rebuild(
                         continue;
                     }
                     if (!all_ledger_sids.contains(sid)) {
-                        if (seen_bucket.contains(sid)) {
-                            continue;
-                        }
                         if (stmt_is_live(sid)) {
-                            seen_bucket.insert(sid);
-                            out.push_back(sid);
+                            if (seen_bucket.insert(sid).second) {
+                                out.push_back(sid);
+                            }
+                            if (legacy_mat_seen.insert(sid).second) {
+                                legacy_mat_out.push_back(sid);
+                            }
                         }
                         continue;
                     }

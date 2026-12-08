@@ -11,6 +11,7 @@
 // 一致性:Vector 是可重建派生投影,从 vector.embedded 事件异步物化(embedding_worker
 // 已是异步 SAVEPOINT 路径);zvec collection 持久化在 store_path(独立于 SQLite ACID 锚)。
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 
@@ -42,6 +43,7 @@ public:
     void set_max_fetch_k_for_test(int cap) { max_fetch_k_ = cap; }
 
 private:
+    std::mutex write_mu_;
     std::shared_ptr<zvec::Collection> coll_;
     int dim_;
     int max_fetch_k_ = 65536;

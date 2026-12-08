@@ -661,3 +661,68 @@ TEST(PerceptionReconstructor, StrictMultiRoomEnterAndCloseScopePresenceWitnesses
     EXPECT_TRUE(ann_vis.contains("eng-mr1"));
     EXPECT_TRUE(ann_vis.contains("eng-mr2"));
 }
+
+TEST(PerceptionReconstructor, IgnoresRejectedOrForgottenRoomTransfersAndPrunesStaleWitnessesOnRerun) {
+    // 1. Round 9 Finding #8: Rejected AND forgotten room transfers are ignored by fresh reconstruct_strict!
+    {
+        auto a = open_migrated();
+        const char* T = "t-ign-rej-fgt";
+        // Bo enters room; rejected transfer sends Bo to kitchen; forgotten leave removes Bo;
+        // Ann enters room -> Bo is STILL in room and MUST witness Ann's entry!
+        seed_event_engram(*a, T, "rf0", "Bo",  "enter", "room",    "", R"(["Bo"])",  1,
+                          "2026-06-01T00:00:01Z", "eng-rf0", "hrf0");
+        seed_event_engram(*a, T, "rf1", "Bo",  "enter", "kitchen", "", R"(["Bo"])",  2,
+                          "2026-06-01T00:00:02Z", "eng-rf1", "hrf1");
+        seed_event_engram(*a, T, "rf2", "Bo",  "leave", "room",    "", R"(["Bo"])",  3,
+                          "2026-06-01T00:00:03Z", "eng-rf2", "hrf2");
+        seed_event_engram(*a, T, "rf3", "Ann", "enter", "room",    "", R"(["Ann"])", 4,
+                          "2026-06-01T00:00:04Z", "eng-rf3", "hrf3");
+        a->connection().exec(
+            "UPDATE statements SET review_status='rejected' WHERE id='rf1';"
+            "UPDATE statements SET consolidation_state='forgotten' WHERE id='rf2';");
+
+        PerceptionReconstructor recon(a->connection(), *a);
+        recon.reconstruct_strict(T, {});
+
+        starling::cognizer::KnowledgeFrontier frontier(*a);
+        const auto bo_vis = frontier.visible_engrams_at(T, "Bo", "2026-06-02T00:00:00Z");
+        EXPECT_TRUE(bo_vis.contains("eng-rf0"));
+        EXPECT_FALSE(bo_vis.contains("eng-rf1"));
+        EXPECT_FALSE(bo_vis.contains("eng-rf2"));
+        EXPECT_TRUE(bo_vis.contains("eng-rf3"))
+            << "Rejected/forgotten room transfers must not expel Bo from room";
+    }
+
+    // 2. Round 9 Finding #9 Part A: Explicit reconstruct_strict rerun deletes stale erroneous
+    //    witnesses on episodic-only engrams while never touching source-turn engrams!
+    {
+        auto a = open_migrated();
+        const char* T = "t-rerun-prune";
+        seed_event_engram(*a, T, "rp0", "Bo",  "enter", "kitchen", "", R"(["Bo"])",  1,
+                          "2026-06-01T00:00:01Z", "eng-rp0", "hrp0");
+        seed_event_engram(*a, T, "rp1", "Ann", "enter", "room",    "", R"(["Ann"])", 2,
+                          "2026-06-01T00:00:02Z", "eng-rp1", "hrp1");
+        // Seed a source-turn engram with an extra presence row to prove source-turn engrams are untouched.
+        a->connection().exec(
+            "INSERT INTO engrams(id,tenant_id,content_hash,source_kind,ingest_policy,ingest_mode,"
+            "privacy_class,retention_mode,refcount,payload_inline,created_at,adapter_name,source_item_id) VALUES"
+            "('eng-src-turn','t-rerun-prune','hash-src-turn','user_input','auto','whole_record',"
+            "'internal','audit_retain',1,X'7B7D','2026-06-01T00:00:00Z','source_turns','item-src-turn');"
+            "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) VALUES"
+            "('t-rerun-prune','Ann','eng-src-turn','2026-06-01T00:00:00Z');"
+            "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) VALUES"
+            "('p-rp-stale','t-rerun-prune','Bo','eng-rp1','2026-06-01T00:00:02Z','default','authoritative'),"
+            "('p-src-keep','t-rerun-prune','Carol','eng-src-turn','2026-06-01T00:00:00Z','default','authoritative');");
+
+        PerceptionReconstructor recon(a->connection(), *a);
+        recon.reconstruct_strict(T, {});
+
+        starling::cognizer::KnowledgeFrontier frontier(*a);
+        const auto bo_vis = frontier.visible_engrams_at(T, "Bo", "2026-06-02T00:00:00Z");
+        EXPECT_TRUE(bo_vis.contains("eng-rp0"));
+        EXPECT_FALSE(bo_vis.contains("eng-rp1"))
+            << "reconstruct_strict rerun must prune stale Bo witness row on episodic-only eng-rp1";
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Carol", "2026-06-02T00:00:00Z")
+                        .contains("eng-src-turn"));
+    }
+}

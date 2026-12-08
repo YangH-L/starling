@@ -398,6 +398,7 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
         return false;
     }
     std::unordered_set<std::string> ps_events;
+    std::unordered_set<std::string> any_ps_events;
     if (table_exists(db, "perception_state")) {
         sqlite3_stmt* ps_raw = nullptr;
         if (sqlite3_prepare_v2(
@@ -412,6 +413,21 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
                 const std::string ev_id = column_text_exact(ps_h.get(), 0);
                 if (!ev_id.empty()) {
                     ps_events.insert(ev_id);
+                }
+            }
+        }
+        sqlite3_stmt* any_raw = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT DISTINCT source_event_id FROM perception_state "
+                "WHERE tenant_id = ?1 AND source_event_id IS NOT NULL AND source_event_id <> ''",
+                -1, &any_raw, nullptr) == SQLITE_OK) {
+            StmtHandle any_h(any_raw);
+            bind_sv(any_h.get(), 1, tenant_id);
+            while (sqlite3_step(any_h.get()) == SQLITE_ROW) {
+                const std::string ev_id = column_text_exact(any_h.get(), 0);
+                if (!ev_id.empty()) {
+                    any_ps_events.insert(ev_id);
                 }
             }
         }
@@ -504,20 +520,37 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
         }
     }
 
-    bool initially_present = false;
-    for (std::size_t j = 0; j < first_move_idx; ++j) {
-        if (rows[j].is_tell) {
+    // An agent in initial_present starts with agent_room == "" (same_scene with
+    // any room), so it must receive a perception_state row for every non-tell
+    // event that emitted perception_state before its first enter/leave. Missing
+    // any such event disproves initial presence (e.g. a one-event participant).
+    bool disproved_initial = false;
+    for (std::size_t k = 0; k < first_move_idx; ++k) {
+        if (rows[k].is_tell) {
             continue;
         }
-        const bool involves = row_involves(rows[j], cog_key);
-        const bool has_ps = ps_events.contains(rows[j].sid);
-        if (has_ps && !involves) {
-            initially_present = true;
+        if (any_ps_events.contains(rows[k].sid) && !ps_events.contains(rows[k].sid)) {
+            disproved_initial = true;
             break;
         }
-        if (j < *target_idx && (has_ps || involves)) {
-            initially_present = true;
-            break;
+    }
+
+    bool initially_present = false;
+    if (!disproved_initial) {
+        for (std::size_t j = 0; j < first_move_idx; ++j) {
+            if (rows[j].is_tell) {
+                continue;
+            }
+            const bool involves = row_involves(rows[j], cog_key);
+            const bool has_ps = ps_events.contains(rows[j].sid);
+            if (has_ps && !involves) {
+                initially_present = true;
+                break;
+            }
+            if (j < *target_idx && (has_ps || involves)) {
+                initially_present = true;
+                break;
+            }
         }
     }
 
@@ -589,6 +622,7 @@ void collect_witnesses(sqlite3* db,
                        std::string_view cognizer_id,
                        std::string_view engram_id,
                        bool include_statements,
+                       bool trust_presence_log,
                        EngramWitnessResult& res) {
     if (cognizer_id.empty() || engram_id.empty()) {
         return;
@@ -687,7 +721,8 @@ void collect_witnesses(sqlite3* db,
     // when witness_provenance exists and explicitly certifies non-legacy/non-inferred
     // provenance; frozen pre-0042 databases have no witness_provenance column and must
     // treat every historical row as 'legacy'.
-    if (table_exists(db, "cognizer_presence_log") &&
+    if (trust_presence_log &&
+        table_exists(db, "cognizer_presence_log") &&
         column_exists(db, "cognizer_presence_log", "witness_provenance")) {
         const char* presence_sql =
             "SELECT cognizer_id, COALESCE(observed_at, '') FROM cognizer_presence_log "
@@ -874,7 +909,8 @@ NonStatementWitness check_non_statement_witness(sqlite3* db,
                                                 std::string_view engram_id) {
     EngramWitnessResult full;
     collect_witnesses(db, tenant_id, cognizer_id, engram_id,
-                      /*include_statements=*/false, full);
+                      /*include_statements=*/false,
+                      /*trust_presence_log=*/true, full);
     return NonStatementWitness{
         .saw_metadata = full.saw_engram_metadata || full.engram_exists,
         .has_witness_metadata = full.saw_engram_metadata,
@@ -886,10 +922,12 @@ NonStatementWitness check_non_statement_witness(sqlite3* db,
 EngramWitnessResult evaluate_engram_witness(sqlite3* db,
                                             std::string_view tenant_id,
                                             std::string_view cognizer_id,
-                                            std::string_view engram_id) {
+                                            std::string_view engram_id,
+                                            bool trust_presence_log) {
     EngramWitnessResult res;
     collect_witnesses(db, tenant_id, cognizer_id, engram_id,
-                      /*include_statements=*/true, res);
+                      /*include_statements=*/true,
+                      trust_presence_log, res);
     return res;
 }
 

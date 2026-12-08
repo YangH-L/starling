@@ -51,7 +51,8 @@ struct ExplicitToldWitnessResult {
     sqlite3* db,
     std::string_view tenant_id,
     std::string_view cognizer_id,
-    std::string_view engram_id);
+    std::string_view engram_id,
+    bool trust_presence_log = true);
 
 // Evaluates an `explicit_told` frontier grant against non-statement witness metadata
 // and the granting statement's own authority so unrelated statements referencing the
