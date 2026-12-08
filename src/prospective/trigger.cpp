@@ -46,7 +46,9 @@ std::string map_op(const std::string& op) {
 
 bool eval_time(const nlohmann::json& spec, const TriggerContext& ctx) {
     auto at = spec.value("at", std::string());
-    if (at.empty()) return false;
+    if (at.empty()) {
+        return false;
+    }
     if (const auto cmp = persistence::try_compare_timestamps(at, ctx.now_iso)) {
         return *cmp <= 0;
     }

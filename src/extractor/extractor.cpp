@@ -376,23 +376,23 @@ std::vector<std::string> canonicalize_audience(
     }
     std::set<std::string> merged;
     for (const auto& entry : raw) {
-        std::string_view sv(entry);
-        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
-            sv.remove_prefix(1);
+        std::string_view trimmed(entry);
+        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
+            trimmed.remove_prefix(1);
         }
-        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
-            sv.remove_suffix(1);
+        while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) {
+            trimmed.remove_suffix(1);
         }
-        if (sv.empty()) {
+        if (trimmed.empty()) {
             if (reject_empty) {
                 throw std::invalid_argument("remember_event: audience entries must be nonempty");
             }
             continue;
         }
-        if (persistence::detail::has_disallowed_control_bytes(sv)) {
+        if (persistence::detail::has_disallowed_control_bytes(trimmed)) {
             throw std::invalid_argument("remember_event: audience entries must not contain control bytes");
         }
-        merged.emplace(sv);
+        merged.emplace(trimmed);
     }
     return {merged.begin(), merged.end()};
 }
@@ -1008,7 +1008,7 @@ ExtractionRunResult Extractor::persist(
                 audience_authoritative = true;
             } else if (!interlocutor.empty()) {
                 std::vector<std::string> pair{std::string(holder_id), std::string(interlocutor)};
-                std::sort(pair.begin(), pair.end());
+                std::ranges::sort(pair);
                 stmt.perceived_by = std::move(pair);
             } else if (stmt.perceived_by.empty()) {
                 stmt.perceived_by = {std::string(holder_id)};
@@ -1016,8 +1016,7 @@ ExtractionRunResult Extractor::persist(
 
             const bool subject_in_perceived_by =
                 !stmt.subject_id.empty() &&
-                std::find(stmt.perceived_by.begin(), stmt.perceived_by.end(), stmt.subject_id) !=
-                    stmt.perceived_by.end();
+                std::ranges::find(stmt.perceived_by, stmt.subject_id) != stmt.perceived_by.end();
             if (!policy_.semantic_claim_contract && policy_.attribute_first_order_mental_to_holder
                     && stmt.llm_nesting_depth == 0
                     && is_first_order_desire(stmt.modality, stmt.predicate)
@@ -1031,12 +1030,11 @@ ExtractionRunResult Extractor::persist(
             }
 
             if (!interlocutor.empty() && stmt.holder_id != interlocutor &&
-                std::find(stmt.perceived_by.begin(), stmt.perceived_by.end(), stmt.holder_id) !=
-                    stmt.perceived_by.end() &&
-                std::find(stmt.perceived_by.begin(), stmt.perceived_by.end(),
-                          std::string(interlocutor)) != stmt.perceived_by.end()) {
+                std::ranges::find(stmt.perceived_by, stmt.holder_id) != stmt.perceived_by.end() &&
+                std::ranges::find(stmt.perceived_by, std::string(interlocutor)) !=
+                    stmt.perceived_by.end()) {
                 std::vector<std::string> pair{stmt.holder_id, std::string(interlocutor)};
-                std::sort(pair.begin(), pair.end());
+                std::ranges::sort(pair);
                 stmt.scope_parties = std::move(pair);
             } else {
                 stmt.scope_parties.clear();

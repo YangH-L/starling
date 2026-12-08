@@ -860,8 +860,8 @@ bool stat_file_strict(const std::string& path, struct stat& st_out) {
 // ---- 世界统计与快照（W2） --------------------------------------------------
 
 std::string snapshot_world_time(const std::string& db_path, const std::string& tenant) {
-    struct stat st{};
-    if (!stat_file_strict(db_path, st)) { return {}; }
+    struct stat file_stat{};
+    if (!stat_file_strict(db_path, file_stat)) { return {}; }
     try {
         const auto handle = open_read_only(db_path);
         return world_time_on(handle.get(), tenant);
@@ -879,9 +879,9 @@ WorldStats world_stats(const std::string& db_path, const std::string& tenant) {
 WorldStats world_stats(const std::string& db_path, const std::string& tenant,
                        persistence::ReadOnlyFreeze freeze) {
     WorldStats stats;
-    struct stat st{};
-    if (!stat_file_strict(db_path, st)) { return stats; }
-    stats.db_bytes += static_cast<std::int64_t>(st.st_size);
+    struct stat file_stat{};
+    if (!stat_file_strict(db_path, file_stat)) { return stats; }
+    stats.db_bytes += static_cast<std::int64_t>(file_stat.st_size);
     struct stat wal_st{};
     if (stat_file_strict(db_path + "-wal", wal_st)) {
         stats.db_bytes += static_cast<std::int64_t>(wal_st.st_size);
@@ -905,8 +905,8 @@ WorldStats world_stats(const std::string& db_path, const std::string& tenant,
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 std::string world_digest(const std::string& db_path, const std::string& tenant,
                          persistence::ReadOnlyFreeze freeze) {
-    struct stat st{};
-    if (!stat_file_strict(db_path, st)) { return {}; }
+    struct stat file_stat{};
+    if (!stat_file_strict(db_path, file_stat)) { return {}; }
     try {
         return digest_of_file(db_path, tenant, freeze);
     } catch (const WorldStoreError&) {
@@ -924,8 +924,8 @@ void verify_world_tenant(const std::string& db_path, const std::string& tenant) 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 void verify_world_tenant(const std::string& db_path, const std::string& tenant,
                          persistence::ReadOnlyFreeze freeze) {
-    struct stat st{};
-    if (!stat_file_strict(db_path, st)) { return; }   // 新世界：库留到首次激活才建
+    struct stat file_stat{};
+    if (!stat_file_strict(db_path, file_stat)) { return; }   // 新世界：库留到首次激活才建
     try {
         const auto handle = open_read_only(db_path, freeze);
         std::vector<std::string> tables;

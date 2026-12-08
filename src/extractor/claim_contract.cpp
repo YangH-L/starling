@@ -183,7 +183,6 @@ Json source_turn_with_audience(const Json& turn, bool allow_observer_only,
                                   /*allow_empty_speaker=*/allow_observer_only);
         fields(turn,{"speaker","text","audience","session_id","turn_index","provenance","turn_id","observed_at"});
         const std::string raw_speaker = result.at("speaker").get<std::string>();
-        const std::string speaker_val(trim(raw_speaker));
         if (!preserve_historical_bytes) {
             require(raw_speaker.find('\0') == std::string::npos,
                     "source_span_failure", "speaker contains invalid NUL byte");
@@ -210,8 +209,8 @@ Json source_turn_with_audience(const Json& turn, bool allow_observer_only,
             std::string who(trim(raw));   // trim 返回 view，必须拷成 string 再存
             require(!who.empty(),"source_span_failure","audience entries must be non-empty strings");
             if (require_explicit_tz) {
-                const bool raw_has_non_space_ctrl = std::ranges::any_of(raw, [](unsigned char ch) {
-                    return (ch < 0x20U || ch == 0x7FU) && ch != '\t';
+                const bool raw_has_non_space_ctrl = std::ranges::any_of(raw, [](unsigned char chr) {
+                    return (chr < 0x20U || chr == 0x7FU) && chr != '\t';
                 });
                 require(!raw_has_non_space_ctrl &&
                             !persistence::detail::has_disallowed_control_bytes(who),
@@ -264,8 +263,11 @@ Json source_turn_with_audience(const Json& turn, bool allow_observer_only,
             const std::string raw_obs = result["observed_at"].get<std::string>();
             if (require_explicit_tz) {
                 const auto norm = normalize_explicit_utc_time(raw_obs);
-                require(norm.has_value(), "source_span_failure",
+                if (!norm.has_value()) {
+                    throw ContractError(
+                        "source_span_failure",
                         "observed_at in source-turn v3/v4 must include an explicit UTC or offset timezone");
+                }
                 result["observed_at"] = *norm;
             } else {
                 // Historical stored v3/v4 turns from schema 40 may lack an explicit timezone suffix;

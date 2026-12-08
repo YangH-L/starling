@@ -35,7 +35,7 @@ bool json_array_members(std::string_view json_text, std::unordered_set<std::stri
     }
     for (const auto& item : parsed) {
         if (item.is_string()) {
-            const std::string& who = item.get_ref<const std::string&>();
+            const auto& who = item.get_ref<const std::string&>();
             if (!who.empty()) {
                 out.insert(who);
             }
@@ -54,64 +54,68 @@ std::vector<std::string> extract_engram_refs(std::string_view evidence_json) {
         return out;
     }
     for (const auto& item : parsed) {
-        if (!item.is_object()) continue;
-        if (const auto it = item.find("engram_ref");
-            it != item.end() && it->is_string() && !it->get_ref<const std::string&>().empty()) {
-            out.push_back(it->get_ref<const std::string&>());
-        } else if (const auto it2 = item.find("engram_id");
-                   it2 != item.end() && it2->is_string() &&
-                   !it2->get_ref<const std::string&>().empty()) {
-            out.push_back(it2->get_ref<const std::string&>());
+        if (!item.is_object()) {
+            continue;
+        }
+        if (const auto ref_it = item.find("engram_ref");
+            ref_it != item.end() && ref_it->is_string() &&
+            !ref_it->get_ref<const std::string&>().empty()) {
+            out.push_back(ref_it->get_ref<const std::string&>());
+        } else if (const auto id_it = item.find("engram_id");
+                   id_it != item.end() && id_it->is_string() &&
+                   !id_it->get_ref<const std::string&>().empty()) {
+            out.push_back(id_it->get_ref<const std::string&>());
         }
     }
     return out;
 }
 
-bool any_evidence_erased(sqlite3* db,
+bool any_evidence_erased(sqlite3* raw_db,
                          std::string_view tenant_id,
                          const std::vector<std::string>& engram_refs) {
-    if (engram_refs.empty() || !table_exists(db, "engrams")) {
+    if (engram_refs.empty() || !table_exists(raw_db, "engrams")) {
         return false;
     }
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(
-            db,
+            raw_db,
             "SELECT 1 FROM engrams WHERE tenant_id = ?1 AND id = ?2 "
             "AND erased_at IS NOT NULL LIMIT 1",
             -1, &raw, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtHandle h(raw);
-    for (const auto& eng : engram_refs) {
-        sqlite3_reset(h.get());
-        sqlite3_clear_bindings(h.get());
-        bind_sv(h.get(), 1, tenant_id);
-        bind_sv(h.get(), 2, eng);
-        if (sqlite3_step(h.get()) == SQLITE_ROW) {
-            return true;
-        }
-    }
-    return false;
+    StmtHandle stmt(raw);
+    return std::ranges::any_of(engram_refs, [&](const std::string& eng) {
+        sqlite3_reset(stmt.get());
+        sqlite3_clear_bindings(stmt.get());
+        bind_sv(stmt.get(), 1, tenant_id);
+        bind_sv(stmt.get(), 2, eng);
+        return sqlite3_step(stmt.get()) == SQLITE_ROW;
+    });
 }
 
-bool ts_le_as_of(std::string_view ts, std::string_view as_of) {
-    if (ts.empty() || as_of.empty()) return true;
-    const auto cmp = persistence::try_compare_timestamps(ts, as_of);
+bool ts_le_as_of(std::string_view timestamp, std::string_view as_of) {
+    if (timestamp.empty() || as_of.empty()) {
+        return true;
+    }
+    const auto cmp = persistence::try_compare_timestamps(timestamp, as_of);
     return cmp.has_value() && *cmp <= 0;
 }
 
-bool ts_gt_as_of(std::string_view ts, std::string_view as_of) {
-    if (ts.empty() || as_of.empty()) return true;
-    const auto cmp = persistence::try_compare_timestamps(ts, as_of);
+bool ts_gt_as_of(std::string_view timestamp, std::string_view as_of) {
+    if (timestamp.empty() || as_of.empty()) {
+        return true;
+    }
+    const auto cmp = persistence::try_compare_timestamps(timestamp, as_of);
     return cmp.has_value() && *cmp > 0;
 }
 
-bool has_explicit_not_told_for_stmt(sqlite3* db,
+bool has_explicit_not_told_for_stmt(sqlite3* raw_db,
                                      std::string_view tenant_id,
                                      std::string_view party,
                                      std::string_view statement_id,
                                      std::string_view as_of) {
-    if (!table_exists(db, "cognizer_frontier_facts") || statement_id.empty()) {
+    if (!table_exists(raw_db, "cognizer_frontier_facts") || statement_id.empty()) {
         return false;
     }
     const char* sql = as_of.empty()
@@ -125,25 +129,25 @@ bool has_explicit_not_told_for_stmt(sqlite3* db,
           "  AND starling_ts_key(asserted_at) IS NOT NULL "
           "  AND starling_ts_key(asserted_at) <= starling_ts_key(?4) LIMIT 1";
     sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(raw_db, sql, -1, &raw, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtHandle h(raw);
-    bind_sv(h.get(), 1, tenant_id);
-    bind_sv(h.get(), 2, party);
-    bind_sv(h.get(), 3, statement_id);
+    StmtHandle stmt(raw);
+    bind_sv(stmt.get(), 1, tenant_id);
+    bind_sv(stmt.get(), 2, party);
+    bind_sv(stmt.get(), 3, statement_id);
     if (!as_of.empty()) {
-        bind_sv(h.get(), 4, as_of);
+        bind_sv(stmt.get(), 4, as_of);
     }
-    return sqlite3_step(h.get()) == SQLITE_ROW;
+    return sqlite3_step(stmt.get()) == SQLITE_ROW;
 }
 
-bool has_explicit_not_told_for_engram(sqlite3* db,
+bool has_explicit_not_told_for_engram(sqlite3* raw_db,
                                        std::string_view tenant_id,
                                        std::string_view party,
                                        std::string_view engram_id,
                                        std::string_view as_of) {
-    if (!table_exists(db, "cognizer_frontier_facts") || engram_id.empty()) {
+    if (!table_exists(raw_db, "cognizer_frontier_facts") || engram_id.empty()) {
         return false;
     }
     const char* sql = as_of.empty()
@@ -157,17 +161,17 @@ bool has_explicit_not_told_for_engram(sqlite3* db,
           "  AND starling_ts_key(asserted_at) IS NOT NULL "
           "  AND starling_ts_key(asserted_at) <= starling_ts_key(?4) LIMIT 1";
     sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(raw_db, sql, -1, &raw, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtHandle h(raw);
-    bind_sv(h.get(), 1, tenant_id);
-    bind_sv(h.get(), 2, party);
-    bind_sv(h.get(), 3, engram_id);
+    StmtHandle stmt(raw);
+    bind_sv(stmt.get(), 1, tenant_id);
+    bind_sv(stmt.get(), 2, party);
+    bind_sv(stmt.get(), 3, engram_id);
     if (!as_of.empty()) {
-        bind_sv(h.get(), 4, as_of);
+        bind_sv(stmt.get(), 4, as_of);
     }
-    return sqlite3_step(h.get()) == SQLITE_ROW;
+    return sqlite3_step(stmt.get()) == SQLITE_ROW;
 }
 
 }  // namespace
@@ -188,8 +192,8 @@ bool statement_is_eligible_for_parties(
         !persistence::canonical_utc_timestamp_key(as_of_iso8601).has_value()) {
         return false;
     }
-    sqlite3* db = adapter.connection().raw();
-    const bool has_auth_col = column_exists(db, "statements", "audience_authoritative");
+    sqlite3* raw_db = adapter.connection().raw();
+    const bool has_auth_col = column_exists(raw_db, "statements", "audience_authoritative");
     const char* sql = has_auth_col
         ? "SELECT COALESCE(holder_id, ''), consolidation_state, review_status, "
           "       COALESCE(observed_at, ''), COALESCE(valid_from, ''), COALESCE(valid_to, ''), "
@@ -202,24 +206,24 @@ bool statement_is_eligible_for_parties(
           "       0 "
           "FROM statements WHERE id = ?1 AND tenant_id = ?2 LIMIT 1";
     sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(raw_db, sql, -1, &raw, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtHandle h(raw);
-    bind_sv(h.get(), 1, statement_id);
-    bind_sv(h.get(), 2, tenant_id);
-    if (sqlite3_step(h.get()) != SQLITE_ROW) {
+    StmtHandle stmt(raw);
+    bind_sv(stmt.get(), 1, statement_id);
+    bind_sv(stmt.get(), 2, tenant_id);
+    if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
         return false;
     }
 
-    const std::string state = column_text_exact(h.get(), 1);
-    const std::string review = column_text_exact(h.get(), 2);
-    const std::string observed_at = column_text_exact(h.get(), 3);
-    const std::string valid_from = column_text_exact(h.get(), 4);
-    const std::string valid_to = column_text_exact(h.get(), 5);
-    const std::string pb_json = column_text_exact(h.get(), 6);
-    const std::string ev_json = column_text_exact(h.get(), 7);
-    const bool aud_auth = sqlite3_column_int(h.get(), 8) != 0;
+    const std::string state = column_text_exact(stmt.get(), 1);
+    const std::string review = column_text_exact(stmt.get(), 2);
+    const std::string observed_at = column_text_exact(stmt.get(), 3);
+    const std::string valid_from = column_text_exact(stmt.get(), 4);
+    const std::string valid_to = column_text_exact(stmt.get(), 5);
+    const std::string pb_json = column_text_exact(stmt.get(), 6);
+    const std::string ev_json = column_text_exact(stmt.get(), 7);
+    const bool aud_auth = sqlite3_column_int(stmt.get(), 8) != 0;
 
     if (state == "forgotten") {
         return false;
@@ -243,11 +247,11 @@ bool statement_is_eligible_for_parties(
     }
 
     const auto eng_refs = extract_engram_refs(ev_json);
-    if (any_evidence_erased(db, tenant_id, eng_refs)) {
+    if (any_evidence_erased(raw_db, tenant_id, eng_refs)) {
         return false;
     }
     for (const auto& party : parties) {
-        if (has_explicit_not_told_for_stmt(db, tenant_id, party, statement_id, as_of_iso8601)) {
+        if (has_explicit_not_told_for_stmt(raw_db, tenant_id, party, statement_id, as_of_iso8601)) {
             return false;
         }
     }
@@ -266,7 +270,7 @@ bool statement_is_eligible_for_parties(
                 bool any_unblocked = false;
                 for (const auto& eng : eng_refs) {
                     if (!has_explicit_not_told_for_engram(
-                            db, tenant_id, party, eng, as_of_iso8601)) {
+                            raw_db, tenant_id, party, eng, as_of_iso8601)) {
                         any_unblocked = true;
                         break;
                     }
@@ -296,16 +300,16 @@ bool statement_is_eligible_for_parties(
     for (const auto& party : parties) {
         bool party_witnessed = false;
         for (const auto& eng : eng_refs) {
-            if (has_explicit_not_told_for_engram(db, tenant_id, party, eng, as_of_iso8601)) {
+            if (has_explicit_not_told_for_engram(raw_db, tenant_id, party, eng, as_of_iso8601)) {
                 continue;
             }
-            const auto w = cognizer::check_non_statement_witness(db, tenant_id, party, eng);
-            if (!w.authorized) {
+            const auto witness = cognizer::check_non_statement_witness(raw_db, tenant_id, party, eng);
+            if (!witness.authorized) {
                 continue;
             }
             if (!as_of_iso8601.empty()) {
-                if (!w.earliest_witness_ts.has_value() || w.earliest_witness_ts->empty() ||
-                    !ts_le_as_of(*w.earliest_witness_ts, as_of_iso8601)) {
+                if (!witness.earliest_witness_ts.has_value() || witness.earliest_witness_ts->empty() ||
+                    !ts_le_as_of(*witness.earliest_witness_ts, as_of_iso8601)) {
                     continue;
                 }
             }
@@ -320,7 +324,7 @@ bool statement_is_eligible_for_parties(
 }
 
 CommonGroundHistoricalState resolve_state_as_of(
-    sqlite3* db,
+    sqlite3* raw_db,
     std::string_view tenant_id,
     std::string_view cg_id,
     std::string_view cur_status,
@@ -338,10 +342,10 @@ CommonGroundHistoricalState resolve_state_as_of(
         return CommonGroundHistoricalState{"", true};
     }
 
-    if (table_exists(db, "grounding_acts")) {
+    if (table_exists(raw_db, "grounding_acts")) {
         sqlite3_stmt* acts_raw = nullptr;
         if (sqlite3_prepare_v2(
-                db,
+                raw_db,
                 "SELECT act FROM grounding_acts "
                 "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
                 "  AND starling_ts_key(?3) IS NOT NULL "
@@ -390,7 +394,7 @@ CommonGroundHistoricalState resolve_state_as_of(
                     {
                         sqlite3_stmt* chk_raw = nullptr;
                         if (sqlite3_prepare_v2(
-                                db,
+                                raw_db,
                                 "SELECT 1 FROM grounding_acts "
                                 "WHERE tenant_id = ?1 AND common_ground_id = ?2 AND act = 'acknowledge' "
                                 "  AND starling_ts_key(?3) IS NOT NULL "
@@ -407,7 +411,7 @@ CommonGroundHistoricalState resolve_state_as_of(
                     if (!has_ack_by_grounded) {
                         sqlite3_stmt* dg_raw = nullptr;
                         if (sqlite3_prepare_v2(
-                                db,
+                                raw_db,
                                 "SELECT 1 FROM grounding_acts "
                                 "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
                                 "  AND act IN ('repair','unground','timeout','withdraw','expire') "
@@ -436,7 +440,7 @@ CommonGroundHistoricalState resolve_state_as_of(
                     ts_le_as_of(updated_at, as_of_iso8601)) {
                     sqlite3_stmt* latest_raw = nullptr;
                     if (sqlite3_prepare_v2(
-                            db,
+                            raw_db,
                             "SELECT act FROM grounding_acts "
                             "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
                             "ORDER BY starling_ts_key(occurred_at) DESC, "
@@ -466,7 +470,7 @@ CommonGroundHistoricalState resolve_state_as_of(
             // erases valid earlier history at as_of.
             sqlite3_stmt* fut_raw = nullptr;
             if (sqlite3_prepare_v2(
-                    db,
+                    raw_db,
                     "SELECT act FROM grounding_acts "
                     "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
                     "  AND starling_ts_key(?3) IS NOT NULL "

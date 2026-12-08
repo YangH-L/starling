@@ -339,7 +339,7 @@ CommitmentStateRow read_commitment_state(persistence::Connection& conn,
 
 // Mark a trigger fired along with its exact firing timestamp when column is present.
 void mark_trigger_fired(persistence::Connection& conn,
-                        std::string_view id,
+                        std::string_view trigger_id,
                         std::string_view now_iso) {
     const bool has_fired_at =
         persistence::detail::column_exists(conn.raw(), "commitment_triggers", "fired_at");
@@ -352,9 +352,9 @@ void mark_trigger_fired(persistence::Connection& conn,
     StmtHandle h(raw);
     if (has_fired_at) {
         bind_sv(h.get(), 1, now_iso);
-        bind_sv(h.get(), 2, id);
+        bind_sv(h.get(), 2, trigger_id);
     } else {
-        bind_sv(h.get(), 1, id);
+        bind_sv(h.get(), 1, trigger_id);
     }
     sqlite3_step(h.get());
 }

@@ -106,37 +106,37 @@ bool ts_le(std::string_view lhs, std::string_view rhs) {
     return cmp.has_value() && *cmp <= 0;
 }
 
-CommonGroundPreState read_cg_pre_state(sqlite3* db,
+CommonGroundPreState read_cg_pre_state(sqlite3* raw_db,
                                        std::string_view cg_id,
                                        const char* err_ctx) {
-    const char* q =
+    const char* sql =
         "SELECT tenant_id, status, COALESCE(grounded_at, ''), "
         "       COALESCE(statement_id, ''), COALESCE(created_at, ''), "
         "       COALESCE(updated_at, ''), COALESCE(superseded_by, ''), "
         "       COALESCE(parties_json, '[]') "
         "FROM common_ground WHERE id=? LIMIT 1";
     sqlite3_stmt* qraw = nullptr;
-    if (sqlite3_prepare_v2(db, q, -1, &qraw, nullptr) != SQLITE_OK) {
-        throw make_sqlite_error(db, err_ctx);
+    if (sqlite3_prepare_v2(raw_db, sql, -1, &qraw, nullptr) != SQLITE_OK) {
+        throw make_sqlite_error(raw_db, err_ctx);
     }
-    StmtHandle qh(qraw);
-    bind_sv(qh.get(), 1, cg_id);
+    StmtHandle stmt(qraw);
+    bind_sv(stmt.get(), 1, cg_id);
     CommonGroundPreState pre;
-    if (sqlite3_step(qh.get()) == SQLITE_ROW) {
+    if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
         pre.found = true;
-        pre.tenant_id = persistence::detail::column_text_exact(qh.get(), 0);
-        pre.status = persistence::detail::column_text_exact(qh.get(), 1);
-        pre.grounded_at = persistence::detail::column_text_exact(qh.get(), 2);
-        pre.statement_id = persistence::detail::column_text_exact(qh.get(), 3);
-        pre.created_at = persistence::detail::column_text_exact(qh.get(), 4);
-        pre.updated_at = persistence::detail::column_text_exact(qh.get(), 5);
-        pre.superseded_by = persistence::detail::column_text_exact(qh.get(), 6);
-        pre.parties_json = persistence::detail::column_text_exact(qh.get(), 7);
+        pre.tenant_id = persistence::detail::column_text_exact(stmt.get(), 0);
+        pre.status = persistence::detail::column_text_exact(stmt.get(), 1);
+        pre.grounded_at = persistence::detail::column_text_exact(stmt.get(), 2);
+        pre.statement_id = persistence::detail::column_text_exact(stmt.get(), 3);
+        pre.created_at = persistence::detail::column_text_exact(stmt.get(), 4);
+        pre.updated_at = persistence::detail::column_text_exact(stmt.get(), 5);
+        pre.superseded_by = persistence::detail::column_text_exact(stmt.get(), 6);
+        pre.parties_json = persistence::detail::column_text_exact(stmt.get(), 7);
     }
     return pre;
 }
 
-void backfill_legacy_timeout_if_missing(sqlite3* db,
+void backfill_legacy_timeout_if_missing(sqlite3* raw_db,
                                         std::string_view tenant_id,
                                         std::string_view cg_id,
                                         std::string_view old_status,
@@ -150,7 +150,7 @@ void backfill_legacy_timeout_if_missing(sqlite3* db,
     }
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(
-            db,
+            raw_db,
             "SELECT act FROM grounding_acts "
             "WHERE tenant_id = ?1 AND common_ground_id = ?2 "
             "ORDER BY starling_ts_key(occurred_at) DESC, "
@@ -163,21 +163,21 @@ void backfill_legacy_timeout_if_missing(sqlite3* db,
             "  END DESC, "
             "  rowid DESC LIMIT 1",
             -1, &raw, nullptr) != SQLITE_OK) {
-        throw make_sqlite_error(db, "backfill_legacy_timeout_if_missing prepare");
+        throw make_sqlite_error(raw_db, "backfill_legacy_timeout_if_missing prepare");
     }
-    StmtHandle h(raw);
-    bind_sv(h.get(), 1, tenant_id);
-    bind_sv(h.get(), 2, cg_id);
-    const int step_rc = sqlite3_step(h.get());
+    StmtHandle stmt(raw);
+    bind_sv(stmt.get(), 1, tenant_id);
+    bind_sv(stmt.get(), 2, cg_id);
+    const int step_rc = sqlite3_step(stmt.get());
     if (step_rc != SQLITE_ROW) {
         if (!old_created_at.empty() && ts_le(old_created_at, old_updated_at)) {
-            log_act(db, tenant_id, cg_id, "assert", "", old_stmt_id, old_created_at,
+            log_act(raw_db, tenant_id, cg_id, "assert", "", old_stmt_id, old_created_at,
                     kLegacyBackfillMetadata);
         }
-        log_act(db, tenant_id, cg_id, "timeout", "", old_stmt_id, old_updated_at,
+        log_act(raw_db, tenant_id, cg_id, "timeout", "", old_stmt_id, old_updated_at,
                 kLegacyBackfillMetadata);
-    } else if (persistence::detail::column_text_exact(h.get(), 0) == "assert") {
-        log_act(db, tenant_id, cg_id, "timeout", "", old_stmt_id, old_updated_at,
+    } else if (persistence::detail::column_text_exact(stmt.get(), 0) == "assert") {
+        log_act(raw_db, tenant_id, cg_id, "timeout", "", old_stmt_id, old_updated_at,
                 kLegacyBackfillMetadata);
     }
 }
@@ -186,34 +186,34 @@ std::string legacy_grounded_fallback_ts(const CommonGroundPreState& pre) {
     if (pre.status != "grounded" || !pre.grounded_at.empty()) {
         return {};
     }
-    const std::string eff = !pre.created_at.empty() ? pre.created_at : pre.updated_at;
+    std::string eff = !pre.created_at.empty() ? pre.created_at : pre.updated_at;
     if (eff.empty() || !persistence::canonical_utc_timestamp_key(eff).has_value()) {
         return {};
     }
     return eff;
 }
 
-std::string backfill_legacy_grounded_if_missing(sqlite3* db,
+std::string backfill_legacy_grounded_if_missing(sqlite3* raw_db,
                                                 const CommonGroundPreState& pre,
                                                 std::string_view cg_id) {
-    const std::string eff_grounded_at = legacy_grounded_fallback_ts(pre);
+    std::string eff_grounded_at = legacy_grounded_fallback_ts(pre);
     if (eff_grounded_at.empty()) {
         return {};
     }
     sqlite3_stmt* ack_chk = nullptr;
     if (sqlite3_prepare_v2(
-            db,
+            raw_db,
             "SELECT 1 FROM grounding_acts "
             "WHERE tenant_id=?1 AND common_ground_id=?2 AND act='acknowledge' "
             "LIMIT 1",
             -1, &ack_chk, nullptr) != SQLITE_OK) {
-        throw make_sqlite_error(db, "backfill_legacy_grounded_if_missing prepare");
+        throw make_sqlite_error(raw_db, "backfill_legacy_grounded_if_missing prepare");
     }
-    StmtHandle ah(ack_chk);
-    bind_sv(ah.get(), 1, pre.tenant_id);
-    bind_sv(ah.get(), 2, cg_id);
-    if (sqlite3_step(ah.get()) != SQLITE_ROW) {
-        log_act(db, pre.tenant_id, cg_id, "acknowledge", "",
+    StmtHandle ack_stmt(ack_chk);
+    bind_sv(ack_stmt.get(), 1, pre.tenant_id);
+    bind_sv(ack_stmt.get(), 2, cg_id);
+    if (sqlite3_step(ack_stmt.get()) != SQLITE_ROW) {
+        log_act(raw_db, pre.tenant_id, cg_id, "acknowledge", "",
                 pre.statement_id, eff_grounded_at, kLegacyBackfillMetadata);
     }
     return eff_grounded_at;
@@ -223,13 +223,13 @@ std::string backfill_legacy_grounded_if_missing(sqlite3* db,
 // on a database upgraded between a legacy assert_ and a subsequent acknowledge/repair/timeout,
 // preserve any pre-ledger materialized container entry into `legacy_materialized` AND
 // bump `containers.version = version + 1` so concurrent CAS rebuilds cannot overwrite it.
-void snapshot_pre_ledger_container_if_needed(sqlite3* db,
+void snapshot_pre_ledger_container_if_needed(sqlite3* raw_db,
                                              std::string_view tenant_id,
                                              std::string_view stmt_id,
                                              const std::vector<std::string>& parties,
                                              std::string_view ref_ts,
                                              bool require_no_existing_ledger) {
-    if (stmt_id.empty() || !persistence::detail::table_exists(db, "containers")) {
+    if (stmt_id.empty() || !persistence::detail::table_exists(raw_db, "containers")) {
         return;
     }
     const auto canonical_parties = schema::canonical_common_ground_parties(parties);
@@ -257,32 +257,32 @@ void snapshot_pre_ledger_container_if_needed(sqlite3* db,
     {
         sqlite3_stmt* chk = nullptr;
         if (sqlite3_prepare_v2(
-                db,
+                raw_db,
                 "SELECT id, status, COALESCE(parties_json, '[]'), COALESCE(created_at, ''), "
                 "       COALESCE(grounded_at, ''), COALESCE(expired_at, ''), "
                 "       COALESCE(superseded_by, ''), COALESCE(updated_at, '') "
                 "FROM common_ground "
                 "WHERE tenant_id = ?1 AND statement_id = ?2",
                 -1, &chk, nullptr) != SQLITE_OK) {
-            throw make_sqlite_error(db, "snapshot_pre_ledger_container ledger lookup prepare");
+            throw make_sqlite_error(raw_db, "snapshot_pre_ledger_container ledger lookup prepare");
         }
-        StmtHandle ch(chk);
-        bind_sv(ch.get(), 1, tenant_id);
-        bind_sv(ch.get(), 2, stmt_id);
-        while (sqlite3_step(ch.get()) == SQLITE_ROW) {
+        StmtHandle chk_stmt(chk);
+        bind_sv(chk_stmt.get(), 1, tenant_id);
+        bind_sv(chk_stmt.get(), 2, stmt_id);
+        while (sqlite3_step(chk_stmt.get()) == SQLITE_ROW) {
             const auto row_parties = schema::parse_common_ground_parties_json(
-                persistence::detail::column_text_exact(ch.get(), 2));
+                persistence::detail::column_text_exact(chk_stmt.get(), 2));
             if (target_parties && (!row_parties || *row_parties != *target_parties)) {
                 continue;
             }
             LedgerRowInfo info{
-                .cg_id = persistence::detail::column_text_exact(ch.get(), 0),
-                .status = persistence::detail::column_text_exact(ch.get(), 1),
-                .created_at = persistence::detail::column_text_exact(ch.get(), 3),
-                .grounded_at = persistence::detail::column_text_exact(ch.get(), 4),
-                .expired_at = persistence::detail::column_text_exact(ch.get(), 5),
-                .superseded_by = persistence::detail::column_text_exact(ch.get(), 6),
-                .updated_at = persistence::detail::column_text_exact(ch.get(), 7),
+                .cg_id = persistence::detail::column_text_exact(chk_stmt.get(), 0),
+                .status = persistence::detail::column_text_exact(chk_stmt.get(), 1),
+                .created_at = persistence::detail::column_text_exact(chk_stmt.get(), 3),
+                .grounded_at = persistence::detail::column_text_exact(chk_stmt.get(), 4),
+                .expired_at = persistence::detail::column_text_exact(chk_stmt.get(), 5),
+                .superseded_by = persistence::detail::column_text_exact(chk_stmt.get(), 6),
+                .updated_at = persistence::detail::column_text_exact(chk_stmt.get(), 7),
             };
             if (info.created_at.empty() ||
                 !persistence::canonical_utc_timestamp_key(info.created_at).has_value()) {
@@ -312,19 +312,19 @@ void snapshot_pre_ledger_container_if_needed(sqlite3* db,
 
     const std::string_view boundary_ts =
         require_no_existing_ledger ? ref_ts : std::string_view(min_ledger_created_at);
-    const bool has_acts_table = persistence::detail::table_exists(db, "grounding_acts");
+    const bool has_acts_table = persistence::detail::table_exists(raw_db, "grounding_acts");
 
     for (int attempt = 0; attempt < 4; ++attempt) {
         bool cas_retry = false;
         sqlite3_stmt* csel = nullptr;
         if (sqlite3_prepare_v2(
-                db,
+                raw_db,
                 "SELECT id, holder_id, COALESCE(content_json, '{}'), "
                 "       COALESCE(created_at, ''), COALESCE(updated_at, ''), version "
                 "FROM containers "
                 "WHERE tenant_id = ?1 AND kind = 'common_ground'",
                 -1, &csel, nullptr) != SQLITE_OK) {
-            throw make_sqlite_error(db, "snapshot_pre_ledger_container lookup prepare");
+            throw make_sqlite_error(raw_db, "snapshot_pre_ledger_container lookup prepare");
         }
         StmtHandle csh(csel);
         bind_sv(csh.get(), 1, tenant_id);
@@ -352,20 +352,24 @@ void snapshot_pre_ledger_container_if_needed(sqlite3* db,
             if (!cmp_created.has_value() || *cmp_created >= 0) {
                 continue;
             }
-            auto j = nlohmann::json::parse(cjson, nullptr, /*allow_exceptions=*/false);
-            if (!j.is_object()) {
+            auto content_json = nlohmann::json::parse(cjson, nullptr, /*allow_exceptions=*/false);
+            if (!content_json.is_object()) {
                 continue;
             }
             std::string found_bucket;
             for (const char* bkey : {"grounded", "asserted_unack", "suspected_diverge"}) {
-                if (!j.contains(bkey) || !j[bkey].is_array()) continue;
-                for (const auto& item : j[bkey]) {
+                if (!content_json.contains(bkey) || !content_json[bkey].is_array()) {
+                    continue;
+                }
+                for (const auto& item : content_json[bkey]) {
                     if (item.is_string() && item.get_ref<const std::string&>() == stmt_id) {
                         found_bucket = bkey;
                         break;
                     }
                 }
-                if (!found_bucket.empty()) break;
+                if (!found_bucket.empty()) {
+                    break;
+                }
             }
             if (found_bucket.empty()) {
                 continue;
@@ -384,9 +388,11 @@ void snapshot_pre_ledger_container_if_needed(sqlite3* db,
                     for (const auto& row : matching_rows) {
                         const auto rcmp = persistence::try_compare_timestamps(
                             row.created_at, container_ts);
-                        if (!rcmp.has_value() || *rcmp != 0) continue;
+                        if (!rcmp.has_value() || *rcmp != 0) {
+                            continue;
+                        }
                         const auto at_ct = tom::common_ground::resolve_state_as_of(
-                            db, tenant_id, row.cg_id, row.status, row.created_at,
+                            raw_db, tenant_id, row.cg_id, row.status, row.created_at,
                             row.grounded_at, row.expired_at, row.superseded_by,
                             row.updated_at, container_ts);
                         if (!at_ct.superseded && !at_ct.status.empty()) {
@@ -400,26 +406,31 @@ void snapshot_pre_ledger_container_if_needed(sqlite3* db,
                             }
                         }
                         if (has_acts_table) {
-                            sqlite3_stmt* ar = nullptr;
+                            sqlite3_stmt* act_raw = nullptr;
                             if (sqlite3_prepare_v2(
-                                    db,
+                                    raw_db,
                                     "SELECT act, COALESCE(occurred_at, '') FROM grounding_acts "
                                     "WHERE tenant_id = ?1 AND common_ground_id = ?2",
-                                    -1, &ar, nullptr) == SQLITE_OK) {
-                                StmtHandle ah(ar);
-                                bind_sv(ah.get(), 1, tenant_id);
-                                bind_sv(ah.get(), 2, row.cg_id);
-                                while (sqlite3_step(ah.get()) == SQLITE_ROW) {
+                                    -1, &act_raw, nullptr) == SQLITE_OK) {
+                                StmtHandle act_stmt(act_raw);
+                                bind_sv(act_stmt.get(), 1, tenant_id);
+                                bind_sv(act_stmt.get(), 2, row.cg_id);
+                                while (sqlite3_step(act_stmt.get()) == SQLITE_ROW) {
                                     const std::string act =
-                                        persistence::detail::column_text_exact(ah.get(), 0);
+                                        persistence::detail::column_text_exact(act_stmt.get(), 0);
                                     const std::string occ =
-                                        persistence::detail::column_text_exact(ah.get(), 1);
+                                        persistence::detail::column_text_exact(act_stmt.get(), 1);
                                     const auto ocmp = occ.empty()
                                         ? std::nullopt
                                         : persistence::try_compare_timestamps(occ, container_ts);
-                                    if (!ocmp.has_value() || *ocmp > 0) continue;
-                                    if (act == "acknowledge") statuses_at_ct.insert("grounded");
-                                    else if (act == "repair") statuses_at_ct.insert("suspected_diverge");
+                                    if (!ocmp.has_value() || *ocmp > 0) {
+                                        continue;
+                                    }
+                                    if (act == "acknowledge") {
+                                        statuses_at_ct.insert("grounded");
+                                    } else if (act == "repair") {
+                                        statuses_at_ct.insert("suspected_diverge");
+                                    }
                                 }
                             }
                         }
@@ -432,43 +443,49 @@ void snapshot_pre_ledger_container_if_needed(sqlite3* db,
             }
 
             bool already_in_lm = false;
-            if (j.contains("legacy_materialized") && j["legacy_materialized"].is_object()) {
-                const auto& lm = j["legacy_materialized"];
+            if (content_json.contains("legacy_materialized") &&
+                content_json["legacy_materialized"].is_object()) {
+                const auto& legacy_mat = content_json["legacy_materialized"];
                 for (const char* bkey : {"grounded", "asserted_unack", "suspected_diverge"}) {
-                    if (!lm.contains(bkey) || !lm[bkey].is_array()) continue;
-                    for (const auto& item : lm[bkey]) {
+                    if (!legacy_mat.contains(bkey) || !legacy_mat[bkey].is_array()) {
+                        continue;
+                    }
+                    for (const auto& item : legacy_mat[bkey]) {
                         if (item.is_string() && item.get_ref<const std::string&>() == stmt_id) {
                             already_in_lm = true;
                             break;
                         }
                     }
-                    if (already_in_lm) break;
+                    if (already_in_lm) {
+                        break;
+                    }
                 }
             }
             if (already_in_lm) {
                 continue;
             }
-            if (!j.contains("legacy_materialized") || !j["legacy_materialized"].is_object()) {
-                j["legacy_materialized"] = nlohmann::json{
+            if (!content_json.contains("legacy_materialized") ||
+                !content_json["legacy_materialized"].is_object()) {
+                content_json["legacy_materialized"] = nlohmann::json{
                     {"grounded", nlohmann::json::array()},
                     {"asserted_unack", nlohmann::json::array()},
                     {"suspected_diverge", nlohmann::json::array()},
                 };
             }
-            auto& lm_bucket = j["legacy_materialized"][found_bucket];
+            auto& lm_bucket = content_json["legacy_materialized"][found_bucket];
             if (!lm_bucket.is_array()) {
                 lm_bucket = nlohmann::json::array();
             }
             lm_bucket.push_back(std::string(stmt_id));
-            const std::string updated_json = j.dump();
+            const std::string updated_json = content_json.dump();
             sqlite3_stmt* cupd = nullptr;
             if (sqlite3_prepare_v2(
-                    db,
+                    raw_db,
                     "UPDATE containers SET content_json = ?1, version = version + 1 "
                     "WHERE id = ?2 AND tenant_id = ?3 AND version = ?4",
                     -1, &cupd, nullptr) != SQLITE_OK) {
                 throw make_sqlite_error(
-                    db, "snapshot_pre_ledger_container update prepare");
+                    raw_db, "snapshot_pre_ledger_container update prepare");
             }
             StmtHandle cuh(cupd);
             bind_sv(cuh.get(), 1, updated_json);
@@ -477,9 +494,9 @@ void snapshot_pre_ledger_container_if_needed(sqlite3* db,
             sqlite3_bind_int64(cuh.get(), 4, cver);
             if (sqlite3_step(cuh.get()) != SQLITE_DONE) {
                 throw make_sqlite_error(
-                    db, "snapshot_pre_ledger_container update step");
+                    raw_db, "snapshot_pre_ledger_container update step");
             }
-            if (sqlite3_changes(db) == 0) {
+            if (sqlite3_changes(raw_db) == 0) {
                 cas_retry = true;
                 break;
             }
@@ -612,11 +629,11 @@ void CommonGroundWriter::acknowledge(persistence::Connection& conn,
                 -1, &ack_chk, nullptr) != SQLITE_OK) {
             throw make_sqlite_error(db, "common_ground_writer: prepare ack check");
         }
-        StmtHandle ah(ack_chk);
-        bind_sv(ah.get(), 1, pre.tenant_id);
-        bind_sv(ah.get(), 2, cg_id);
-        bind_sv(ah.get(), 3, pre.grounded_at);
-        if (sqlite3_step(ah.get()) != SQLITE_ROW) {
+        StmtHandle ack_stmt(ack_chk);
+        bind_sv(ack_stmt.get(), 1, pre.tenant_id);
+        bind_sv(ack_stmt.get(), 2, cg_id);
+        bind_sv(ack_stmt.get(), 3, pre.grounded_at);
+        if (sqlite3_step(ack_stmt.get()) != SQLITE_ROW) {
             log_act(db, pre.tenant_id, cg_id, "acknowledge", "",
                     pre.statement_id, pre.grounded_at, kLegacyBackfillMetadata);
         }
@@ -868,8 +885,9 @@ int CommonGroundWriter::sweep_timeout_downgrade(persistence::Connection& conn,
             "  AND starling_ts_key(created_at) IS NOT NULL "
             "  AND starling_ts_key(created_at) < starling_ts_key(?)";
         sqlite3_stmt* sel_raw = nullptr;
-        if (sqlite3_prepare_v2(db, sel_sql, -1, &sel_raw, nullptr) != SQLITE_OK)
+        if (sqlite3_prepare_v2(db, sel_sql, -1, &sel_raw, nullptr) != SQLITE_OK) {
             throw make_sqlite_error(db, "sweep_timeout_downgrade select prepare");
+        }
         StmtHandle sel_h(sel_raw);
         bind_sv(sel_h.get(), 1, cutoff_iso);
         while (sqlite3_step(sel_h.get()) == SQLITE_ROW) {

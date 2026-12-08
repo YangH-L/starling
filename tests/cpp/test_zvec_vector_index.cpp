@@ -58,8 +58,10 @@ void seed_stmt(persistence::Connection& conn, const char* id, const char* holder
 }
 
 std::string temp_coll(const char* name) {
-    return std::string("/tmp/starling_zvec_") + name + "_" +
-           std::to_string(::getpid());
+    return (std::filesystem::temp_directory_path() /
+            (std::string("starling_zvec_") + name + "_" +
+             std::to_string(::getpid())))
+        .string();
 }
 
 std::set<std::string> id_set(const std::vector<ScoredId>& rows) {

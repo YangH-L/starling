@@ -3,13 +3,60 @@
 #include "starling/retrieval/claim_evidence.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
-#include <cstdio>
+#include <cstdint>
 #include <ctime>
+#include <limits>
 
 namespace starling::retrieval {
 
 namespace {
+bool parse_decimal_int(std::string_view text, std::size_t& pos, int& out_value) {
+    while (pos < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[pos])) != 0) {
+        ++pos;
+    }
+    if (pos >= text.size()) {
+        return false;
+    }
+    bool negative = false;
+    if (text[pos] == '-') {
+        negative = true;
+        ++pos;
+    } else if (text[pos] == '+') {
+        ++pos;
+    }
+    if (pos >= text.size() ||
+        std::isdigit(static_cast<unsigned char>(text[pos])) == 0) {
+        return false;
+    }
+    std::int64_t acc = 0;
+    const std::int64_t limit =
+        static_cast<std::int64_t>(std::numeric_limits<int>::max()) + (negative ? 1 : 0);
+    while (pos < text.size() &&
+           std::isdigit(static_cast<unsigned char>(text[pos])) != 0) {
+        const int digit = text[pos] - '0';
+        if (acc <= limit) {
+            acc = (acc * 10) + digit;
+        }
+        ++pos;
+    }
+    if (acc > limit) {
+        return false;
+    }
+    out_value = static_cast<int>(negative ? -acc : acc);
+    return true;
+}
+
+bool consume_literal_char(std::string_view text, std::size_t& pos, char expected) {
+    if (pos >= text.size() || text[pos] != expected) {
+        return false;
+    }
+    ++pos;
+    return true;
+}
+
 double parse_iso_epoch(std::string_view iso) {
     if (iso.empty()) { return 0.0; }
     const auto key = persistence::canonical_utc_timestamp_key(iso);
@@ -19,12 +66,34 @@ double parse_iso_epoch(std::string_view iso) {
         normalized = *key;
         src = normalized;
     }
-    std::tm tm{}; int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
-    if (std::sscanf(std::string(src).c_str(), "%d-%d-%dT%d:%d:%d",
-                    &y, &mo, &d, &h, &mi, &s) != 6) { return 0.0; }
-    tm.tm_year = y - 1900; tm.tm_mon = mo - 1; tm.tm_mday = d;
-    tm.tm_hour = h; tm.tm_min = mi; tm.tm_sec = s;
-    double secs = static_cast<double>(timegm(&tm));
+    std::tm utc_tm{};
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    std::size_t pos = 0;
+    if (!parse_decimal_int(src, pos, year) ||
+        !consume_literal_char(src, pos, '-') ||
+        !parse_decimal_int(src, pos, month) ||
+        !consume_literal_char(src, pos, '-') ||
+        !parse_decimal_int(src, pos, day) ||
+        !consume_literal_char(src, pos, 'T') ||
+        !parse_decimal_int(src, pos, hour) ||
+        !consume_literal_char(src, pos, ':') ||
+        !parse_decimal_int(src, pos, minute) ||
+        !consume_literal_char(src, pos, ':') ||
+        !parse_decimal_int(src, pos, second)) {
+        return 0.0;
+    }
+    utc_tm.tm_year = year - 1900;
+    utc_tm.tm_mon = month - 1;
+    utc_tm.tm_mday = day;
+    utc_tm.tm_hour = hour;
+    utc_tm.tm_min = minute;
+    utc_tm.tm_sec = second;
+    auto secs = static_cast<double>(timegm(&utc_tm));
     if (key.has_value() && key->size() == 30 && (*key)[19] == '.') {
         double frac = 0.0;
         double scale = 0.1;

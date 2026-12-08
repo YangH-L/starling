@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
+#include <unistd.h>
 
 #include <cmath>
 #include <filesystem>
@@ -511,8 +512,32 @@ TEST(PlannerSourceLane, Pr1aOriginalOnlyReceiptIsSufficient) {
 }
 
 TEST(PlannerSourceLane, Schema40ReadOnlySeedRecallsSourcesAndComputesContentId) {
-    const std::string db_path = "/tmp/starling_planner_s40_test.db";
-    std::filesystem::remove(db_path);
+    const std::string db_path =
+        (std::filesystem::temp_directory_path() /
+         ("starling_planner_s40_test_" + std::to_string(::getpid()) + ".db"))
+            .string();
+    const auto cleanup_db = [&db_path]() {
+        std::error_code error_code;
+        std::filesystem::remove(db_path, error_code);
+        std::filesystem::remove(db_path + "-wal", error_code);
+        std::filesystem::remove(db_path + "-shm", error_code);
+    };
+    struct DbCleanupGuard {
+        std::string path;
+        DbCleanupGuard(const DbCleanupGuard&) = delete;
+        DbCleanupGuard& operator=(const DbCleanupGuard&) = delete;
+        DbCleanupGuard(DbCleanupGuard&&) = delete;
+        DbCleanupGuard& operator=(DbCleanupGuard&&) = delete;
+        explicit DbCleanupGuard(std::string target) : path(std::move(target)) {}
+        ~DbCleanupGuard() {
+            std::error_code error_code;
+            std::filesystem::remove(path, error_code);
+            std::filesystem::remove(path + "-wal", error_code);
+            std::filesystem::remove(path + "-shm", error_code);
+        }
+    };
+    cleanup_db();
+    const DbCleanupGuard guard{db_path};
     std::string engram_id = "engram-s40";
     {
         auto rw = persistence::SqliteAdapter::open(db_path);
@@ -574,7 +599,7 @@ TEST(PlannerSourceLane, Schema40ReadOnlySeedRecallsSourcesAndComputesContentId) 
     EXPECT_EQ(r.source_entries[0].text, "alpha schema40 source text");
 
     ro->close();
-    std::filesystem::remove(db_path);
+    cleanup_db();
 }
 
 TEST(PlannerSourceLane, HasFutureVisibleSourcesTracksAsOfAndHolderReadCutoffs) {

@@ -279,8 +279,8 @@ std::vector<std::string> parse_audience_json(std::string_view json_text) {
 }
 
 bool is_lower_hex(std::string_view text) {
-    return std::ranges::all_of(text, [](unsigned char ch) {
-        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    return std::ranges::all_of(text, [](unsigned char chr) {
+        return (chr >= '0' && chr <= '9') || (chr >= 'a' && chr <= 'f');
     });
 }
 
@@ -308,20 +308,26 @@ SharedSourceEventRow read_shared_source_event(persistence::Connection& conn,
     const bool has_req_sha =
         has_v2 &&
         persistence::detail::column_exists(conn.raw(), "shared_source_events", "request_sha256");
-    const char* sql = has_req_sha
-        ? "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
-          "documents, turns, audience_rows, created_at, "
-          "COALESCE(resolved_audience_json,''), COALESCE(receipt_version,1), "
-          "COALESCE(request_sha256,'') "
-          "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2"
-        : (has_v2
-            ? "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
-              "documents, turns, audience_rows, created_at, "
-              "COALESCE(resolved_audience_json,''), COALESCE(receipt_version,1), '' "
-              "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2"
-            : "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
-              "documents, turns, audience_rows, created_at, '', 1, '' "
-              "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2");
+    const char* sql = nullptr;
+    if (has_req_sha) {
+        sql =
+            "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
+            "documents, turns, audience_rows, created_at, "
+            "COALESCE(resolved_audience_json,''), COALESCE(receipt_version,1), "
+            "COALESCE(request_sha256,'') "
+            "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2";
+    } else if (has_v2) {
+        sql =
+            "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
+            "documents, turns, audience_rows, created_at, "
+            "COALESCE(resolved_audience_json,''), COALESCE(receipt_version,1), '' "
+            "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2";
+    } else {
+        sql =
+            "SELECT payload_sha256, seq, engram_refs_json, unit_content_ids_json, "
+            "documents, turns, audience_rows, created_at, '', 1, '' "
+            "FROM shared_source_events WHERE tenant_id=?1 AND event_key=?2";
+    }
     persistence::Stmt stmt(conn.raw(), sql);
     stmt.bind(tenant, key);
     SharedSourceEventRow row;
@@ -343,18 +349,18 @@ SharedSourceEventRow read_shared_source_event(persistence::Connection& conn,
     return row;
 }
 
-bool is_permissive_observation_ts(std::string_view ts) {
-    return ts.size() != 10U && persistence::canonical_utc_timestamp_key(ts).has_value();
+bool is_permissive_observation_ts(std::string_view timestamp) {
+    return timestamp.size() != 10U && persistence::canonical_utc_timestamp_key(timestamp).has_value();
 }
 
-std::string normalize_ts_preserving_legacy(std::string_view ts) {
-    if (ts.empty()) {
+std::string normalize_ts_preserving_legacy(std::string_view timestamp) {
+    if (timestamp.empty()) {
         return {};
     }
-    if (const auto norm = persistence::normalize_utc_timestamp(ts, /*require_tz=*/false)) {
+    if (const auto norm = persistence::normalize_utc_timestamp(timestamp, /*require_tz=*/false)) {
         return *norm;
     }
-    return std::string(ts);
+    return std::string(timestamp);
 }
 
 std::string truncate_utc_to_microseconds(std::string_view utc_ts, bool pad_to_six) {
@@ -395,14 +401,14 @@ void record_max_ts(std::map<std::string, std::string>& holder_ts,
     if (!persistence::canonical_utc_timestamp_key(norm).has_value()) {
         return;
     }
-    const auto it = holder_ts.find(holder);
-    if (it == holder_ts.end()) {
+    const auto found = holder_ts.find(holder);
+    if (found == holder_ts.end()) {
         holder_ts.emplace(holder, norm);
         return;
     }
-    const auto cmp = persistence::try_compare_timestamps(norm, it->second);
+    const auto cmp = persistence::try_compare_timestamps(norm, found->second);
     if (cmp.has_value() && *cmp > 0) {
-        it->second = norm;
+        found->second = norm;
     }
 }
 
@@ -419,13 +425,13 @@ void upsert_holder_read_cutoffs(persistence::Connection& conn,
         "WHERE starling_ts_key(excluded.cutoff_ts) IS NOT NULL "
         "  AND (starling_ts_key(holder_read_cutoffs.cutoff_ts) IS NULL "
         "       OR starling_ts_key(excluded.cutoff_ts) > starling_ts_key(holder_read_cutoffs.cutoff_ts))");
-    for (const auto& [holder, ts] : holder_ts) {
-        if (!persistence::canonical_utc_timestamp_key(ts).has_value()) {
+    for (const auto& [holder, cutoff_ts] : holder_ts) {
+        if (!persistence::canonical_utc_timestamp_key(cutoff_ts).has_value()) {
             continue;
         }
         sqlite3_reset(upsert.raw());
         sqlite3_clear_bindings(upsert.raw());
-        upsert.bind(tenant_id, holder, ts);
+        upsert.bind(tenant_id, holder, cutoff_ts);
         upsert.step_done();
     }
 }
@@ -439,18 +445,20 @@ void collect_committed_recipients_from_engrams(
     std::map<std::string, std::string>& max_ts_out) {
     std::set<std::string> union_set;
     if (persistence::detail::table_exists(conn.raw(), "source_unit_meta")) {
-        persistence::Stmt q(
+        persistence::Stmt meta_stmt(
             conn.raw(),
             "SELECT COALESCE(audience_json,'[]'), COALESCE(observed_at,'') "
             "FROM source_unit_meta WHERE tenant_id=?1 AND engram_ref=?2");
         for (const auto& eng : engram_refs) {
-            if (eng.empty()) continue;
-            sqlite3_reset(q.raw());
-            sqlite3_clear_bindings(q.raw());
-            q.bind(tenant_id, eng);
-            while (q.step_row()) {
-                const auto aud = parse_audience_json(column_string(q.raw(), 0));
-                const std::string obs = column_string(q.raw(), 1);
+            if (eng.empty()) {
+                continue;
+            }
+            sqlite3_reset(meta_stmt.raw());
+            sqlite3_clear_bindings(meta_stmt.raw());
+            meta_stmt.bind(tenant_id, eng);
+            while (meta_stmt.step_row()) {
+                const auto aud = parse_audience_json(column_string(meta_stmt.raw(), 0));
+                const std::string obs = column_string(meta_stmt.raw(), 1);
                 for (const auto& member : aud) {
                     union_set.insert(member);
                     record_max_ts(max_ts_out, member, fallback_ts);
@@ -460,18 +468,20 @@ void collect_committed_recipients_from_engrams(
         }
     }
     if (union_set.empty() && persistence::detail::table_exists(conn.raw(), "source_documents")) {
-        persistence::Stmt q(
+        persistence::Stmt doc_stmt(
             conn.raw(),
             "SELECT COALESCE(holder_id,''), COALESCE(registered_at,'') "
             "FROM source_documents WHERE tenant_id=?1 AND engram_ref=?2");
         for (const auto& eng : engram_refs) {
-            if (eng.empty()) continue;
-            sqlite3_reset(q.raw());
-            sqlite3_clear_bindings(q.raw());
-            q.bind(tenant_id, eng);
-            while (q.step_row()) {
-                const std::string holder = column_string(q.raw(), 0);
-                const std::string reg = column_string(q.raw(), 1);
+            if (eng.empty()) {
+                continue;
+            }
+            sqlite3_reset(doc_stmt.raw());
+            sqlite3_clear_bindings(doc_stmt.raw());
+            doc_stmt.bind(tenant_id, eng);
+            while (doc_stmt.step_row()) {
+                const std::string holder = column_string(doc_stmt.raw(), 0);
+                const std::string reg = column_string(doc_stmt.raw(), 1);
                 if (!holder.empty()) {
                     union_set.insert(holder);
                     record_max_ts(max_ts_out, holder, fallback_ts);
@@ -503,16 +513,16 @@ std::optional<ExtractedUnitMeta> extract_unit_meta(
     std::string_view clause_id,
     const std::string& engram_ref,
     std::unordered_map<std::string, nlohmann::json>& cache) {
-    auto it = cache.find(engram_ref);
-    if (it == cache.end()) {
+    auto cache_it = cache.find(engram_ref);
+    if (cache_it == cache.end()) {
         try {
             auto parsed = nlohmann::json::parse(extractor::claim_source_units(payload));
-            it = cache.emplace(engram_ref, std::move(parsed)).first;
+            cache_it = cache.emplace(engram_ref, std::move(parsed)).first;
         } catch (const std::exception&) {
             return std::nullopt;
         }
     }
-    for (const auto& unit : it->second) {
+    for (const auto& unit : cache_it->second) {
         if (unit.value("clause_id", std::string()) != clause_id) {
             continue;
         }
@@ -541,14 +551,14 @@ std::optional<std::string> extract_unit_text(
     return std::move(meta->text);
 }
 
-std::optional<std::string> normalize_audit_ts_key(std::string_view ts) {
-    if (ts.size() == 19U && ts[10] == ' ') {
-        std::string iso(ts);
+std::optional<std::string> normalize_audit_ts_key(std::string_view timestamp) {
+    if (timestamp.size() == 19U && timestamp[10] == ' ') {
+        std::string iso(timestamp);
         iso[10] = 'T';
         iso.push_back('Z');
         return persistence::canonical_utc_timestamp_key(iso);
     }
-    return persistence::canonical_utc_timestamp_key(ts);
+    return persistence::canonical_utc_timestamp_key(timestamp);
 }
 
 }  // namespace
@@ -984,9 +994,9 @@ SharedSourceEventOutcome retain_shared_source_event(
         throw std::invalid_argument("retain_shared_source_event: required_holder invalid");
     }
     if (allowed_holders.empty() ||
-        std::ranges::any_of(allowed_holders, [](const std::string& h) {
-            return h.empty() || h.starts_with("__system_tenant__:") ||
-                   persistence::detail::has_disallowed_control_bytes(h);
+        std::ranges::any_of(allowed_holders, [](const std::string& holder_name) {
+            return holder_name.empty() || holder_name.starts_with("__system_tenant__:") ||
+                   persistence::detail::has_disallowed_control_bytes(holder_name);
         })) {
         throw std::invalid_argument(
             "retain_shared_source_event: allowed_holders must be nonempty valid holders");
@@ -1001,13 +1011,12 @@ SharedSourceEventOutcome retain_shared_source_event(
     }
 
     const std::set<std::string> allowed(allowed_holders.begin(), allowed_holders.end());
-    if (!required_holder.empty()) {
-        if (required_holder.starts_with("group:") ||
-            required_holder.starts_with("__system_tenant__:") ||
-            !allowed.contains(std::string(required_holder))) {
-            throw std::invalid_argument(
-                "retain_shared_source_event: required_holder outside allowed_holders");
-        }
+    if (!required_holder.empty() &&
+        (required_holder.starts_with("group:") ||
+         required_holder.starts_with("__system_tenant__:") ||
+         !allowed.contains(std::string(required_holder)))) {
+        throw std::invalid_argument(
+            "retain_shared_source_event: required_holder outside allowed_holders");
     }
     governance::require_write_admission(adapter);
 
@@ -1077,9 +1086,14 @@ SharedSourceEventOutcome retain_shared_source_event(
     }
 
     const std::int64_t seq = existing.found ? existing.seq : next_seq(conn, tenant_id);
-    std::string effective_created_at = existing.found
-        ? existing.created_at
-        : (norm_created_at.empty() ? add_seconds_to_iso(norm_epoch, seq) : norm_created_at);
+    std::string effective_created_at;
+    if (existing.found) {
+        effective_created_at = existing.created_at;
+    } else if (norm_created_at.empty()) {
+        effective_created_at = add_seconds_to_iso(norm_epoch, seq);
+    } else {
+        effective_created_at = norm_created_at;
+    }
     if (const auto norm = extractor::normalize_explicit_utc_time(effective_created_at)) {
         effective_created_at = *norm;
     }
@@ -1108,7 +1122,7 @@ SharedSourceEventOutcome retain_shared_source_event(
             if (!turn["observed_at"].is_string()) {
                 throw std::invalid_argument("retain_shared_source_event: invalid observed_at");
             }
-            const std::string& raw_obs = turn["observed_at"].get_ref<const std::string&>();
+            const auto& raw_obs = turn["observed_at"].get_ref<const std::string&>();
             if (!raw_obs.empty()) {
                 raw_obs_str = raw_obs;
                 norm_obs = extractor::normalize_explicit_utc_time(raw_obs);
@@ -1307,25 +1321,27 @@ SharedSourceEventOutcome retain_shared_source_event(
                   "FROM source_unit_meta AS m "
                   "WHERE m.tenant_id=?1 AND m.engram_ref=?2 "
                   "ORDER BY m.rowid ASC";
-            persistence::Stmt sq(conn.raw(), sq_sql);
+            persistence::Stmt unit_stmt(conn.raw(), sq_sql);
             for (const auto& eng : engram_refs) {
-                if (eng.empty()) continue;
-                sqlite3_reset(sq.raw());
-                sqlite3_clear_bindings(sq.raw());
-                sq.bind(tenant_id, eng);
-                while (sq.step_row()) {
-                    const std::string sess = column_string(sq.raw(), 0);
-                    const std::int64_t tidx = sqlite3_column_int64(sq.raw(), 1);
-                    auto aud = parse_audience_json(column_string(sq.raw(), 2));
+                if (eng.empty()) {
+                    continue;
+                }
+                sqlite3_reset(unit_stmt.raw());
+                sqlite3_clear_bindings(unit_stmt.raw());
+                unit_stmt.bind(tenant_id, eng);
+                while (unit_stmt.step_row()) {
+                    const std::string sess = column_string(unit_stmt.raw(), 0);
+                    const std::int64_t tidx = sqlite3_column_int64(unit_stmt.raw(), 1);
+                    auto aud = parse_audience_json(column_string(unit_stmt.raw(), 2));
                     if (!aud.empty()) {
                         all_committed_turn_audiences.push_back(aud);
                         if (!sess.empty()) {
                             CommittedTurnUnit unit;
                             unit.engram_ref = eng;
-                            unit.clause_id = column_string(sq.raw(), 3);
-                            unit.speaker = column_string(sq.raw(), 4);
-                            unit.payload_inline = blob_or_text_string(sq.raw(), 5);
-                            unit.observed_at = column_string(sq.raw(), 6);
+                            unit.clause_id = column_string(unit_stmt.raw(), 3);
+                            unit.speaker = column_string(unit_stmt.raw(), 4);
+                            unit.payload_inline = blob_or_text_string(unit_stmt.raw(), 5);
+                            unit.observed_at = column_string(unit_stmt.raw(), 6);
                             unit.canonical_observed_key =
                                 persistence::canonical_utc_timestamp_key(unit.observed_at);
                             unit.audience = std::move(aud);
@@ -1349,9 +1365,9 @@ SharedSourceEventOutcome retain_shared_source_event(
                         ? turn_obj["turn_index"].get<std::int64_t>()
                         : -1;
                 if (!sess.empty()) {
-                    const auto it = turn_committed_units.find({sess, tidx});
-                    if (it != turn_committed_units.end() && !it->second.empty()) {
-                        auto& units = it->second;
+                    const auto units_it = turn_committed_units.find({sess, tidx});
+                    if (units_it != turn_committed_units.end() && !units_it->second.empty()) {
+                        auto& units = units_it->second;
                         auto& consumed = consumed_by_key[{sess, tidx}];
                         if (consumed.empty()) {
                             consumed.assign(units.size(), false);
@@ -1376,24 +1392,27 @@ SharedSourceEventOutcome retain_shared_source_event(
                             }
 
                             for (int pass = 1; pass <= 3 && !matched_idx.has_value(); ++pass) {
-                                for (std::size_t u = 0; u < units.size(); ++u) {
-                                    if (consumed[u]) continue;
-                                    if (has_turn_spk && units[u].speaker != turn_spk) continue;
+                                for (std::size_t unit_idx = 0; unit_idx < units.size(); ++unit_idx) {
+                                    if (consumed[unit_idx]) {
+                                        continue;
+                                    }
+                                    if (has_turn_spk && units[unit_idx].speaker != turn_spk) {
+                                        continue;
+                                    }
                                     std::optional<ExtractedUnitMeta> umeta;
-                                    if (!units[u].payload_inline.empty()) {
+                                    if (!units[unit_idx].payload_inline.empty()) {
                                         umeta = extract_unit_meta(
-                                            units[u].payload_inline, units[u].clause_id,
-                                            units[u].engram_ref, payload_cache);
+                                            units[unit_idx].payload_inline, units[unit_idx].clause_id,
+                                            units[unit_idx].engram_ref, payload_cache);
                                         if (!turn_txt.empty() && umeta.has_value() &&
                                             umeta->text != turn_txt) {
                                             continue;
                                         }
                                     }
-                                    if (pass <= 2) {
-                                        if (!turn_obs_key.has_value() ||
-                                            units[u].canonical_observed_key != turn_obs_key) {
-                                            continue;
-                                        }
+                                    if (pass <= 2 &&
+                                        (!turn_obs_key.has_value() ||
+                                         units[unit_idx].canonical_observed_key != turn_obs_key)) {
+                                        continue;
                                     }
                                     if (pass == 1) {
                                         const std::string unit_tid =
@@ -1402,15 +1421,15 @@ SharedSourceEventOutcome retain_shared_source_event(
                                             continue;
                                         }
                                     }
-                                    matched_idx = u;
+                                    matched_idx = unit_idx;
                                     break;
                                 }
                             }
                         }
                         if (!matched_idx.has_value()) {
-                            for (std::size_t u = 0; u < units.size(); ++u) {
-                                if (!consumed[u]) {
-                                    matched_idx = u;
+                            for (std::size_t unit_idx = 0; unit_idx < units.size(); ++unit_idx) {
+                                if (!consumed[unit_idx]) {
+                                    matched_idx = unit_idx;
                                     break;
                                 }
                             }
@@ -1431,17 +1450,17 @@ SharedSourceEventOutcome retain_shared_source_event(
 
         std::optional<std::string> v43_applied_key;
         if (persistence::detail::table_exists(conn.raw(), "schema_migrations")) {
-            persistence::Stmt ms(
+            persistence::Stmt mig_stmt(
                 conn.raw(),
                 "SELECT COALESCE(applied_at, '') FROM schema_migrations WHERE version=43 LIMIT 1");
-            if (ms.step_row()) {
-                v43_applied_key = normalize_audit_ts_key(column_string(ms.raw(), 0));
+            if (mig_stmt.step_row()) {
+                v43_applied_key = normalize_audit_ts_key(column_string(mig_stmt.raw(), 0));
             }
         }
         std::optional<std::string> receipt_wall_end_key;
         if (!engram_refs.empty() &&
             persistence::detail::table_exists(conn.raw(), "bus_events")) {
-            persistence::Stmt bq(
+            persistence::Stmt bus_stmt(
                 conn.raw(),
                 "SELECT COALESCE(created_at, '') FROM bus_events "
                 "WHERE tenant_id=?1 AND event_type='evidence.appended' AND primary_id=?2");
@@ -1449,11 +1468,11 @@ SharedSourceEventOutcome retain_shared_source_event(
                 if (eng.empty()) {
                     continue;
                 }
-                sqlite3_reset(bq.raw());
-                sqlite3_clear_bindings(bq.raw());
-                bq.bind(tenant_id, eng);
-                while (bq.step_row()) {
-                    const std::string raw_ts = column_string(bq.raw(), 0);
+                sqlite3_reset(bus_stmt.raw());
+                sqlite3_clear_bindings(bus_stmt.raw());
+                bus_stmt.bind(tenant_id, eng);
+                while (bus_stmt.step_row()) {
+                    const std::string raw_ts = column_string(bus_stmt.raw(), 0);
                     auto ts_key = normalize_audit_ts_key(raw_ts);
                     if (!ts_key.has_value()) {
                         continue;
@@ -1518,26 +1537,26 @@ SharedSourceEventOutcome retain_shared_source_event(
                     persistence::canonical_utc_timestamp_key(row.joined_at);
                 return join_key.has_value() && *join_key <= *turn_obs_key;
             };
-            persistence::Stmt mq(
+            persistence::Stmt mem_stmt(
                 conn.raw(),
                 "SELECT cognizer_id, joined_at, COALESCE(left_at, ''), COALESCE(recorded_at, '') "
                 "FROM cognizer_group_membership "
                 "WHERE tenant_id=?1 AND group_id=?2");
             for (const auto& gid : turn_group_ids[idx]) {
-                sqlite3_reset(mq.raw());
-                sqlite3_clear_bindings(mq.raw());
-                mq.bind(tenant_id, gid);
+                sqlite3_reset(mem_stmt.raw());
+                sqlite3_clear_bindings(mem_stmt.raw());
+                mem_stmt.bind(tenant_id, gid);
                 std::vector<GroupMembershipRow> gid_rows;
-                while (mq.step_row()) {
-                    const std::string m = column_string(mq.raw(), 0);
-                    if (m.empty()) {
+                while (mem_stmt.step_row()) {
+                    std::string member_name = column_string(mem_stmt.raw(), 0);
+                    if (member_name.empty()) {
                         continue;
                     }
                     gid_rows.push_back(GroupMembershipRow{
-                        m,
-                        column_string(mq.raw(), 1),
-                        column_string(mq.raw(), 2),
-                        column_string(mq.raw(), 3),
+                        .member = std::move(member_name),
+                        .joined_at = column_string(mem_stmt.raw(), 1),
+                        .left_at = column_string(mem_stmt.raw(), 2),
+                        .recorded_at = column_string(mem_stmt.raw(), 3),
                     });
                 }
                 bool gid_matched_comm = false;
@@ -1611,8 +1630,9 @@ SharedSourceEventOutcome retain_shared_source_event(
                     }
                 }
             }
-            return std::ranges::all_of(comm_set, [&](const std::string& m) {
-                return turn_explicit_members[idx].contains(m) || group_hist_members.contains(m);
+            return std::ranges::all_of(comm_set, [&](const std::string& member_id) {
+                return turn_explicit_members[idx].contains(member_id) ||
+                       group_hist_members.contains(member_id);
             });
         };
 
@@ -1660,9 +1680,9 @@ SharedSourceEventOutcome retain_shared_source_event(
                         {"epoch_iso", std::string(e_ts)},
                         {"turns", turns_arr},
                     };
-                    const std::string h = crypto::sha256_hex(doc.dump());
-                    return existing.payload_sha256 == h ||
-                           existing.payload_sha256 == ("v2:" + h);
+                    const std::string digest_hex = crypto::sha256_hex(doc.dump());
+                    return existing.payload_sha256 == digest_hex ||
+                           existing.payload_sha256 == ("v2:" + digest_hex);
                 };
                 if (check_pair(norm_created_at, norm_epoch)) {
                     return true;
@@ -1701,7 +1721,7 @@ SharedSourceEventOutcome retain_shared_source_event(
             }
             if (!hash_matches && existing.receipt_version == 1) {
                 std::vector<nlohmann::json> candidate_turns = {
-                    legacy_turns, canonical_turns, micro_trim_turns, micro_pad_turns
+                    legacy_turns, canonical_turns, micro_trim_turns, micro_pad_turns,
                 };
                 if (can_substitute_legacy_groups) {
                     candidate_turns.push_back(build_substituted_turns(legacy_turns));
@@ -1775,10 +1795,9 @@ SharedSourceEventOutcome retain_shared_source_event(
                             }
                             return false;
                         };
-                        if (can_substitute_legacy_groups &&
-                            check_obs_combos(build_substituted_turns(canonical_turns))) {
-                            hash_matches = true;
-                        } else if (check_obs_combos(canonical_turns)) {
+                        if ((can_substitute_legacy_groups &&
+                             check_obs_combos(build_substituted_turns(canonical_turns))) ||
+                            check_obs_combos(canonical_turns)) {
                             hash_matches = true;
                         }
                     }
@@ -1807,12 +1826,12 @@ SharedSourceEventOutcome retain_shared_source_event(
         // against every committed turn's audience (not just the event-wide union).
         std::vector<std::vector<std::string>> effective_turn_audiences = all_committed_turn_audiences;
         if (effective_turn_audiences.empty()) {
-            for (const auto& vt : validation_turns) {
-                if (vt.contains("audience") && vt["audience"].is_array()) {
+            for (const auto& vturn : validation_turns) {
+                if (vturn.contains("audience") && vturn["audience"].is_array()) {
                     std::vector<std::string> turn_aud;
-                    for (const auto& m : vt["audience"]) {
-                        if (m.is_string()) {
-                            turn_aud.push_back(m.get<std::string>());
+                    for (const auto& member_val : vturn["audience"]) {
+                        if (member_val.is_string()) {
+                            turn_aud.push_back(member_val.get<std::string>());
                         }
                     }
                     if (!turn_aud.empty()) {
@@ -1850,7 +1869,7 @@ SharedSourceEventOutcome retain_shared_source_event(
                 "retain_shared_source_event: handle holder outside committed audience");
         }
         if (committed_holder_max_ts.empty()) {
-            committed_holder_max_ts = incoming_holder_max_ts;
+            committed_holder_max_ts = std::move(incoming_holder_max_ts);
         }
         if (advance_holder_cutoff) {
             upsert_holder_read_cutoffs(conn, tenant_id, committed_holder_max_ts);
@@ -2023,8 +2042,8 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
     std::map<std::string, RequestMatches> by_req;
     bool has_valid_requests = false;
     bool has_prefix_requests = false;
-    for (const auto& [req_id, _] : out) {
-        (void)_;
+    for (const auto& [req_id, unused_unit] : out) {
+        (void)unused_unit;
         const bool is_exact = req_id.size() == 64U && is_lower_hex(req_id);
         const bool is_prefix = req_id.size() == 12U && is_lower_hex(req_id);
         if (is_exact || is_prefix) {
@@ -2196,7 +2215,9 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
                     continue;
                 }
                 auto id_matches = [&](const std::string& candidate) -> bool {
-                    if (candidate.empty()) return false;
+                    if (candidate.empty()) {
+                        return false;
+                    }
                     return state.is_exact ? (candidate == req_id) : candidate.starts_with(req_id);
                 };
                 std::string matched_hash;
@@ -2233,9 +2254,9 @@ std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
         if (state.candidates.empty()) {
             continue;
         }
-        std::ranges::sort(state.candidates, [](const RankedUnit& a, const RankedUnit& b) {
-            return std::tie(a.rank, a.unit.engram_ref, a.unit.clause_id, a.unit.content_id) <
-                   std::tie(b.rank, b.unit.engram_ref, b.unit.clause_id, b.unit.content_id);
+        std::ranges::sort(state.candidates, [](const RankedUnit& lhs, const RankedUnit& rhs) {
+            return std::tie(lhs.rank, lhs.unit.engram_ref, lhs.unit.clause_id, lhs.unit.content_id) <
+                   std::tie(rhs.rank, rhs.unit.engram_ref, rhs.unit.clause_id, rhs.unit.content_id);
         });
         out[req_id] = std::move(state.candidates.front().unit);
     }

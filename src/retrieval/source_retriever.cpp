@@ -1340,12 +1340,11 @@ SourceTurnRetainStats retain_source_turns_impl(persistence::SqliteAdapter& adapt
     bool audience_already_expanded = false) {
     scope(tenant_id, allowed_holders);
     const std::set<std::string> allowed(allowed_holders.begin(), allowed_holders.end());
-    if (!required_holder.empty()) {
-        if (required_holder.starts_with("group:") ||
-            required_holder.starts_with("__system_tenant__:") ||
-            !allowed.contains(required_holder)) {
-            throw std::invalid_argument("required_holder must be an allowed concrete holder");
-        }
+    if (!required_holder.empty() &&
+        (required_holder.starts_with("group:") ||
+         required_holder.starts_with("__system_tenant__:") ||
+         !allowed.contains(required_holder))) {
+        throw std::invalid_argument("required_holder must be an allowed concrete holder");
     }
     // Contract normalizes and validates the entire array before any write.
     const auto validated = extractor::claim_source_turn_payload(
@@ -1630,7 +1629,7 @@ SourceTurnRetainStats retain_source_turns_stats(persistence::SqliteAdapter& adap
     const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
     const std::string& turns_json, const std::string& created_at,
     bool preserve_invalid_time, bool allow_observer_only,
-    std::string required_holder) {
+    const std::string& required_holder) {
     return retain_source_turns_impl(
         adapter, tenant_id, allowed_holders, turns_json, created_at,
         preserve_invalid_time, allow_observer_only, required_holder, nullptr, false);
@@ -1640,7 +1639,7 @@ SourceTurnRetainStats retain_preexpanded_source_turns_stats(persistence::SqliteA
     const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
     const std::string& turns_json, const std::string& created_at,
     bool preserve_invalid_time, bool allow_observer_only,
-    std::string required_holder) {
+    const std::string& required_holder) {
     return retain_source_turns_impl(
         adapter, tenant_id, allowed_holders, turns_json, created_at,
         preserve_invalid_time, allow_observer_only, required_holder, nullptr, true);
@@ -1650,7 +1649,7 @@ std::string retain_source_turns(persistence::SqliteAdapter& adapter,
     const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
     const std::string& turns_json, const std::string& created_at,
     bool preserve_invalid_time, bool allow_observer_only,
-    std::string required_holder) {
+    const std::string& required_holder) {
     bool v3_mode = false;
     const auto stats = retain_source_turns_impl(
         adapter, tenant_id, allowed_holders, turns_json, created_at,

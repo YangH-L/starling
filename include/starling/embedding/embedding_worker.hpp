@@ -53,8 +53,8 @@ public:
           source_index_(source_index) {}
     EmbeddingStats tick_one_batch(persistence::Connection&, std::string_view now_iso);
     EmbeddingHealth health(persistence::Connection&) const;
-    int max_retry() const { return cfg_.max_retry; }
-    bool has_source_index() const { return source_index_ != nullptr; }
+    [[nodiscard]] int max_retry() const { return cfg_.max_retry; }
+    [[nodiscard]] bool has_source_index() const { return source_index_ != nullptr; }
     persistence::Connection& connection() { return adapter_.connection(); }  // pybind helper
 private:
     // source 分支：扫 pending/failed 的 unit、取 payload 里的原文、嵌入并写回。

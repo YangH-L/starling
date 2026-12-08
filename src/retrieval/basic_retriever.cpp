@@ -5,6 +5,7 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
@@ -136,18 +137,22 @@ bool basic_evidence_visible(std::string_view evidence_json,
     if (!refs.is_array()) {
         return false;
     }
-    for (const auto& item : refs) {
-        if (!item.is_object()) continue;
-        if (const auto it = item.find("engram_ref");
-            it != item.end() && it->is_string() && visible.contains(it->get_ref<const std::string&>())) {
+    return std::ranges::any_of(refs, [&](const nlohmann::json& item) {
+        if (!item.is_object()) {
+            return false;
+        }
+        if (const auto ref_it = item.find("engram_ref");
+            ref_it != item.end() && ref_it->is_string() &&
+            visible.contains(ref_it->get_ref<const std::string&>())) {
             return true;
         }
-        if (const auto it = item.find("engram_id");
-            it != item.end() && it->is_string() && visible.contains(it->get_ref<const std::string&>())) {
+        if (const auto id_it = item.find("engram_id");
+            id_it != item.end() && id_it->is_string() &&
+            visible.contains(id_it->get_ref<const std::string&>())) {
             return true;
         }
-    }
-    return false;
+        return false;
+    });
 }
 
 // Returns true iff `evidence_json` references at least one engram whose

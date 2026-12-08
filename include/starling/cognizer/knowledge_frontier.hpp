@@ -38,7 +38,7 @@ struct ExplicitToldWitnessResult {
 // source_unit_meta, events, source_documents, and cognizer_presence_log.
 // Sets saw_metadata=true if any provenance row or an `engrams` row exists.
 [[nodiscard]] NonStatementWitness check_non_statement_witness(
-    sqlite3* db,
+    sqlite3* raw_db,
     std::string_view tenant_id,
     std::string_view cognizer_id,
     std::string_view engram_id);
@@ -48,7 +48,7 @@ struct ExplicitToldWitnessResult {
 // witness timestamp across source_unit_meta, events, source_documents, cognizer_presence_log,
 // and non-forgotten/non-rejected statements.
 [[nodiscard]] EngramWitnessResult evaluate_engram_witness(
-    sqlite3* db,
+    sqlite3* raw_db,
     std::string_view tenant_id,
     std::string_view cognizer_id,
     std::string_view engram_id,
@@ -60,7 +60,7 @@ struct ExplicitToldWitnessResult {
 // same engram do not mask legitimate explicit_told grants while uncorroborated
 // legacy/inferred grants remain blocked.
 [[nodiscard]] ExplicitToldWitnessResult evaluate_explicit_told_grant(
-    sqlite3* db,
+    sqlite3* raw_db,
     std::string_view tenant_id,
     std::string_view cognizer_id,
     std::string_view statement_id,

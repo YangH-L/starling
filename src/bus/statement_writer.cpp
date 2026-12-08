@@ -326,11 +326,11 @@ StatementWriteOutcome StatementWriter::write(
         validate_identity(s.subject_id, "subject_id");
     }
     validate_identity(evidence_engram_id, "evidence_engram_id");
-    for (const auto& p : s.perceived_by) {
-        validate_identity(p, "perceived_by");
+    for (const auto& perceiver : s.perceived_by) {
+        validate_identity(perceiver, "perceived_by");
     }
-    for (const auto& sp : s.scope_parties) {
-        validate_identity(sp, "scope_parties");
+    for (const auto& party : s.scope_parties) {
+        validate_identity(party, "scope_parties");
     }
 
     const std::string stmt_id = random_id();

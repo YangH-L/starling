@@ -51,7 +51,7 @@ struct CommonGroundHistoricalState {
 // grounded rows when no acts occurred at or before `as_of` (even if later acts
 // mutated the live `common_ground` columns after `as_of`).
 CommonGroundHistoricalState resolve_state_as_of(
-    sqlite3* db,
+    sqlite3* raw_db,
     std::string_view tenant_id,
     std::string_view cg_id,
     std::string_view cur_status,

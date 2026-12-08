@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -51,27 +52,32 @@ constexpr const char* kStableTail =
 std::string escape_like(std::string_view raw) {
     std::string out;
     out.reserve(raw.size());
-    for (const char ch : raw) {
-        if (ch == '\\' || ch == '%' || ch == '_') {
+    for (const char chr : raw) {
+        if (chr == '\\' || chr == '%' || chr == '_') {
             out.push_back('\\');
         }
-        out.push_back(ch);
+        out.push_back(chr);
     }
     return out;
 }
 
 bool json_array_has_member(std::string_view json_text, std::string_view target, bool* non_empty_out) {
-    if (non_empty_out != nullptr) *non_empty_out = false;
-    if (json_text.empty()) return false;
-    const auto parsed = nlohmann::json::parse(json_text, nullptr, /*allow_exceptions=*/false);
-    if (!parsed.is_array() || parsed.empty()) return false;
-    if (non_empty_out != nullptr) *non_empty_out = true;
-    for (const auto& item : parsed) {
-        if (item.is_string() && item.get_ref<const std::string&>() == target) {
-            return true;
-        }
+    if (non_empty_out != nullptr) {
+        *non_empty_out = false;
     }
-    return false;
+    if (json_text.empty()) {
+        return false;
+    }
+    const auto parsed = nlohmann::json::parse(json_text, nullptr, /*allow_exceptions=*/false);
+    if (!parsed.is_array() || parsed.empty()) {
+        return false;
+    }
+    if (non_empty_out != nullptr) {
+        *non_empty_out = true;
+    }
+    return std::ranges::any_of(parsed, [target](const nlohmann::json& item) {
+        return item.is_string() && item.get_ref<const std::string&>() == target;
+    });
 }
 
 bool evidence_is_visible(std::string_view evidence_json,
@@ -104,37 +110,45 @@ bool evidence_is_visible(std::string_view evidence_json,
     return false;
 }
 
-bool any_evidence_erased(sqlite3* db, std::string_view tenant, std::string_view evidence_json) {
-    if (evidence_json.empty() || !persistence::detail::table_exists(db, "engrams")) {
+bool any_evidence_erased(sqlite3* raw_db, std::string_view tenant, std::string_view evidence_json) {
+    if (evidence_json.empty() || !persistence::detail::table_exists(raw_db, "engrams")) {
         return false;
     }
     const auto refs = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
-    if (!refs.is_array()) return false;
+    if (!refs.is_array()) {
+        return false;
+    }
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(
-            db,
+            raw_db,
             "SELECT 1 FROM engrams WHERE tenant_id = ?1 AND id = ?2 "
             "AND erased_at IS NOT NULL LIMIT 1",
             -1, &raw, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtHandle h(raw);
+    StmtHandle stmt(raw);
     for (const auto& ref : refs) {
-        if (!ref.is_object()) continue;
-        std::string eng;
-        if (const auto it = ref.find("engram_ref");
-            it != ref.end() && it->is_string() && !it->get_ref<const std::string&>().empty()) {
-            eng = it->get_ref<const std::string&>();
-        } else if (const auto it2 = ref.find("engram_id");
-                   it2 != ref.end() && it2->is_string() && !it2->get_ref<const std::string&>().empty()) {
-            eng = it2->get_ref<const std::string&>();
+        if (!ref.is_object()) {
+            continue;
         }
-        if (eng.empty()) continue;
-        sqlite3_reset(h.get());
-        sqlite3_clear_bindings(h.get());
-        bind_sv(h.get(), 1, tenant);
-        bind_sv(h.get(), 2, eng);
-        if (sqlite3_step(h.get()) == SQLITE_ROW) {
+        std::string eng;
+        if (const auto ref_it = ref.find("engram_ref");
+            ref_it != ref.end() && ref_it->is_string() &&
+            !ref_it->get_ref<const std::string&>().empty()) {
+            eng = ref_it->get_ref<const std::string&>();
+        } else if (const auto id_it = ref.find("engram_id");
+                   id_it != ref.end() && id_it->is_string() &&
+                   !id_it->get_ref<const std::string&>().empty()) {
+            eng = id_it->get_ref<const std::string&>();
+        }
+        if (eng.empty()) {
+            continue;
+        }
+        sqlite3_reset(stmt.get());
+        sqlite3_clear_bindings(stmt.get());
+        bind_sv(stmt.get(), 1, tenant);
+        bind_sv(stmt.get(), 2, eng);
+        if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
             return true;
         }
     }
@@ -142,21 +156,26 @@ bool any_evidence_erased(sqlite3* db, std::string_view tenant, std::string_view 
 }
 
 bool evidence_has_engram_ref(std::string_view evidence_json) {
-    if (evidence_json.empty()) return false;
-    const auto refs = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
-    if (!refs.is_array()) return false;
-    for (const auto& ref : refs) {
-        if (!ref.is_object()) continue;
-        if (const auto it = ref.find("engram_ref");
-            it != ref.end() && it->is_string() && !it->get_ref<const std::string&>().empty()) {
-            return true;
-        }
-        if (const auto id_it = ref.find("engram_id");
-            id_it != ref.end() && id_it->is_string() && !id_it->get_ref<const std::string&>().empty()) {
-            return true;
-        }
+    if (evidence_json.empty()) {
+        return false;
     }
-    return false;
+    const auto refs = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
+    if (!refs.is_array()) {
+        return false;
+    }
+    return std::ranges::any_of(refs, [](const nlohmann::json& ref) {
+        if (!ref.is_object()) {
+            return false;
+        }
+        if (const auto ref_it = ref.find("engram_ref");
+            ref_it != ref.end() && ref_it->is_string() &&
+            !ref_it->get_ref<const std::string&>().empty()) {
+            return true;
+        }
+        const auto id_it = ref.find("engram_id");
+        return id_it != ref.end() && id_it->is_string() &&
+               !id_it->get_ref<const std::string&>().empty();
+    });
 }
 
 struct DerefRow {
@@ -166,9 +185,9 @@ struct DerefRow {
     bool time_ok = false;
 };
 
-DerefRow fetch_deref_row_by_id(sqlite3* db,
+DerefRow fetch_deref_row_by_id(sqlite3* raw_db,
                                std::string_view tenant,
-                               const std::string& id,
+                               const std::string& stmt_id,
                                std::string_view as_of) {
     const std::string sql = std::string("SELECT ") + kCols +
         ", COALESCE(perceived_by_json, '[]'), "
@@ -183,23 +202,24 @@ DerefRow fetch_deref_row_by_id(sqlite3* db,
         "      ELSE COALESCE(starling_ts_key(valid_to) > starling_ts_key(?3), 0) END) AS vt_ok "
         "FROM statements WHERE id = ?1 AND tenant_id = ?2 LIMIT 1";
     sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
-        throw make_sqlite_error(db, "what_does_X_think_Y_believes: prepare inner");
-    StmtHandle h(raw);
-    bind_sv(h.get(), 1, id);
-    bind_sv(h.get(), 2, tenant);
-    bind_sv(h.get(), 3, as_of);
+    if (sqlite3_prepare_v2(raw_db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
+        throw make_sqlite_error(raw_db, "what_does_X_think_Y_believes: prepare inner");
+    }
+    StmtHandle stmt(raw);
+    bind_sv(stmt.get(), 1, stmt_id);
+    bind_sv(stmt.get(), 2, tenant);
+    bind_sv(stmt.get(), 3, as_of);
     DerefRow out;
-    if (sqlite3_step(h.get()) == SQLITE_ROW) {
+    if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
         out.found = true;
-        out.row = row_from(h.get(), 0);
-        out.perceived_by_json = column_text_exact(h.get(), 19);
+        out.row = row_from(stmt.get(), 0);
+        out.perceived_by_json = column_text_exact(stmt.get(), 19);
         if (out.perceived_by_json.empty()) {
             out.perceived_by_json = "[]";
         }
-        out.time_ok = sqlite3_column_int(h.get(), 20) != 0 &&
-                      sqlite3_column_int(h.get(), 21) != 0 &&
-                      sqlite3_column_int(h.get(), 22) != 0;
+        out.time_ok = sqlite3_column_int(stmt.get(), 20) != 0 &&
+                      sqlite3_column_int(stmt.get(), 21) != 0 &&
+                      sqlite3_column_int(stmt.get(), 22) != 0;
     }
     return out;
 }
@@ -285,86 +305,90 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
                                    : nesting_depth_writer::kDefaultMaxNestingDepth;
     cognizer::KnowledgeFrontier frontier(adapter);
     std::optional<std::unordered_set<std::string>> visible;
-    auto is_inner_eligible = [&](const DerefRow& d) -> bool {
-        if (!d.found || !d.time_ok) return false;
-        const auto& r = d.row;
-        if (r.consolidation_state == "forgotten") return false;
+    auto is_inner_eligible = [&](const DerefRow& deref) -> bool {
+        if (!deref.found || !deref.time_ok) {
+            return false;
+        }
+        const auto& row = deref.row;
+        if (row.consolidation_state == "forgotten") {
+            return false;
+        }
         if (!include_volatile &&
-            r.consolidation_state != "consolidated" &&
-            r.consolidation_state != "archived") {
+            row.consolidation_state != "consolidated" &&
+            row.consolidation_state != "archived") {
             return false;
         }
-        if (r.review_status == "rejected" || r.review_status == "pending_review") {
+        if (row.review_status == "rejected" || row.review_status == "pending_review") {
             return false;
         }
-        if (any_evidence_erased(db, tenant, r.evidence_json)) {
+        if (any_evidence_erased(db, tenant, row.evidence_json)) {
             return false;
         }
         bool non_empty_pb = false;
-        const bool in_pb = json_array_has_member(d.perceived_by_json, x, &non_empty_pb);
+        const bool in_pb = json_array_has_member(deref.perceived_by_json, x, &non_empty_pb);
         if (non_empty_pb && !in_pb) {
             return false;
         }
-        if (r.holder_id == x) {
+        if (row.holder_id == x) {
             return true;
         }
-        if (evidence_has_engram_ref(r.evidence_json)) {
+        if (evidence_has_engram_ref(row.evidence_json)) {
             if (!visible.has_value()) {
                 visible = frontier.visible_engrams_at(tenant, x, effective_as_of);
             }
-            return evidence_is_visible(r.evidence_json, *visible);
+            return evidence_is_visible(row.evidence_json, *visible);
         }
         return in_pb;
     };
 
     std::vector<NestedBelief> out;
     out.reserve(candidates.size());
-    for (auto& nb : candidates) {
-        std::string curr_id = nb.outer.object_value;
+    for (auto& belief : candidates) {
+        std::string curr_id = belief.outer.object_value;
         bool inner_set = false;
         for (int level = 1; level <= cap && !curr_id.empty(); ++level) {
-            const DerefRow d = fetch_deref_row_by_id(db, tenant, curr_id, effective_as_of);
-            if (!is_inner_eligible(d)) {
+            const DerefRow deref = fetch_deref_row_by_id(db, tenant, curr_id, effective_as_of);
+            if (!is_inner_eligible(deref)) {
                 // Redact the terminal child statement ID on deeper truncation caused by
                 // ineligibility so no private target UUID is disclosed to the caller.
-                if (!nb.chain.empty()) {
-                    nb.chain.back().object_value = "[redacted]";
-                    if (nb.chain.size() == 1U) {
-                        nb.inner.object_value = "[redacted]";
+                if (!belief.chain.empty()) {
+                    belief.chain.back().object_value = "[redacted]";
+                    if (belief.chain.size() == 1U) {
+                        belief.inner.object_value = "[redacted]";
                     }
                 }
                 break;
             }
             if (level == 1) {
-                nb.inner = d.row;
+                belief.inner = deref.row;
                 inner_set = true;
             }
-            ChainLevel cl;
-            cl.level        = level;
-            cl.id           = d.row.id;
-            cl.holder_id    = d.row.holder_id;
-            cl.subject_id   = d.row.subject_id;
-            cl.predicate    = d.row.predicate;
-            cl.object_kind  = d.row.object_kind;
-            cl.object_value = d.row.object_value;
-            const bool follow_next = (cl.object_kind == "statement");
-            std::string next_id = cl.object_value;
+            ChainLevel chain_level;
+            chain_level.level        = level;
+            chain_level.id           = deref.row.id;
+            chain_level.holder_id    = deref.row.holder_id;
+            chain_level.subject_id   = deref.row.subject_id;
+            chain_level.predicate    = deref.row.predicate;
+            chain_level.object_kind  = deref.row.object_kind;
+            chain_level.object_value = deref.row.object_value;
+            const bool follow_next = (chain_level.object_kind == "statement");
+            std::string next_id = chain_level.object_value;
             if (follow_next && level == cap && !next_id.empty()) {
                 // P2 #1: redact unresolved terminal statement child UUID at max_unwrap
                 // so capped statement chains never leak a deeper internal statement reference.
-                cl.object_value = "[redacted]";
+                chain_level.object_value = "[redacted]";
                 if (level == 1) {
-                    nb.inner.object_value = "[redacted]";
+                    belief.inner.object_value = "[redacted]";
                 }
             }
-            nb.chain.push_back(std::move(cl));
+            belief.chain.push_back(std::move(chain_level));
             if (!follow_next) {
                 break;
             }
             curr_id = std::move(next_id);
         }
         if (inner_set) {
-            out.push_back(std::move(nb));
+            out.push_back(std::move(belief));
         }
     }
     return out;
@@ -486,7 +510,7 @@ std::vector<CommitmentFact> who_committed_visible(
         return {};
     }
     auto& conn = adapter.connection();
-    sqlite3* db = conn.raw();
+    sqlite3* raw_db = conn.raw();
     std::string validated_as_of;
     if (!as_of.empty()) {
         const auto norm = persistence::normalize_utc_timestamp(as_of, /*require_tz=*/true);
@@ -496,10 +520,10 @@ std::vector<CommitmentFact> who_committed_visible(
         validated_as_of = *norm;
     }
     const std::string effective_as_of = persistence::apply_holder_read_cutoff(
-        db, tenant, holder, validated_as_of, use_holder_cutoff);
+        raw_db, tenant, holder, validated_as_of, use_holder_cutoff);
     const std::string deadline_expr = effective_as_of.empty()
         ? "COALESCE(c.deadline,'')"
-        : prospective::commitment_deadline_at_sql(db, "c", "?2");
+        : prospective::commitment_deadline_at_sql(raw_db, "c", "?2");
     std::string sql = std::string("SELECT ") +
         "s.id, s.tenant_id, s.holder_id, s.holder_perspective, s.subject_kind, "
         "s.subject_id, s.predicate, s.object_kind, s.object_value, "
@@ -512,7 +536,7 @@ std::vector<CommitmentFact> who_committed_visible(
         "FROM commitments c JOIN statements s "
         "  ON s.id = c.stmt_id AND s.tenant_id = c.tenant_id "
         "WHERE c.tenant_id = ?1 "
-        "  AND " + prospective::active_commitment_at_sql(db, "c", "?2") + " "
+        "  AND " + prospective::active_commitment_at_sql(raw_db, "c", "?2") + " "
         "  AND (s.observed_at IS NULL OR s.observed_at = '' OR ?2 = '' OR "
         "       starling_ts_key(s.observed_at) <= starling_ts_key(?2)) "
         "  AND (s.valid_from IS NULL OR s.valid_from = '' OR ?2 = '' OR "
@@ -531,41 +555,41 @@ std::vector<CommitmentFact> who_committed_visible(
     sql += "ORDER BY starling_ts_key(" + deadline_expr + "), " + deadline_expr + " ASC";
 
     sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
-        throw make_sqlite_error(db, "who_committed_visible: prepare");
+    if (sqlite3_prepare_v2(raw_db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
+        throw make_sqlite_error(raw_db, "who_committed_visible: prepare");
     }
-    StmtHandle h(raw);
-    bind_sv(h.get(), 1, tenant);
-    bind_sv(h.get(), 2, effective_as_of);
+    StmtHandle stmt(raw);
+    bind_sv(stmt.get(), 1, tenant);
+    bind_sv(stmt.get(), 2, effective_as_of);
     if (!about.empty()) {
-        bind_sv(h.get(), 3, like_pattern);
+        bind_sv(stmt.get(), 3, like_pattern);
     }
 
     std::vector<CommitmentFact> out;
     std::optional<std::unordered_set<std::string>> visible;
-    while (sqlite3_step(h.get()) == SQLITE_ROW) {
-        CommitmentFact f;
-        f.stmt = row_from(h.get(), 0);
-        f.state = column_text_exact(h.get(), 19);
-        f.deadline = column_text_exact(h.get(), 20);
-        const std::string pb = column_text_exact(h.get(), 21);
-        if (any_evidence_erased(db, tenant, f.stmt.evidence_json)) {
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        CommitmentFact fact;
+        fact.stmt = row_from(stmt.get(), 0);
+        fact.state = column_text_exact(stmt.get(), 19);
+        fact.deadline = column_text_exact(stmt.get(), 20);
+        const std::string perceived_by_json = column_text_exact(stmt.get(), 21);
+        if (any_evidence_erased(raw_db, tenant, fact.stmt.evidence_json)) {
             continue;
         }
         bool non_empty_pb = false;
-        const bool in_pb = json_array_has_member(pb, holder, &non_empty_pb);
+        const bool in_pb = json_array_has_member(perceived_by_json, holder, &non_empty_pb);
         if (non_empty_pb && !in_pb) {
             continue;
         }
-        if (f.stmt.holder_id == holder) {
-            out.push_back(std::move(f));
+        if (fact.stmt.holder_id == holder) {
+            out.push_back(std::move(fact));
             continue;
         }
         if (!visible.has_value()) {
             visible = frontier.visible_engrams_at(tenant, holder, effective_as_of);
         }
-        if (evidence_is_visible(f.stmt.evidence_json, *visible)) {
-            out.push_back(std::move(f));
+        if (evidence_is_visible(fact.stmt.evidence_json, *visible)) {
+            out.push_back(std::move(fact));
         }
     }
     return out;

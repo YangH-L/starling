@@ -933,23 +933,23 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& epoch_iso, bool allow_observer_only,
              const std::string& required_holder, bool advance_holder_cutoff,
              bool legacy_v1_replay_only) {
-              starling::memoryops::SharedSourceEventOutcome r;
+              starling::memoryops::SharedSourceEventOutcome outcome_res;
               {
                   py::gil_scoped_release release;
-                  r = starling::memoryops::retain_shared_source_event(
+                  outcome_res = starling::memoryops::retain_shared_source_event(
                       adapter, tenant_id, key, allowed_holders, turns_json,
                       created_at, epoch_iso, allow_observer_only, required_holder,
                       advance_holder_cutoff, legacy_v1_replay_only);
               }
-              return py::dict("outcome"_a = r.outcome,
-                              "engram_refs"_a = r.engram_refs,
-                              "unit_content_ids"_a = r.unit_content_ids,
-                              "resolved_audience"_a = r.resolved_audience,
-                              "documents"_a = r.documents,
-                              "turns"_a = r.turns,
-                              "audience_rows"_a = r.audience_rows,
-                              "seq"_a = r.seq,
-                              "created_at"_a = r.created_at);
+              return py::dict("outcome"_a = outcome_res.outcome,
+                              "engram_refs"_a = outcome_res.engram_refs,
+                              "unit_content_ids"_a = outcome_res.unit_content_ids,
+                              "resolved_audience"_a = outcome_res.resolved_audience,
+                              "documents"_a = outcome_res.documents,
+                              "turns"_a = outcome_res.turns,
+                              "audience_rows"_a = outcome_res.audience_rows,
+                              "seq"_a = outcome_res.seq,
+                              "created_at"_a = outcome_res.created_at);
           },
           py::arg("adapter"), py::arg("tenant_id"), py::arg("key"),
           py::arg("allowed_holders"), py::arg("turns_json"),

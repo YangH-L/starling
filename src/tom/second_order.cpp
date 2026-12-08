@@ -83,26 +83,36 @@ std::string lookup_self(sqlite3* db, std::string_view tenant) {
 }
 
 std::string extract_engram_key(const nlohmann::json& obj, bool ref_only) {
-    if (!obj.is_object()) return "";
-    if (const auto it = obj.find("engram_ref");
-        it != obj.end() && it->is_string() && !it->get_ref<const std::string&>().empty()) {
-        return it->get_ref<const std::string&>();
+    if (!obj.is_object()) {
+        return "";
     }
-    if (ref_only) return "";
-    if (const auto it = obj.find("engram_id");
-        it != obj.end() && it->is_string() && !it->get_ref<const std::string&>().empty()) {
-        return it->get_ref<const std::string&>();
+    if (const auto ref_it = obj.find("engram_ref");
+        ref_it != obj.end() && ref_it->is_string() &&
+        !ref_it->get_ref<const std::string&>().empty()) {
+        return ref_it->get_ref<const std::string&>();
+    }
+    if (ref_only) {
+        return "";
+    }
+    if (const auto id_it = obj.find("engram_id");
+        id_it != obj.end() && id_it->is_string() &&
+        !id_it->get_ref<const std::string&>().empty()) {
+        return id_it->get_ref<const std::string&>();
     }
     return "";
 }
 
 std::string parse_engram(const std::string& evidence_json, bool ref_only) {
-    if (evidence_json.empty()) return "";
+    if (evidence_json.empty()) {
+        return "";
+    }
     const auto parsed = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
     if (parsed.is_array()) {
         for (const auto& item : parsed) {
             std::string ref = extract_engram_key(item, ref_only);
-            if (!ref.empty()) return ref;
+            if (!ref.empty()) {
+                return ref;
+            }
         }
     } else if (parsed.is_object()) {
         return extract_engram_key(parsed, ref_only);
@@ -118,29 +128,37 @@ bool has_explicit_engram_ref(const std::string& evidence_json) {
     return !parse_engram(evidence_json, /*ref_only=*/true).empty();
 }
 
-bool engram_exists(sqlite3* db, std::string_view tenant, std::string_view engram_id) {
-    if (engram_id.empty()) return false;
+bool engram_exists(sqlite3* raw_db, std::string_view tenant, std::string_view engram_id) {
+    if (engram_id.empty()) {
+        return false;
+    }
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(
-            db, "SELECT 1 FROM engrams WHERE id=? AND tenant_id=? LIMIT 1",
+            raw_db, "SELECT 1 FROM engrams WHERE id=? AND tenant_id=? LIMIT 1",
             -1, &raw, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtHandle h(raw);
-    bind_sv(h.get(), 1, engram_id);
-    bind_sv(h.get(), 2, tenant);
-    return sqlite3_step(h.get()) == SQLITE_ROW;
+    StmtHandle stmt(raw);
+    bind_sv(stmt.get(), 1, engram_id);
+    bind_sv(stmt.get(), 2, tenant);
+    return sqlite3_step(stmt.get()) == SQLITE_ROW;
 }
 
 std::vector<std::string> parse_unique_perceived_by(const std::string& json_text) {
     std::vector<std::string> out;
-    if (json_text.empty()) return out;
+    if (json_text.empty()) {
+        return out;
+    }
     const auto parsed = nlohmann::json::parse(json_text, nullptr, /*allow_exceptions=*/false);
-    if (!parsed.is_array()) return out;
+    if (!parsed.is_array()) {
+        return out;
+    }
     std::set<std::string> seen;
     for (const auto& item : parsed) {
-        if (!item.is_string()) continue;
-        const std::string& observer = item.get_ref<const std::string&>();
+        if (!item.is_string()) {
+            continue;
+        }
+        const auto& observer = item.get_ref<const std::string&>();
         if (!observer.empty() && seen.insert(observer).second) {
             out.push_back(observer);
         }
@@ -305,9 +323,11 @@ Outcome maybe_persist_second_order(persistence::Connection& conn,
                 }
             }
             if (!out.persisted) {
-                out.reason = !last_skip_reason.empty()
-                    ? last_skip_reason
-                    : (saw_self ? "skip_self_holder" : "skip_no_observers");
+                if (!last_skip_reason.empty()) {
+                    out.reason = last_skip_reason;
+                } else {
+                    out.reason = saw_self ? "skip_self_holder" : "skip_no_observers";
+                }
             }
             return out;
         }
@@ -319,7 +339,7 @@ Outcome maybe_persist_second_order(persistence::Connection& conn,
             const std::string self_id = lookup_self(db, tenant_id);
             if (self_id.empty())       { out.reason = "skip_no_self"; return out; }
             if (src.holder == self_id) { out.reason = "skip_self_holder"; return out; }
-            if (std::find(observers.begin(), observers.end(), self_id) == observers.end()) {
+            if (std::ranges::find(observers, self_id) == observers.end()) {
                 out.reason = "skip_not_perceived";
                 return out;
             }
@@ -327,20 +347,20 @@ Outcome maybe_persist_second_order(persistence::Connection& conn,
             bool w_authorized = false;
             const std::string eng = first_engram(src.evidence_json);
             if (!eng.empty() || has_explicit_engram_ref(src.evidence_json)) {
-                const auto w = cognizer::check_non_statement_witness(db, tenant_id, self_id, eng);
-                if (!w.authorized && w.saw_metadata) {
+                const auto witness = cognizer::check_non_statement_witness(db, tenant_id, self_id, eng);
+                if (!witness.authorized && witness.saw_metadata) {
                     out.reason = "skip_unwitnessed_interlocutor";
                     return out;
                 }
-                w_authorized = w.authorized;
-                if (w.authorized && w.earliest_witness_ts.has_value() &&
-                    !w.earliest_witness_ts->empty()) {
+                w_authorized = witness.authorized;
+                if (witness.authorized && witness.earliest_witness_ts.has_value() &&
+                    !witness.earliest_witness_ts->empty()) {
                     const auto cmp = persistence::try_compare_timestamps(
-                        *w.earliest_witness_ts, witnessed_src.observed_at);
+                        *witness.earliest_witness_ts, witnessed_src.observed_at);
                     if (cmp.has_value() && *cmp > 0) {
                         const auto norm = persistence::normalize_utc_timestamp(
-                            *w.earliest_witness_ts, /*require_tz=*/false);
-                        witnessed_src.observed_at = norm.value_or(*w.earliest_witness_ts);
+                            *witness.earliest_witness_ts, /*require_tz=*/false);
+                        witnessed_src.observed_at = norm.value_or(*witness.earliest_witness_ts);
                     }
                 }
             }

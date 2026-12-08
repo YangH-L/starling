@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <optional>
 #include <set>
@@ -340,17 +341,17 @@ std::vector<StatementNorm> read_statements(persistence::Connection& conn,
     std::unordered_set<std::string> finalized;
     std::unordered_set<std::string> visiting;
     std::function<std::string(const std::string&)> resolve = [&](const std::string& sid) -> std::string {
-        auto it = by_id.find(sid);
-        if (it == by_id.end()) {
+        auto found = by_id.find(sid);
+        if (found == by_id.end()) {
             return std::string(kMissingRef);
         }
         if (finalized.contains(sid)) {
-            return it->second.content_id;
+            return found->second.content_id;
         }
         if (!visiting.insert(sid).second) {
             return std::string(kMissingRef);
         }
-        auto& content = it->second.content;
+        auto& content = found->second.content;
         if (normalize_statement_objects &&
             content.value("object_kind", std::string()) == "statement" &&
             content.contains("object_value") && content["object_value"].is_string()) {
@@ -360,10 +361,10 @@ std::vector<StatementNorm> read_statements(persistence::Connection& conn,
             set_field(content, "canonical_object_hash",
                       schema::canonicalize_object(schema::CanonicalInput{mapped_cid}).sha256_hex);
         }
-        it->second.content_id = crypto::sha256_hex(content.dump());
+        found->second.content_id = crypto::sha256_hex(content.dump());
         finalized.insert(sid);
         visiting.erase(sid);
-        return it->second.content_id;
+        return found->second.content_id;
     };
 
     out.reserve(ordered_ids.size());
@@ -591,13 +592,13 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
                 auto cache_it = clause_text_cache.find(raw_engram_ref);
                 if (cache_it == clause_text_cache.end()) {
                     std::unordered_map<std::string, std::string> decoded;
-                    persistence::Stmt pq(
+                    persistence::Stmt payload_stmt(
                         conn.raw(),
                         "SELECT payload_inline FROM engrams WHERE tenant_id=?1 AND id=?2 LIMIT 1");
-                    pq.bind(tenant, raw_engram_ref);
-                    if (pq.step_row()) {
-                        const void* bytes = sqlite3_column_blob(pq.raw(), 0);
-                        const int nbytes = sqlite3_column_bytes(pq.raw(), 0);
+                    payload_stmt.bind(tenant, raw_engram_ref);
+                    if (payload_stmt.step_row()) {
+                        const void* bytes = sqlite3_column_blob(payload_stmt.raw(), 0);
+                        const int nbytes = sqlite3_column_bytes(payload_stmt.raw(), 0);
                         if (bytes != nullptr && nbytes > 0) {
                             const std::string payload(
                                 static_cast<const char*>(bytes),
@@ -606,19 +607,24 @@ Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant
                                 const auto parsed =
                                     Json::parse(extractor::claim_source_units(payload));
                                 if (parsed.is_array()) {
-                                    for (const auto& u : parsed) {
-                                        if (!u.is_object()) continue;
+                                    for (const auto& unit : parsed) {
+                                        if (!unit.is_object()) {
+                                            continue;
+                                        }
                                         const std::string cid_key =
-                                            u.value("clause_id", std::string());
-                                        if (cid_key.empty()) continue;
-                                        std::string txt = u.value("utterance", std::string());
+                                            unit.value("clause_id", std::string());
+                                        if (cid_key.empty()) {
+                                            continue;
+                                        }
+                                        std::string txt = unit.value("utterance", std::string());
                                         if (txt.empty()) {
-                                            txt = u.value("text", std::string());
+                                            txt = unit.value("text", std::string());
                                         }
                                         decoded.emplace(cid_key, std::move(txt));
                                     }
                                 }
-                            } catch (...) {
+                            } catch (const std::exception&) {
+                                decoded.clear();
                             }
                         }
                     }
@@ -848,9 +854,10 @@ bool matches_compatible_legacy_digest(persistence::Connection& conn,
     }
     int max_version = 0;
     {
-        persistence::Stmt q(conn.raw(), "SELECT COALESCE(MAX(version), 0) FROM schema_migrations");
-        if (q.step_row()) {
-            max_version = sqlite3_column_int(q.raw(), 0);
+        persistence::Stmt version_stmt(
+            conn.raw(), "SELECT COALESCE(MAX(version), 0) FROM schema_migrations");
+        if (version_stmt.step_row()) {
+            max_version = sqlite3_column_int(version_stmt.raw(), 0);
         }
     }
     if (max_version >= 43) {
@@ -865,11 +872,11 @@ bool matches_compatible_legacy_digest(persistence::Connection& conn,
     // max_version == 42
     std::string v42_checksum;
     {
-        persistence::Stmt q(
+        persistence::Stmt checksum_stmt(
             conn.raw(),
             "SELECT COALESCE(checksum, '') FROM schema_migrations WHERE version=42 LIMIT 1");
-        if (q.step_row()) {
-            v42_checksum = column_text(q.raw(), 0);
+        if (checksum_stmt.step_row()) {
+            v42_checksum = column_text(checksum_stmt.raw(), 0);
         }
     }
     constexpr std::string_view kRound3V42OriginalChecksum =

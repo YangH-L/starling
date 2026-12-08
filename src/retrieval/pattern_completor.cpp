@@ -108,10 +108,10 @@ std::vector<EdgeHit> expand(persistence::Connection& conn,
 }
 
 bool is_desire_or_preference_row(const StatementRow& row) {
-    auto lower = [](std::string_view sv) {
-        std::string out(sv);
-        for (char& ch : out) {
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    auto lower = [](std::string_view text) {
+        std::string out(text);
+        for (char& chr : out) {
+            chr = static_cast<char>(std::tolower(static_cast<unsigned char>(chr)));
         }
         return out;
     };
@@ -127,19 +127,19 @@ bool row_visible_to_viewer(persistence::Connection& conn,
     if (row.id.empty() || viewer_holder_id.empty()) {
         return !row.id.empty();
     }
-    sqlite3* db = conn.raw();
+    sqlite3* raw_db = conn.raw();
     const bool has_auth =
-        persistence::detail::column_exists(db, "statements", "audience_authoritative");
+        persistence::detail::column_exists(raw_db, "statements", "audience_authoritative");
     const char* sql = has_auth
         ? "SELECT COALESCE(perceived_by_json, '[]'), COALESCE(audience_authoritative, 0) "
           "FROM statements WHERE id = ?1 AND tenant_id = ?2 LIMIT 1"
         : "SELECT COALESCE(perceived_by_json, '[]'), 0 "
           "FROM statements WHERE id = ?1 AND tenant_id = ?2 LIMIT 1";
     sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
-        throw make_sqlite_error(db, "PatternCompletor::row_visible_to_viewer prepare");
+    if (sqlite3_prepare_v2(raw_db, sql, -1, &raw, nullptr) != SQLITE_OK) {
+        throw make_sqlite_error(raw_db, "PatternCompletor::row_visible_to_viewer prepare");
     }
-    StmtHandle h(raw);
+    StmtHandle handle(raw);
     persistence::detail::bind_sv(raw, 1, row.id);
     persistence::detail::bind_sv(raw, 2, row.tenant_id);
     std::string pb_json;
@@ -178,21 +178,25 @@ bool row_visible_to_viewer(persistence::Connection& conn,
     bool saw_engram = false;
     bool saw_meta = false;
     for (const auto& item : refs) {
-        if (!item.is_object()) continue;
-        std::string eng;
-        if (const auto r1 = item.find("engram_ref"); r1 != item.end() && r1->is_string()) {
-            eng = r1->get_ref<const std::string&>();
-        } else if (const auto r2 = item.find("engram_id"); r2 != item.end() && r2->is_string()) {
-            eng = r2->get_ref<const std::string&>();
+        if (!item.is_object()) {
+            continue;
         }
-        if (eng.empty()) continue;
+        std::string eng;
+        if (const auto ref_it = item.find("engram_ref"); ref_it != item.end() && ref_it->is_string()) {
+            eng = ref_it->get_ref<const std::string&>();
+        } else if (const auto id_it = item.find("engram_id"); id_it != item.end() && id_it->is_string()) {
+            eng = id_it->get_ref<const std::string&>();
+        }
+        if (eng.empty()) {
+            continue;
+        }
         saw_engram = true;
-        const auto w = cognizer::check_non_statement_witness(db, row.tenant_id, viewer_holder_id, eng);
-        if (w.authorized) {
+        const auto witness = cognizer::check_non_statement_witness(raw_db, row.tenant_id, viewer_holder_id, eng);
+        if (witness.authorized) {
             return true;
         }
-        if (w.has_witness_metadata ||
-            (w.saw_metadata && (viewer_holder_id != row.holder_id || is_desire_or_preference_row(row)))) {
+        if (witness.has_witness_metadata ||
+            (witness.saw_metadata && (viewer_holder_id != row.holder_id || is_desire_or_preference_row(row)))) {
             saw_meta = true;
         }
     }

@@ -883,29 +883,29 @@ EmbedPendingOutcome embed_pending(persistence::SqliteAdapter& adapter,
             !persistence::detail::table_exists(conn.raw(), "statements")) {
             return 0;
         }
-        persistence::Stmt q(
+        persistence::Stmt query(
             conn.raw(),
             "SELECT COUNT(*) FROM statement_vectors v "
             "JOIN statements s ON s.id = v.stmt_id AND s.tenant_id = v.tenant_id "
             "WHERE v.status = 'failed' AND v.retry_count >= ?1 "
             "  AND s.consolidation_state NOT IN ('archived','forgotten')");
-        q.bind(worker.max_retry());
-        return q.step_row() ? sqlite3_column_int(q.raw(), 0) : 0;
+        query.bind(worker.max_retry());
+        return query.step_row() ? sqlite3_column_int(query.raw(), 0) : 0;
     };
     auto count_source_exhausted = [&]() -> int {
         if (!persistence::detail::table_exists(conn.raw(), "source_unit_vectors") ||
             !persistence::detail::table_exists(conn.raw(), "engrams")) {
             return 0;
         }
-        persistence::Stmt q(
+        persistence::Stmt query(
             conn.raw(),
             "SELECT COUNT(*) FROM source_unit_vectors v "
             "JOIN engrams e ON e.id = v.engram_ref AND e.tenant_id = v.tenant_id "
             "WHERE v.status = 'failed' AND v.retry_count >= ?1 "
             "  AND e.erased_at IS NULL AND e.retention_mode = 'audit_retain' "
             "  AND e.payload_inline IS NOT NULL");
-        q.bind(worker.max_retry());
-        return q.step_row() ? sqlite3_column_int(q.raw(), 0) : 0;
+        query.bind(worker.max_retry());
+        return query.step_row() ? sqlite3_column_int(query.raw(), 0) : 0;
     };
     out.exhausted = count_stmt_exhausted();
     if (worker.has_source_index()) {

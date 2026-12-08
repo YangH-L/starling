@@ -652,11 +652,12 @@ EmbeddingStats EmbeddingWorker::tick_source_units(persistence::Connection& conn,
 
     // 6. 写回嵌入成功的单元。
     for (std::size_t pos = 0; pos < embeddable.size(); ++pos) {
-        if (!embeds[pos].has_value()) {
+        const auto& maybe_result = embeds[pos];
+        if (!maybe_result.has_value()) {
             continue;
         }
         const auto& item = embeddable[pos];
-        const EmbeddingResult& result = *embeds[pos];
+        const EmbeddingResult& result = *maybe_result;
         starling::vector::SourceUnitKey key;
         key.tenant_id = item.row.tenant_id;
         key.engram_ref = item.row.engram_ref;

@@ -1,6 +1,7 @@
 #pragma once
 #include "starling/persistence/connection.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
@@ -33,34 +34,31 @@ inline void bind_sv(sqlite3_stmt* s, int idx, std::string_view v) {
 
 // Reads a SQLite TEXT column with explicit sqlite3_column_bytes length so embedded
 // NUL bytes are never silently truncated into C strings.
-inline std::string column_text_exact(sqlite3_stmt* s, int col) {
-    if (sqlite3_column_type(s, col) == SQLITE_NULL) {
+inline std::string column_text_exact(sqlite3_stmt* stmt, int col) {
+    if (sqlite3_column_type(stmt, col) == SQLITE_NULL) {
         return {};
     }
-    const int nbytes = sqlite3_column_bytes(s, col);
+    const int nbytes = sqlite3_column_bytes(stmt, col);
     if (nbytes <= 0) {
         return {};
     }
-    const auto* raw = sqlite3_column_text(s, col);
+    const auto* raw = sqlite3_column_text(stmt, col);
     if (raw == nullptr) {
         return {};
     }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    return std::string(reinterpret_cast<const char*>(raw), static_cast<std::size_t>(nbytes));
+    return {reinterpret_cast<const char*>(raw), static_cast<std::size_t>(nbytes)};
 }
 
-inline bool has_embedded_nul(std::string_view sv) noexcept {
-    return sv.find('\0') != std::string_view::npos;
+inline bool has_embedded_nul(std::string_view text) noexcept {
+    return text.find('\0') != std::string_view::npos;
 }
 
-inline bool has_disallowed_control_bytes(std::string_view sv) noexcept {
-    for (const char ch : sv) {
-        const auto uch = static_cast<unsigned char>(ch);
-        if (uch < 0x20U || uch == 0x7FU) {
-            return true;
-        }
-    }
-    return false;
+inline bool has_disallowed_control_bytes(std::string_view text) noexcept {
+    return std::ranges::any_of(text, [](const char chr) {
+        const auto uch = static_cast<unsigned char>(chr);
+        return uch < 0x20U || uch == 0x7FU;
+    });
 }
 
 // ISO-8601 UTC string with second precision. Whole-second precision is
@@ -75,32 +73,32 @@ inline std::string iso8601_utc(std::chrono::system_clock::time_point t) {
     return oss.str();
 }
 
-inline bool table_exists(sqlite3* db, std::string_view table_name) {
+inline bool table_exists(sqlite3* raw_db, std::string_view table_name) {
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(
-            db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+            raw_db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
             -1, &raw, nullptr) != SQLITE_OK) {
         return false;
     }
     bind_sv(raw, 1, table_name);
-    const bool ok = (sqlite3_step(raw) == SQLITE_ROW);
+    const bool exists = (sqlite3_step(raw) == SQLITE_ROW);
     sqlite3_finalize(raw);
-    return ok;
+    return exists;
 }
 
-inline bool column_exists(sqlite3* db, std::string_view table_name,
+inline bool column_exists(sqlite3* raw_db, std::string_view table_name,
                           std::string_view column_name) {
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(
-            db, "SELECT 1 FROM pragma_table_info(?1) WHERE name=?2 LIMIT 1",
+            raw_db, "SELECT 1 FROM pragma_table_info(?1) WHERE name=?2 LIMIT 1",
             -1, &raw, nullptr) != SQLITE_OK) {
         return false;
     }
     bind_sv(raw, 1, table_name);
     bind_sv(raw, 2, column_name);
-    const bool ok = (sqlite3_step(raw) == SQLITE_ROW);
+    const bool exists = (sqlite3_step(raw) == SQLITE_ROW);
     sqlite3_finalize(raw);
-    return ok;
+    return exists;
 }
 
 }  // namespace starling::persistence::detail

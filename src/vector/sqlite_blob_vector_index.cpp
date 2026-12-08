@@ -18,43 +18,47 @@ using starling::persistence::detail::make_sqlite_error;
 using starling::persistence::StmtHandle;
 
 std::string search_scope_sql_where(std::string_view alias) {
-    const std::string p = alias.empty() ? std::string() : (std::string(alias) + ".");
+    const std::string prefix = alias.empty() ? std::string() : (std::string(alias) + ".");
     return
-        "   AND (:scope_holder = '' OR " + p + "holder_id = :scope_holder)"
-        "   AND (:scope_persp = '' OR " + p + "holder_perspective = :scope_persp)"
-        "   AND (:scope_visible_only = 0 OR ((" + p + "consolidation_state IN ('consolidated','archived')"
-        "                                     OR (:scope_include_volatile = 1 AND " + p + "consolidation_state = 'volatile'))"
-        "                                    AND " + p + "review_status NOT IN ('rejected','pending_review')))"
-        "   AND (:scope_exclude_tom = 0 OR " + p + "provenance <> 'tom_inferred')"
-        "   AND (:scope_exclude_stmt_obj = 0 OR " + p + "object_kind <> 'statement')"
-        "   AND (:scope_viewer = '' OR " + p + "perceived_by_json IS NULL OR " + p + "perceived_by_json = ''"
-        "        OR (json_valid(" + p + "perceived_by_json) AND json_type(" + p + "perceived_by_json) = 'array'"
-        "            AND (json_array_length(" + p + "perceived_by_json) = 0"
-        "                 OR (EXISTS (SELECT 1 FROM json_each(" + p + "perceived_by_json) AS _pb"
+        "   AND (:scope_holder = '' OR " + prefix + "holder_id = :scope_holder)"
+        "   AND (:scope_persp = '' OR " + prefix + "holder_perspective = :scope_persp)"
+        "   AND (:scope_visible_only = 0 OR ((" + prefix + "consolidation_state IN ('consolidated','archived')"
+        "                                     OR (:scope_include_volatile = 1 AND " + prefix + "consolidation_state = 'volatile'))"
+        "                                    AND " + prefix + "review_status NOT IN ('rejected','pending_review')))"
+        "   AND (:scope_exclude_tom = 0 OR " + prefix + "provenance <> 'tom_inferred')"
+        "   AND (:scope_exclude_stmt_obj = 0 OR " + prefix + "object_kind <> 'statement')"
+        "   AND (:scope_viewer = '' OR " + prefix + "perceived_by_json IS NULL OR " + prefix + "perceived_by_json = ''"
+        "        OR (json_valid(" + prefix + "perceived_by_json) AND json_type(" + prefix + "perceived_by_json) = 'array'"
+        "            AND (json_array_length(" + prefix + "perceived_by_json) = 0"
+        "                 OR (EXISTS (SELECT 1 FROM json_each(" + prefix + "perceived_by_json) AS _pb"
         "                             WHERE _pb.value = :scope_viewer)"
-        "                     AND EXISTS (SELECT 1 FROM json_each(" + p + "perceived_by_json) AS _pb_owner"
-        "                                 WHERE _pb_owner.value = " + p + "holder_id)))))"
+        "                     AND EXISTS (SELECT 1 FROM json_each(" + prefix + "perceived_by_json) AS _pb_owner"
+        "                                 WHERE _pb_owner.value = " + prefix + "holder_id)))))"
         "   AND (:scope_as_of = '' OR ("
         "        starling_ts_key(:scope_as_of) IS NOT NULL"
-        "        AND (" + p + "observed_at IS NULL OR " + p + "observed_at = ''"
-        "             OR (starling_ts_key(" + p + "observed_at) IS NOT NULL"
-        "                 AND starling_ts_key(" + p + "observed_at) <= starling_ts_key(:scope_as_of)))"
-        "        AND (" + p + "valid_from IS NULL OR " + p + "valid_from = ''"
-        "             OR (starling_ts_key(" + p + "valid_from) IS NOT NULL"
-        "                 AND starling_ts_key(" + p + "valid_from) <= starling_ts_key(:scope_as_of)))"
-        "        AND (" + p + "valid_to IS NULL OR " + p + "valid_to = ''"
-        "             OR (starling_ts_key(" + p + "valid_to) IS NOT NULL"
-        "                 AND starling_ts_key(" + p + "valid_to) > starling_ts_key(:scope_as_of)))))";
+        "        AND (" + prefix + "observed_at IS NULL OR " + prefix + "observed_at = ''"
+        "             OR (starling_ts_key(" + prefix + "observed_at) IS NOT NULL"
+        "                 AND starling_ts_key(" + prefix + "observed_at) <= starling_ts_key(:scope_as_of)))"
+        "        AND (" + prefix + "valid_from IS NULL OR " + prefix + "valid_from = ''"
+        "             OR (starling_ts_key(" + prefix + "valid_from) IS NOT NULL"
+        "                 AND starling_ts_key(" + prefix + "valid_from) <= starling_ts_key(:scope_as_of)))"
+        "        AND (" + prefix + "valid_to IS NULL OR " + prefix + "valid_to = ''"
+        "             OR (starling_ts_key(" + prefix + "valid_to) IS NOT NULL"
+        "                 AND starling_ts_key(" + prefix + "valid_to) > starling_ts_key(:scope_as_of)))))";
 }
 
 void bind_search_scope_where(sqlite3_stmt* stmt, const SearchScope& scope) {
     auto bind_named_sv = [&](const char* name, std::string_view val) {
         const int idx = sqlite3_bind_parameter_index(stmt, name);
-        if (idx > 0) bind_sv(stmt, idx, val);
+        if (idx > 0) {
+            bind_sv(stmt, idx, val);
+        }
     };
     auto bind_named_int = [&](const char* name, int val) {
         const int idx = sqlite3_bind_parameter_index(stmt, name);
-        if (idx > 0) sqlite3_bind_int(stmt, idx, val);
+        if (idx > 0) {
+            sqlite3_bind_int(stmt, idx, val);
+        }
     };
     const std::string holder = scope.holder_id.value_or("");
     const std::string persp = scope.holder_perspective.value_or("");
@@ -111,7 +115,9 @@ std::vector<ScoredId> SqliteBlobVectorIndex::search_topk(
     int k,
     const SearchScope& scope)
 {
-    if (k <= 0) return {};
+    if (k <= 0) {
+        return {};
+    }
 
     const std::string sql =
         "SELECT v.stmt_id, v.index_vector"
@@ -121,8 +127,9 @@ std::vector<ScoredId> SqliteBlobVectorIndex::search_topk(
         search_scope_sql_where("s");
 
     sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(conn.raw(), sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
+    if (sqlite3_prepare_v2(conn.raw(), sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
         throw make_sqlite_error(conn.raw(), "SqliteBlobVectorIndex::search_topk prepare");
+    }
     StmtHandle h(raw);
 
     const int tenant_idx = sqlite3_bind_parameter_index(h.get(), ":scope_tenant");
