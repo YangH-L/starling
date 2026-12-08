@@ -10,6 +10,7 @@
 //
 // 一致性:Vector 是可重建派生投影,从 vector.embedded 事件异步物化(embedding_worker
 // 已是异步 SAVEPOINT 路径);zvec collection 持久化在 store_path(独立于 SQLite ACID 锚)。
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -47,25 +48,23 @@ public:
     // Test hook for exercising cap fallback without seeding 65,536 vectors.
     void set_max_fetch_k_for_test(int cap) { max_fetch_k_ = cap; }
 
-    // Internal hooks invoked by SQLite commit/rollback callbacks for outer transactions.
-    void on_outer_tx_commit(sqlite3* db) noexcept;
-    void on_outer_tx_rollback(sqlite3* db) noexcept;
-
 private:
-    struct OuterTxUndoEntry {
-        std::string tenant_id;
-        std::string stmt_id;
-        std::string encoded_pk;
-        std::optional<std::vector<float>> prev_scoped_vec;
-        bool deleted_bare = false;
-        std::optional<std::vector<float>> prev_bare_vec;
+    struct PendingSyncEntry {
+        sqlite3* origin_db = nullptr;
+        std::uint64_t generation = 0;
     };
 
+    void load_pending_sync_locked();
+    void persist_pending_sync_locked() const;
+    void reconcile_pending_outer_tx(persistence::Connection& conn, std::string_view tenant_id);
+
+    std::string store_path_;
     std::mutex write_mu_;
     std::mutex state_mu_;
+    std::uint64_t sync_generation_ = 0;
     std::unordered_map<std::string, std::optional<std::vector<float>>> quarantined_pks_;
-    std::unordered_map<std::string, std::unordered_set<std::string>> outer_tx_touched_;
-    std::unordered_map<sqlite3*, std::vector<OuterTxUndoEntry>> outer_tx_undos_;
+    std::unordered_map<std::string, std::unordered_map<std::string, PendingSyncEntry>>
+        pending_outer_tx_;
     std::shared_ptr<zvec::Collection> coll_;
     int dim_;
     int max_fetch_k_ = 65536;

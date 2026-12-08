@@ -71,18 +71,30 @@ TEST(ZvecPrimaryKey, LegacyV1AndBareIdsDecodeCleanly) {
               "2:ablooks-prefixed");
 }
 
-TEST(ZvecPrimaryKey, MalformedVersionedKeysFailClosed) {
+TEST(ZvecPrimaryKey, MalformedVersionedKeysFailClosedAndLiteralBarePrefixesSurvive) {
+    // Colon-prefixed starling:v1: cannot be a native zvec bare PK, so malformed keys fail closed.
     EXPECT_FALSE(decode_zvec_statement_id("starling:v1:x:1:ab", "a").has_value());
     EXPECT_FALSE(decode_zvec_statement_id("starling:v1:1:x:ab", "a").has_value());
     EXPECT_FALSE(decode_zvec_statement_id("starling:v1:2:1:ab", "ab").has_value());
     EXPECT_FALSE(decode_zvec_statement_id("starling:v1:1:2:ab", "a").has_value());
     EXPECT_FALSE(decode_zvec_statement_id("starling:v1:1:1:a", "a").has_value());
-    EXPECT_FALSE(decode_zvec_statement_id("sv2_x_1_ab", "a").has_value());
-    EXPECT_FALSE(decode_zvec_statement_id("sv2_1_x_ab", "a").has_value());
-    EXPECT_FALSE(decode_zvec_statement_id("sv2_2_1_ab", "ab").has_value());
-    EXPECT_FALSE(decode_zvec_statement_id("sv2_1_2_ab", "a").has_value());
-    EXPECT_FALSE(decode_zvec_statement_id("sv2_1_1_a", "a").has_value());
-    EXPECT_FALSE(decode_zvec_statement_id("sh2_invalid", "a", "s").has_value());
+
+    // Structurally valid sv2_/sh2_ keys still enforce strict tenant / hash verification.
+    EXPECT_TRUE(is_encoded_zvec_pk("sv2_7_2_defaults1"));
+    EXPECT_FALSE(decode_zvec_statement_id("sv2_7_2_defaults1", "other").has_value());
+    const std::string fake_hash = "sh2_" + std::string(60, '0');
+    EXPECT_TRUE(is_encoded_zvec_pk(fake_hash));
+    EXPECT_FALSE(decode_zvec_statement_id(fake_hash, "a", "s").has_value());
+    EXPECT_FALSE(decode_zvec_statement_id(fake_hash, "a").has_value());
+
+    // Pre-existing bare legacy IDs that happen to start with sv2_ or sh2_ must remain
+    // retrievable as literal bare IDs rather than disappearing behind prefix matching.
+    EXPECT_FALSE(is_encoded_zvec_pk("sv2_legacy"));
+    EXPECT_FALSE(is_encoded_zvec_pk("sh2_legacy"));
+    EXPECT_EQ(*decode_zvec_statement_id("sv2_legacy", "default"), "sv2_legacy");
+    EXPECT_EQ(*decode_zvec_statement_id("sh2_legacy", "default"), "sh2_legacy");
+    EXPECT_EQ(*decode_zvec_statement_id("sv2_x_1_ab", "a"), "sv2_x_1_ab");
+    EXPECT_EQ(*decode_zvec_statement_id("sh2_invalid", "a", "s"), "sh2_invalid");
 }
 
 }  // namespace starling::vector::detail

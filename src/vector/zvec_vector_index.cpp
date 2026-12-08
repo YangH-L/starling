@@ -18,10 +18,14 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -36,12 +40,44 @@ namespace {
 
 constexpr const char* kVecField = "dense";
 constexpr const char* kStmtIdField = "stmt_id";
+constexpr const char* kPendingSyncFile = ".starling_pending_sync";
 // KNN over-fetch 倍数:zvec 多取候选,SQL scope 精过滤后取 k(候选被 holder/state
 // 精过滤掉时仍尽量凑足 k)。
 constexpr int kOverFetch = 4;
 // Pinned zvec v0.5.0 enforces a hard upper bound of 100,000 on SearchQuery::topk_.
 constexpr int kZvecMaxTopK = 100000;
 constexpr double kDriftTolerance = 1e-4;
+
+std::string hex_encode(std::string_view bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2U);
+    for (const char ch : bytes) {
+        const auto b = static_cast<unsigned char>(ch);
+        out.push_back(kHex[(b >> 4U) & 0x0FU]);
+        out.push_back(kHex[b & 0x0FU]);
+    }
+    return out;
+}
+
+std::optional<std::string> hex_decode(std::string_view hex) {
+    if ((hex.size() % 2U) != 0U) return std::nullopt;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    std::string out;
+    out.reserve(hex.size() / 2U);
+    for (std::size_t i = 0; i < hex.size(); i += 2U) {
+        const int hi = nibble(hex[i]);
+        const int lo = nibble(hex[i + 1U]);
+        if (hi < 0 || lo < 0) return std::nullopt;
+        out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return out;
+}
 
 zvec::CollectionSchema make_schema(int dim) {
     zvec::CollectionSchema schema("starling_vectors");
@@ -153,6 +189,38 @@ std::unordered_map<std::string, double> fetch_zvec_vectors_scores(
     return scores;
 }
 
+std::optional<std::vector<float>> fetch_single_sqlite_mirror_vec(
+        sqlite3* db,
+        std::string_view tenant_id,
+        std::string_view stmt_id,
+        bool has_deleted_col,
+        int expected_dim,
+        const char* err_ctx) {
+    const char* prior_sql = has_deleted_col
+        ? "SELECT vector_blob FROM zvec_vectors "
+          "WHERE tenant_id=?1 AND stmt_id=?2 AND COALESCE(deleted, 0)=0 LIMIT 1"
+        : "SELECT vector_blob FROM zvec_vectors "
+          "WHERE tenant_id=?1 AND stmt_id=?2 LIMIT 1";
+    sqlite3_stmt* prow = nullptr;
+    if (sqlite3_prepare_v2(db, prior_sql, -1, &prow, nullptr) != SQLITE_OK)
+        throw make_sqlite_error(db, err_ctx);
+    StmtHandle ph(prow);
+    bind_sv(ph.get(), 1, tenant_id);
+    bind_sv(ph.get(), 2, stmt_id);
+    if (sqlite3_step(ph.get()) == SQLITE_ROW) {
+        const void* bp = sqlite3_column_blob(ph.get(), 0);
+        const int bb = sqlite3_column_bytes(ph.get(), 0);
+        if (bp != nullptr && bb > 0) {
+            std::string blob(static_cast<const char*>(bp), static_cast<std::size_t>(bb));
+            std::vector<float> old_vec = from_blob(blob);
+            if (static_cast<int>(old_vec.size()) == expected_dim) {
+                return old_vec;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 bool has_any_live_zvec_vectors(sqlite3* db, std::string_view tenant_id, bool has_deleted_col) {
     const char* sql = has_deleted_col
         ? "SELECT 1 FROM zvec_vectors WHERE tenant_id = ?1 AND COALESCE(deleted, 0) = 0 LIMIT 1"
@@ -180,165 +248,251 @@ zvec::Doc make_zvec_doc(std::string pk_val,
     return doc;
 }
 
-class TxHookRegistry {
-public:
-    static TxHookRegistry& instance() {
-        static TxHookRegistry* reg = new TxHookRegistry();
-        return *reg;
-    }
-
-    void attach(sqlite3* db, ZvecVectorIndex* idx) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = entries_.find(db);
-        if (it == entries_.end()) {
-            std::vector<ZvecVectorIndex*> listeners{idx};
-            (void)sqlite3_commit_hook(db, &commit_trampoline, db);
-            (void)sqlite3_rollback_hook(db, &rollback_trampoline, db);
-            entries_.emplace(db, std::move(listeners));
-            return;
-        }
-        auto& vec = it->second;
-        if (std::find(vec.begin(), vec.end(), idx) == vec.end()) {
-            vec.push_back(idx);
-        }
-    }
-
-    void detach_index(ZvecVectorIndex* idx, const std::vector<sqlite3*>& dbs) {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (sqlite3* db : dbs) {
-            auto it = entries_.find(db);
-            if (it == entries_.end()) continue;
-            auto& vec = it->second;
-            vec.erase(std::remove(vec.begin(), vec.end(), idx), vec.end());
-            if (vec.empty()) {
-                (void)sqlite3_commit_hook(db, nullptr, nullptr);
-                (void)sqlite3_rollback_hook(db, nullptr, nullptr);
-                entries_.erase(it);
-            }
-        }
-    }
-
-private:
-    static int commit_trampoline(void* arg) {
-        sqlite3* db = static_cast<sqlite3*>(arg);
-        auto& self = instance();
-        std::lock_guard<std::mutex> lk(self.mu_);
-        auto it = self.entries_.find(db);
-        if (it == self.entries_.end()) return 0;
-        std::vector<ZvecVectorIndex*> listeners = std::move(it->second);
-        self.entries_.erase(it);
-        (void)sqlite3_commit_hook(db, nullptr, nullptr);
-        (void)sqlite3_rollback_hook(db, nullptr, nullptr);
-        for (ZvecVectorIndex* idx : listeners) {
-            idx->on_outer_tx_commit(db);
-        }
-        return 0;
-    }
-
-    static void rollback_trampoline(void* arg) {
-        sqlite3* db = static_cast<sqlite3*>(arg);
-        auto& self = instance();
-        std::lock_guard<std::mutex> lk(self.mu_);
-        auto it = self.entries_.find(db);
-        if (it == self.entries_.end()) return;
-        std::vector<ZvecVectorIndex*> listeners = std::move(it->second);
-        self.entries_.erase(it);
-        (void)sqlite3_commit_hook(db, nullptr, nullptr);
-        (void)sqlite3_rollback_hook(db, nullptr, nullptr);
-        for (ZvecVectorIndex* idx : listeners) {
-            idx->on_outer_tx_rollback(db);
-        }
-    }
-
-    std::mutex mu_;
-    std::unordered_map<sqlite3*, std::vector<ZvecVectorIndex*>> entries_;
-};
-
 }  // namespace
 
 ZvecVectorIndex::ZvecVectorIndex(const std::string& store_path, int dimension)
-    : dim_(dimension) {
+    : store_path_(store_path), dim_(dimension) {
     auto schema = make_schema(dimension);
     auto created =
         zvec::Collection::CreateAndOpen(store_path, schema, zvec::CollectionOptions{});
     if (created.has_value()) {
         coll_ = std::move(created).value();
         has_stmt_id_field_ = true;
+    } else {
+        // 已存在 → Open(重启复用)。
+        auto opened = zvec::Collection::Open(store_path, zvec::CollectionOptions{});
+        if (!opened.has_value())
+            throw std::runtime_error("ZvecVectorIndex: open '" + store_path +
+                                     "' failed: " + opened.error().message());
+        coll_ = std::move(opened).value();
+        const auto schema_res = coll_->Schema();
+        has_stmt_id_field_ =
+            schema_res.has_value() && schema_res.value().has_field(kStmtIdField);
+    }
+    std::lock_guard<std::mutex> state_lock(state_mu_);
+    load_pending_sync_locked();
+}
+
+ZvecVectorIndex::~ZvecVectorIndex() = default;
+
+void ZvecVectorIndex::load_pending_sync_locked() {
+    if (store_path_.empty()) return;
+    try {
+        const std::filesystem::path file_path =
+            std::filesystem::path(store_path_) / kPendingSyncFile;
+        if (!std::filesystem::exists(file_path)) return;
+        std::ifstream in(file_path);
+        if (!in.is_open()) return;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty()) continue;
+            std::istringstream iss(line);
+            std::string tag;
+            if (!(iss >> tag)) continue;
+            if (tag == "Q") {
+                std::string pk_hex;
+                int has_vec = 0;
+                if (!(iss >> pk_hex >> has_vec)) continue;
+                auto pk = hex_decode(pk_hex);
+                if (!pk.has_value() || pk->empty()) continue;
+                if (has_vec == 1) {
+                    std::string blob_hex;
+                    if (!(iss >> blob_hex)) continue;
+                    auto blob = hex_decode(blob_hex);
+                    if (!blob.has_value()) continue;
+                    std::vector<float> vec = from_blob(*blob);
+                    if (static_cast<int>(vec.size()) != dim_) continue;
+                    quarantined_pks_[std::move(*pk)] = std::move(vec);
+                } else {
+                    quarantined_pks_[std::move(*pk)] = std::nullopt;
+                }
+            } else if (tag == "O") {
+                std::string tenant_hex;
+                std::string sid_hex;
+                if (!(iss >> tenant_hex >> sid_hex)) continue;
+                auto tenant = hex_decode(tenant_hex);
+                auto sid = hex_decode(sid_hex);
+                if (!tenant.has_value() || !sid.has_value() || sid->empty()) continue;
+                pending_outer_tx_[*tenant][*sid] = PendingSyncEntry{nullptr, ++sync_generation_};
+            }
+        }
+    } catch (...) {
+    }
+}
+
+void ZvecVectorIndex::persist_pending_sync_locked() const {
+    if (store_path_.empty()) return;
+    try {
+        const std::filesystem::path dir_path(store_path_);
+        const std::filesystem::path file_path = dir_path / kPendingSyncFile;
+        if (quarantined_pks_.empty() && pending_outer_tx_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(file_path, ec);
+            return;
+        }
+        std::error_code dir_ec;
+        if (!std::filesystem::exists(dir_path, dir_ec)) {
+            return;
+        }
+        const std::filesystem::path tmp_path =
+            dir_path / (std::string(kPendingSyncFile) + ".tmp." + std::to_string(::getpid()));
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) return;
+            for (const auto& [pk, prior] : quarantined_pks_) {
+                out << "Q " << hex_encode(pk) << ' ';
+                if (prior.has_value()) {
+                    out << "1 " << hex_encode(to_blob(*prior)) << '\n';
+                } else {
+                    out << "0\n";
+                }
+            }
+            for (const auto& [tenant, entries] : pending_outer_tx_) {
+                for (const auto& [sid, entry] : entries) {
+                    (void)entry;
+                    out << "O " << hex_encode(tenant) << ' ' << hex_encode(sid) << '\n';
+                }
+            }
+            out.flush();
+            if (!out.good()) {
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
+                return;
+            }
+        }
+        std::error_code ren_ec;
+        std::filesystem::rename(tmp_path, file_path, ren_ec);
+        if (ren_ec) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+        }
+    } catch (...) {
+    }
+}
+
+void ZvecVectorIndex::reconcile_pending_outer_tx(persistence::Connection& conn,
+                                                 std::string_view tenant_id) {
+    if (sqlite3_get_autocommit(conn.raw()) == 0) {
         return;
     }
-    // 已存在 → Open(重启复用)。
-    auto opened = zvec::Collection::Open(store_path, zvec::CollectionOptions{});
-    if (!opened.has_value())
-        throw std::runtime_error("ZvecVectorIndex: open '" + store_path +
-                                 "' failed: " + opened.error().message());
-    coll_ = std::move(opened).value();
-    const auto schema_res = coll_->Schema();
-    has_stmt_id_field_ =
-        schema_res.has_value() && schema_res.value().has_field(kStmtIdField);
-}
-
-ZvecVectorIndex::~ZvecVectorIndex() {
-    std::vector<sqlite3*> dbs;
+    std::vector<std::pair<std::string, std::uint64_t>> candidates;
     {
         std::lock_guard<std::mutex> state_lock(state_mu_);
-        dbs.reserve(outer_tx_undos_.size());
-        for (const auto& [db, entries] : outer_tx_undos_) {
-            (void)entries;
-            dbs.push_back(db);
+        const auto tit = pending_outer_tx_.find(std::string(tenant_id));
+        if (tit == pending_outer_tx_.end() || tit->second.empty()) {
+            return;
+        }
+        candidates.reserve(tit->second.size());
+        for (const auto& [sid, entry] : tit->second) {
+            if (entry.origin_db == nullptr || entry.origin_db == conn.raw()) {
+                candidates.emplace_back(sid, entry.generation);
+            }
         }
     }
-    if (!dbs.empty()) {
-        TxHookRegistry::instance().detach_index(this, dbs);
-    }
-}
+    if (candidates.empty()) return;
 
-void ZvecVectorIndex::on_outer_tx_commit(sqlite3* db) noexcept {
-    try {
-        std::lock_guard<std::mutex> state_lock(state_mu_);
-        outer_tx_undos_.erase(db);
-    } catch (...) {
-    }
-}
+    const bool has_zvec_table = persistence::detail::table_exists(conn.raw(), "zvec_vectors");
+    if (!has_zvec_table) return;
+    const bool has_deleted_col =
+        persistence::detail::column_exists(conn.raw(), "zvec_vectors", "deleted");
 
-void ZvecVectorIndex::on_outer_tx_rollback(sqlite3* db) noexcept {
-    try {
-        std::lock_guard<std::mutex> write_lock(write_mu_);
-        std::vector<OuterTxUndoEntry> undos;
+    // Read committed SQLite state BEFORE acquiring write_mu_ to maintain strict lock hierarchy.
+    std::unordered_map<std::string, std::vector<float>> live_vecs;
+    for (const auto& [sid, gen] : candidates) {
+        (void)gen;
+        if (auto vec = fetch_single_sqlite_mirror_vec(
+                conn.raw(), tenant_id, sid, has_deleted_col, dim_,
+                "ZvecVectorIndex::reconcile_pending_outer_tx select")) {
+            live_vecs.emplace(sid, std::move(*vec));
+        }
+    }
+
+    std::lock_guard<std::mutex> write_lock(write_mu_);
+    bool mutated_state = false;
+    for (const auto& [sid, gen] : candidates) {
         {
             std::lock_guard<std::mutex> state_lock(state_mu_);
-            auto it = outer_tx_undos_.find(db);
-            if (it == outer_tx_undos_.end()) return;
-            undos = std::move(it->second);
-            outer_tx_undos_.erase(it);
+            const auto tit = pending_outer_tx_.find(std::string(tenant_id));
+            if (tit == pending_outer_tx_.end()) continue;
+            const auto sit = tit->second.find(sid);
+            if (sit == tit->second.end() || sit->second.generation != gen) continue;
         }
-        for (auto it = undos.rbegin(); it != undos.rend(); ++it) {
-            const auto& u = *it;
-            bool restored_scoped = false;
-            if (u.prev_scoped_vec.has_value()) {
-                std::vector<zvec::Doc> docs{make_zvec_doc(
-                    u.encoded_pk, u.tenant_id, u.stmt_id, *u.prev_scoped_vec, has_stmt_id_field_)};
-                auto res = coll_->Upsert(docs);
-                restored_scoped =
-                    res.has_value() && !res.value().empty() && res.value()[0].ok();
-            } else {
-                auto del = coll_->Delete(std::vector<std::string>{u.encoded_pk});
-                restored_scoped = del.has_value() && !del.value().empty() &&
-                                  (del.value()[0].ok() ||
-                                   del.value()[0].code() == zvec::StatusCode::NOT_FOUND);
+        const std::string encoded_pk = detail::encode_zvec_primary_key(tenant_id, sid);
+        const bool can_have_bare =
+            (std::string_view(encoded_pk) != sid) &&
+            detail::is_valid_zvec_pk(sid) &&
+            !detail::is_encoded_zvec_pk(sid);
+
+        bool synced = false;
+        if (const auto lit = live_vecs.find(sid); lit != live_vecs.end()) {
+            std::vector<zvec::Doc> docs{make_zvec_doc(
+                encoded_pk, tenant_id, sid, lit->second, has_stmt_id_field_)};
+            auto r = coll_->Upsert(docs);
+            synced = r.has_value() && !r.value().empty() && r.value()[0].ok();
+            if (synced && can_have_bare) {
+                auto fetch = coll_->Fetch(std::vector<std::string>{sid}, std::nullopt, false);
+                if (fetch.has_value()) {
+                    const auto it = fetch.value().find(sid);
+                    if (it != fetch.value().end() && it->second != nullptr) {
+                        const auto bt = it->second->get<std::string>("tenant_id");
+                        const auto bsid = it->second->get<std::string>(kStmtIdField);
+                        const bool owned_by_other =
+                            (bt.has_value() && *bt != tenant_id) ||
+                            (bsid.has_value() && !bsid->empty() && *bsid != sid);
+                        if (!owned_by_other) {
+                            (void)coll_->Delete(std::vector<std::string>{sid});
+                        }
+                    }
+                }
             }
-            if (u.deleted_bare && u.prev_bare_vec.has_value()) {
-                std::vector<zvec::Doc> bdocs{make_zvec_doc(
-                    u.stmt_id, u.tenant_id, u.stmt_id, *u.prev_bare_vec, has_stmt_id_field_)};
-                (void)coll_->Upsert(bdocs);
+        } else {
+            std::vector<std::string> del_pks{encoded_pk};
+            if (can_have_bare) {
+                auto fetch = coll_->Fetch(std::vector<std::string>{sid}, std::nullopt, false);
+                if (fetch.has_value()) {
+                    const auto it = fetch.value().find(sid);
+                    if (it != fetch.value().end() && it->second != nullptr) {
+                        const auto bt = it->second->get<std::string>("tenant_id");
+                        const auto bsid = it->second->get<std::string>(kStmtIdField);
+                        const bool owned_by_other =
+                            (bt.has_value() && *bt != tenant_id) ||
+                            (bsid.has_value() && !bsid->empty() && *bsid != sid);
+                        if (!owned_by_other) {
+                            del_pks.push_back(sid);
+                        }
+                    }
+                }
             }
+            auto del = coll_->Delete(del_pks);
+            if (del.has_value() && del.value().size() == del_pks.size()) {
+                synced = true;
+                for (const auto& st : del.value()) {
+                    if (!st.ok() && st.code() != zvec::StatusCode::NOT_FOUND) {
+                        synced = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (synced) {
             std::lock_guard<std::mutex> state_lock(state_mu_);
-            if (restored_scoped) {
-                quarantined_pks_.erase(u.encoded_pk);
-            } else {
-                quarantined_pks_[u.encoded_pk] = u.prev_scoped_vec;
+            quarantined_pks_.erase(encoded_pk);
+            if (auto tit = pending_outer_tx_.find(std::string(tenant_id));
+                tit != pending_outer_tx_.end()) {
+                if (auto sit = tit->second.find(sid);
+                    sit != tit->second.end() && sit->second.generation == gen) {
+                    tit->second.erase(sit);
+                    if (tit->second.empty()) {
+                        pending_outer_tx_.erase(tit);
+                    }
+                }
             }
+            mutated_state = true;
         }
-    } catch (...) {
+    }
+    if (mutated_state) {
+        std::lock_guard<std::mutex> state_lock(state_mu_);
+        persist_pending_sync_locked();
     }
 }
 
@@ -355,7 +509,9 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
     const bool in_outer_tx = has_zvec_table && (sqlite3_get_autocommit(conn.raw()) == 0);
     const std::string encoded_pk = detail::encode_zvec_primary_key(tenant_id, stmt_id);
     const bool has_legacy_alias =
-        (std::string_view(encoded_pk) != stmt_id) && detail::is_valid_zvec_pk(stmt_id);
+        (std::string_view(encoded_pk) != stmt_id) &&
+        detail::is_valid_zvec_pk(stmt_id) &&
+        !detail::is_encoded_zvec_pk(stmt_id);
 
     // Uniform lock order everywhere: SQLite write lock FIRST, write_mu_ SECOND
     // (prevents AB-BA deadlock when callers invoke insert/remove inside an outer tx).
@@ -363,14 +519,46 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
     if (has_zvec_table) {
         tx_guard.emplace(conn);
     }
-    {
     std::lock_guard<std::mutex> write_lock(write_mu_);
+
+    // Inside an outer SQLite transaction (which may ROLLBACK or ROLLBACK TO SAVEPOINT),
+    // write ONLY to ACID SQLite zvec_vectors and defer external zvec sync until commit.
+    // This never touches SQLite commit/rollback hooks and stays durable across restarts.
+    if (in_outer_tx) {
+        const char* sql = has_deleted_col
+            ? "INSERT INTO zvec_vectors(tenant_id, stmt_id, vector_blob, deleted) "
+              "VALUES(?1, ?2, ?3, 0) "
+              "ON CONFLICT(tenant_id, stmt_id) DO UPDATE SET "
+              "vector_blob=excluded.vector_blob, deleted=0"
+            : "INSERT INTO zvec_vectors(tenant_id, stmt_id, vector_blob) "
+              "VALUES(?1, ?2, ?3) "
+              "ON CONFLICT(tenant_id, stmt_id) DO UPDATE SET "
+              "vector_blob=excluded.vector_blob";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::insert zvec_vectors prepare");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        bind_sv(h.get(), 2, stmt_id);
+        const std::string blob = to_blob(vec);
+        sqlite3_bind_blob(h.get(), 3, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(h.get()) != SQLITE_DONE)
+            throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::insert zvec_vectors step");
+        tx_guard->commit();
+        {
+            std::lock_guard<std::mutex> state_lock(state_mu_);
+            pending_outer_tx_[std::string(tenant_id)][std::string(stmt_id)] =
+                PendingSyncEntry{conn.raw(), ++sync_generation_};
+            persist_pending_sync_locked();
+        }
+        return;
+    }
 
     // Inspect prior state BEFORE mutating SQLite or zvec so failed legacy-alias
     // cleanup or SQLite commit can restore or quarantine encoded_pk accurately.
     std::optional<std::vector<float>> prev_scoped_vec;
     std::optional<std::vector<float>> prev_bare_vec;
-    bool bare_belongs_to_other_tenant = false;
+    bool bare_belongs_to_other_doc = false;
     bool bare_may_exist = false;
     bool has_quarantined_prior = false;
     {
@@ -401,8 +589,10 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
                 if (const auto it = docs_map.find(std::string(stmt_id));
                     it != docs_map.end() && it->second != nullptr) {
                     const auto bare_tenant = it->second->get<std::string>("tenant_id");
-                    if (bare_tenant.has_value() && *bare_tenant != tenant_id) {
-                        bare_belongs_to_other_tenant = true;
+                    const auto bare_sid = it->second->get<std::string>(kStmtIdField);
+                    if ((bare_tenant.has_value() && *bare_tenant != tenant_id) ||
+                        (bare_sid.has_value() && !bare_sid->empty() && *bare_sid != stmt_id)) {
+                        bare_belongs_to_other_doc = true;
                     } else {
                         bare_may_exist = true;
                         const auto v = it->second->get<std::vector<float>>(kVecField);
@@ -417,28 +607,9 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
         } else if (fetch.error().code() == zvec::StatusCode::NOT_SUPPORTED) {
             bare_may_exist = has_legacy_alias;
             if (!has_quarantined_prior && has_zvec_table) {
-                const char* prior_sql = has_deleted_col
-                    ? "SELECT vector_blob FROM zvec_vectors "
-                      "WHERE tenant_id=?1 AND stmt_id=?2 AND COALESCE(deleted, 0)=0 LIMIT 1"
-                    : "SELECT vector_blob FROM zvec_vectors "
-                      "WHERE tenant_id=?1 AND stmt_id=?2 LIMIT 1";
-                sqlite3_stmt* prow = nullptr;
-                if (sqlite3_prepare_v2(conn.raw(), prior_sql, -1, &prow, nullptr) != SQLITE_OK)
-                    throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::insert prior select prepare");
-                StmtHandle ph(prow);
-                bind_sv(ph.get(), 1, tenant_id);
-                bind_sv(ph.get(), 2, stmt_id);
-                if (sqlite3_step(ph.get()) == SQLITE_ROW) {
-                    const void* bp = sqlite3_column_blob(ph.get(), 0);
-                    const int bb = sqlite3_column_bytes(ph.get(), 0);
-                    if (bp != nullptr && bb > 0) {
-                        std::string blob(static_cast<const char*>(bp), static_cast<std::size_t>(bb));
-                        const std::vector<float> old_vec = from_blob(blob);
-                        if (static_cast<int>(old_vec.size()) == dim_) {
-                            prev_scoped_vec = old_vec;
-                        }
-                    }
-                }
+                prev_scoped_vec = fetch_single_sqlite_mirror_vec(
+                    conn.raw(), tenant_id, stmt_id, has_deleted_col, dim_,
+                    "ZvecVectorIndex::insert prior select prepare");
             }
         } else {
             throw std::runtime_error("ZvecVectorIndex::insert fetch prior: " +
@@ -550,24 +721,27 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
         if (restored) {
             if (!has_quarantined_prior) {
                 std::lock_guard<std::mutex> state_lock(state_mu_);
-                quarantined_pks_.erase(encoded_pk);
+                if (quarantined_pks_.erase(encoded_pk) > 0U) {
+                    persist_pending_sync_locked();
+                }
             }
             return std::nullopt;
         }
         {
             std::lock_guard<std::mutex> state_lock(state_mu_);
             quarantined_pks_[encoded_pk] = target_prior;
+            persist_pending_sync_locked();
         }
         return rollback_detail;
     };
 
     // Always Upsert encoded_pk FIRST and Delete bare legacy alias SECOND:
     // if Upsert fails, bare_pk is untouched; if Delete fails, restore encoded_pk
-    // to its prior state or quarantine it so stale writes never leak into queries.
+    // to its prior state or durably quarantine it so stale writes never leak.
     upsert_scoped();
 
     bool deleted_bare_alias = false;
-    if (has_legacy_alias && bare_may_exist && !bare_belongs_to_other_tenant) {
+    if (has_legacy_alias && bare_may_exist && !bare_belongs_to_other_doc) {
         if (const auto cleanup_err = delete_legacy_alias(); cleanup_err.has_value()) {
             const auto rb_err = restore_or_quarantine_encoded(
                 /*allow_bare_fallback=*/true, prev_scoped_vec);
@@ -587,51 +761,41 @@ void ZvecVectorIndex::insert(persistence::Connection& conn,
             tx_guard->commit();
         } catch (...) {
             bool restored_bare = false;
-            if (deleted_bare_alias && prev_bare_vec.has_value() && !prev_scoped_vec.has_value()) {
-                std::vector<zvec::Doc> bdocs{make_doc(std::string(stmt_id), *prev_bare_vec)};
+            if (deleted_bare_alias && prev_bare_vec.has_value()) {
+                // Restore bare alias unconditionally (whether or not a scoped prior also existed).
+                zvec::Doc bdoc;
+                bdoc.set_pk(std::string(stmt_id));
+                bdoc.set<std::string>("tenant_id", std::string(tenant_id));
+                bdoc.set<std::vector<float>>(kVecField, *prev_bare_vec);
+                std::vector<zvec::Doc> bdocs{std::move(bdoc)};
                 auto br = coll_->Upsert(bdocs);
                 restored_bare = br.has_value() && !br.value().empty() && br.value()[0].ok();
-                if (restored_bare) {
-                    (void)restore_or_quarantine_encoded(/*allow_bare_fallback=*/false, std::nullopt);
-                }
             }
-            if (!restored_bare) {
-                const auto fallback_target =
-                    (deleted_bare_alias && prev_bare_vec.has_value() && !prev_scoped_vec.has_value())
-                        ? prev_bare_vec
-                        : prev_scoped_vec;
-                (void)restore_or_quarantine_encoded(/*allow_bare_fallback=*/false, fallback_target);
-            }
+            const auto fallback_target =
+                (!restored_bare && deleted_bare_alias &&
+                 prev_bare_vec.has_value() && !prev_scoped_vec.has_value())
+                    ? prev_bare_vec
+                    : prev_scoped_vec;
+            (void)restore_or_quarantine_encoded(/*allow_bare_fallback=*/false, fallback_target);
             throw;
         }
     }
 
     {
         std::lock_guard<std::mutex> state_lock(state_mu_);
-        quarantined_pks_.erase(encoded_pk);
-        if (in_outer_tx) {
-            outer_tx_touched_[std::string(tenant_id)].insert(std::string(stmt_id));
-            outer_tx_undos_[conn.raw()].push_back(OuterTxUndoEntry{
-                std::string(tenant_id),
-                std::string(stmt_id),
-                encoded_pk,
-                std::move(prev_scoped_vec),
-                deleted_bare_alias,
-                std::move(prev_bare_vec),
-            });
-        } else {
-            if (auto tit = outer_tx_touched_.find(std::string(tenant_id));
-                tit != outer_tx_touched_.end()) {
-                tit->second.erase(std::string(stmt_id));
+        bool changed = (quarantined_pks_.erase(encoded_pk) > 0U);
+        if (auto tit = pending_outer_tx_.find(std::string(tenant_id));
+            tit != pending_outer_tx_.end()) {
+            if (tit->second.erase(std::string(stmt_id)) > 0U) {
+                changed = true;
                 if (tit->second.empty()) {
-                    outer_tx_touched_.erase(tit);
+                    pending_outer_tx_.erase(tit);
                 }
             }
         }
-    }
-    }
-    if (in_outer_tx) {
-        TxHookRegistry::instance().attach(conn.raw(), this);
+        if (changed) {
+            persist_pending_sync_locked();
+        }
     }
 }
 
@@ -643,14 +807,21 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
     // ① tenant allowlist 防 filter 注入(跨租户绕过)。
     validate_tenant_filter_id(scope.tenant_id);
 
+    // Flush any committed outer-transaction writes belonging to this connection or
+    // loaded from disk after restart before running KNN.
+    reconcile_pending_outer_tx(conn, scope.tenant_id);
+
     std::unordered_map<std::string, std::optional<std::vector<float>>> quarantined;
-    std::unordered_set<std::string> touched_sids;
+    std::unordered_set<std::string> pending_sids;
     {
         std::lock_guard<std::mutex> state_lock(state_mu_);
         quarantined = quarantined_pks_;
-        if (const auto tit = outer_tx_touched_.find(scope.tenant_id);
-            tit != outer_tx_touched_.end()) {
-            touched_sids = tit->second;
+        if (const auto tit = pending_outer_tx_.find(scope.tenant_id);
+            tit != pending_outer_tx_.end()) {
+            for (const auto& [sid, entry] : tit->second) {
+                (void)entry;
+                pending_sids.insert(sid);
+            }
         }
     }
 
@@ -662,7 +833,7 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
     auto resolve_doc_stmt_id = [&](const zvec::Doc& doc) -> std::optional<std::string> {
         const std::string pk = doc.pk();
         std::string stored_sid = doc.get<std::string>(kStmtIdField).value_or("");
-        if (stored_sid.empty() && pk.starts_with(detail::kZvecPkHashPrefix) && has_zvec_table) {
+        if (stored_sid.empty() && detail::is_strict_hashed_zvec_pk(pk) && has_zvec_table) {
             if (!hash_to_stmt_id.has_value()) {
                 hash_to_stmt_id.emplace();
                 sqlite3_stmt* hraw = nullptr;
@@ -716,7 +887,7 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
         const auto& docs = r.value();
         if (docs.empty()) {
             if (has_zvec_table &&
-                (!touched_sids.empty() ||
+                (!pending_sids.empty() ||
                  has_any_live_zvec_vectors(conn.raw(), scope.tenant_id, has_deleted_col))) {
                 force_exact_scan = true;
                 break;
@@ -748,7 +919,7 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
             }
             cand.push_back({std::move(*stmt_id), score, is_scoped});
         }
-        if (cand.empty() && touched_sids.empty()) {
+        if (cand.empty() && pending_sids.empty()) {
             if (static_cast<int>(docs.size()) < fetch_k) {
                 if (has_zvec_table &&
                     has_any_live_zvec_vectors(conn.raw(), scope.tenant_id, has_deleted_col)) {
@@ -766,16 +937,16 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
         }
 
         std::vector<std::string> scope_check_ids;
-        scope_check_ids.reserve(cand.size() + touched_sids.size());
+        scope_check_ids.reserve(cand.size() + pending_sids.size());
         std::unordered_set<std::string> scope_check_seen;
         for (const auto& c : cand) {
             if (scope_check_seen.insert(c.stmt_id).second) {
                 scope_check_ids.push_back(c.stmt_id);
             }
         }
-        for (const auto& tsid : touched_sids) {
-            if (scope_check_seen.insert(tsid).second) {
-                scope_check_ids.push_back(tsid);
+        for (const auto& psid : pending_sids) {
+            if (scope_check_seen.insert(psid).second) {
+                scope_check_ids.push_back(psid);
             }
         }
 
@@ -799,14 +970,14 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
         for (const auto& c : cand) {
             if (!passed.contains(c.stmt_id)) continue;
             double eff_score = c.score;
-            if (has_zvec_table && (c.is_scoped || touched_sids.contains(c.stmt_id))) {
+            if (has_zvec_table && (c.is_scoped || pending_sids.contains(c.stmt_id))) {
                 if (const auto zit = zv_scores.find(c.stmt_id); zit != zv_scores.end()) {
                     if (std::abs(zit->second - c.score) > kDriftTolerance) {
                         detected_drift = true;
                     }
                     eff_score = zit->second;
                     adjusted_scores = true;
-                } else if (touched_sids.contains(c.stmt_id)) {
+                } else if (pending_sids.contains(c.stmt_id)) {
                     // Inserted inside an outer SQLite tx that rolled back: absent from zvec_vectors.
                     continue;
                 }
@@ -820,13 +991,13 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
             }
         }
         if (has_zvec_table) {
-            for (const auto& tsid : touched_sids) {
-                if (!passed.contains(tsid)) continue;
-                const auto zit = zv_scores.find(tsid);
+            for (const auto& psid : pending_sids) {
+                if (!passed.contains(psid)) continue;
+                const auto zit = zv_scores.find(psid);
                 if (zit == zv_scores.end()) continue;
-                auto [it, inserted] = best_by_id.emplace(tsid, zit->second);
+                auto [it, inserted] = best_by_id.emplace(psid, zit->second);
                 if (inserted) {
-                    order.push_back(tsid);
+                    order.push_back(psid);
                     adjusted_scores = true;
                 } else if (zit->second > it->second) {
                     it->second = zit->second;
@@ -864,22 +1035,27 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
     }
     if ((hit_fetch_cap && static_cast<int>(out.size()) < k) || force_exact_scan) {
         std::unordered_set<std::string> zv_all_ids;
+        std::unordered_set<std::string> tombstoned_ids;
         std::unordered_set<std::string> sv_all_ids;
-        std::unordered_set<std::string> exact_ids;
-        std::vector<ScoredId> exact;
+        std::unordered_map<std::string, double> exact_by_id;
         if (has_zvec_table) {
             {
+                const char* z_sql = has_deleted_col
+                    ? "SELECT stmt_id, COALESCE(deleted, 0) FROM zvec_vectors WHERE tenant_id = ?1"
+                    : "SELECT stmt_id, 0 FROM zvec_vectors WHERE tenant_id = ?1";
                 sqlite3_stmt* zraw = nullptr;
-                if (sqlite3_prepare_v2(conn.raw(),
-                                       "SELECT stmt_id FROM zvec_vectors WHERE tenant_id = ?1",
-                                       -1, &zraw, nullptr) != SQLITE_OK) {
+                if (sqlite3_prepare_v2(conn.raw(), z_sql, -1, &zraw, nullptr) != SQLITE_OK) {
                     throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::search_topk zvec ids");
                 }
                 StmtHandle zh(zraw);
                 bind_sv(zh.get(), 1, scope.tenant_id);
                 while (sqlite3_step(zh.get()) == SQLITE_ROW) {
                     std::string sid = column_text_exact(zh.get(), 0);
-                    if (!sid.empty()) zv_all_ids.insert(std::move(sid));
+                    const int deleted_flag = sqlite3_column_int(zh.get(), 1);
+                    if (!sid.empty()) {
+                        if (deleted_flag != 0) tombstoned_ids.insert(sid);
+                        zv_all_ids.insert(std::move(sid));
+                    }
                 }
             }
             const bool has_sv_table =
@@ -919,14 +1095,11 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
                 const int bb = sqlite3_column_bytes(eh.get(), 1);
                 if (bp == nullptr || bb <= 0) continue;
                 std::string blob(static_cast<const char*>(bp), static_cast<std::size_t>(bb));
-                if (exact_ids.insert(sid).second) {
-                    exact.push_back({std::move(sid), cosine(query, from_blob(blob))});
-                }
+                exact_by_id.emplace(std::move(sid), cosine(query, from_blob(blob)));
             }
         } else if (persistence::detail::table_exists(conn.raw(), "statement_vectors")) {
-            exact = SqliteBlobVectorIndex().search_topk(conn, query, k, scope);
-            for (const auto& item : exact) {
-                exact_ids.insert(item.stmt_id);
+            for (const auto& item : SqliteBlobVectorIndex().search_topk(conn, query, k, scope)) {
+                exact_by_id.emplace(item.stmt_id, item.score);
             }
             sqlite3_stmt* sraw = nullptr;
             if (sqlite3_prepare_v2(conn.raw(),
@@ -944,8 +1117,9 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
         }
 
         // Also scan the external zvec collection beyond `cap` so external-only
-        // vectors without SQL mirror rows remain searchable (while zvec_vectors
-        // tombstones, quarantined rollbacks, and rolled-back outer-tx inserts stay suppressed).
+        // vectors AND surviving bare legacy alias vectors remain searchable (while
+        // zvec_vectors tombstones, quarantined rollbacks, and pending outer-tx writes
+        // stay governed by SQLite).
         constexpr int kMaxExternalScanK = kZvecMaxTopK;
         const int doubled_cap = (cap > kMaxExternalScanK / 2) ? kMaxExternalScanK : (cap * 2);
         int ext_k = std::min(kMaxExternalScanK, std::max(doubled_cap, 1024));
@@ -966,9 +1140,15 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
                 const std::string pk = d->pk();
                 auto stmt_id = resolve_doc_stmt_id(*d);
                 if (!stmt_id || stmt_id->empty()) continue;
-                if (zv_all_ids.contains(*stmt_id) || sv_all_ids.contains(*stmt_id) ||
-                    exact_ids.contains(*stmt_id) ||
-                    (has_zvec_table && touched_sids.contains(*stmt_id))) {
+                if (tombstoned_ids.contains(*stmt_id) ||
+                    (has_zvec_table && pending_sids.contains(*stmt_id))) {
+                    continue;
+                }
+                const bool is_scoped =
+                    (pk == detail::encode_zvec_primary_key(scope.tenant_id, *stmt_id));
+                if (is_scoped &&
+                    (zv_all_ids.contains(*stmt_id) || sv_all_ids.contains(*stmt_id) ||
+                     exact_by_id.contains(*stmt_id))) {
                     continue;
                 }
                 double score = 1.0 - static_cast<double>(d->score());
@@ -999,10 +1179,18 @@ std::vector<ScoredId> ZvecVectorIndex::search_topk(persistence::Connection& conn
                 conn.raw(), scope, ext_id_list, kSqlBatch,
                 "ZvecVectorIndex::search_topk external filter");
             for (const auto& sid : ext_id_list) {
-                if (ext_passed.contains(sid) && exact_ids.insert(sid).second) {
-                    exact.push_back({sid, ext_candidates[sid]});
+                if (!ext_passed.contains(sid)) continue;
+                const double sc = ext_candidates[sid];
+                auto [it, inserted] = exact_by_id.emplace(sid, sc);
+                if (!inserted && sc > it->second) {
+                    it->second = sc;
                 }
             }
+        }
+        std::vector<ScoredId> exact;
+        exact.reserve(exact_by_id.size());
+        for (const auto& [sid, sc] : exact_by_id) {
+            exact.push_back({sid, sc});
         }
         std::sort(exact.begin(), exact.end(),
                   [](const ScoredId& a, const ScoredId& b) { return a.score > b.score; });
@@ -1108,19 +1296,23 @@ std::size_t ZvecVectorIndex::clear_tenant_external(
     }
     if (!cleared_pks.empty() || (skip_stmt_ids == nullptr && failed_keys.empty())) {
         std::lock_guard<std::mutex> state_lock(state_mu_);
+        bool changed = false;
         for (const auto& pk : cleared_pks) {
-            quarantined_pks_.erase(pk);
+            if (quarantined_pks_.erase(pk) > 0U) changed = true;
         }
         if (skip_stmt_ids == nullptr && failed_keys.empty()) {
-            outer_tx_touched_.erase(std::string(tenant_id));
-        } else if (auto tit = outer_tx_touched_.find(std::string(tenant_id));
-                   tit != outer_tx_touched_.end()) {
+            if (pending_outer_tx_.erase(std::string(tenant_id)) > 0U) changed = true;
+        } else if (auto tit = pending_outer_tx_.find(std::string(tenant_id));
+                   tit != pending_outer_tx_.end()) {
             for (const auto& sid : cleared_sids) {
-                tit->second.erase(sid);
+                if (tit->second.erase(sid) > 0U) changed = true;
             }
             if (tit->second.empty()) {
-                outer_tx_touched_.erase(tit);
+                pending_outer_tx_.erase(tit);
             }
+        }
+        if (changed) {
+            persist_pending_sync_locked();
         }
     }
     if (!failed_keys.empty()) {
@@ -1148,16 +1340,48 @@ void ZvecVectorIndex::remove(persistence::Connection& conn,
     if (has_zvec_table) {
         tx_guard.emplace(conn);
     }
-    std::optional<std::string> first_err;
-    {
     std::lock_guard<std::mutex> write_lock(write_mu_);
+
+    // Inside an outer SQLite transaction, write only to ACID SQLite zvec_vectors
+    // and defer external zvec deletion until after outer commit.
+    if (in_outer_tx) {
+        const char* sql = has_deleted_col
+            ? "INSERT INTO zvec_vectors(tenant_id, stmt_id, vector_blob, deleted) "
+              "VALUES(?1, ?2, X'', 1) "
+              "ON CONFLICT(tenant_id, stmt_id) DO UPDATE SET "
+              "vector_blob=X'', deleted=1"
+            : "DELETE FROM zvec_vectors WHERE tenant_id=?1 AND stmt_id=?2";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::remove zvec_vectors prepare");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        bind_sv(h.get(), 2, stmt_id);
+        if (sqlite3_step(h.get()) != SQLITE_DONE)
+            throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::remove zvec_vectors step");
+        tx_guard->commit();
+        {
+            std::lock_guard<std::mutex> state_lock(state_mu_);
+            pending_outer_tx_[std::string(tenant_id)][std::string(stmt_id)] =
+                PendingSyncEntry{conn.raw(), ++sync_generation_};
+            persist_pending_sync_locked();
+        }
+        return;
+    }
 
     const std::string encoded_pk = detail::encode_zvec_primary_key(tenant_id, stmt_id);
     const bool has_legacy_alias =
-        (std::string_view(encoded_pk) != stmt_id) && detail::is_valid_zvec_pk(stmt_id);
+        (std::string_view(encoded_pk) != stmt_id) &&
+        detail::is_valid_zvec_pk(stmt_id) &&
+        !detail::is_encoded_zvec_pk(stmt_id);
+
+    // Snapshot prior vectors before mutating SQLite or zvec so a rejected SQLite commit
+    // (e.g., deferred foreign key) can physically restore both keys cleanly.
     std::optional<std::vector<float>> prev_scoped_vec;
     std::optional<std::vector<float>> prev_bare_vec;
-    if (in_outer_tx) {
+    bool bare_belongs_to_other_doc = false;
+    bool bare_may_exist = false;
+    if (has_zvec_table) {
         std::vector<std::string> fetch_pks{encoded_pk};
         if (has_legacy_alias) fetch_pks.emplace_back(stmt_id);
         auto fetch = coll_->Fetch(fetch_pks, std::nullopt, /*include_vector=*/true);
@@ -1173,8 +1397,13 @@ void ZvecVectorIndex::remove(persistence::Connection& conn,
             if (has_legacy_alias) {
                 if (const auto it = docs_map.find(std::string(stmt_id));
                     it != docs_map.end() && it->second != nullptr) {
-                    const auto bare_tenant = it->second->get<std::string>("tenant_id");
-                    if (!bare_tenant.has_value() || *bare_tenant == tenant_id) {
+                    const auto bt = it->second->get<std::string>("tenant_id");
+                    const auto bsid = it->second->get<std::string>(kStmtIdField);
+                    if ((bt.has_value() && *bt != tenant_id) ||
+                        (bsid.has_value() && !bsid->empty() && *bsid != stmt_id)) {
+                        bare_belongs_to_other_doc = true;
+                    } else {
+                        bare_may_exist = true;
                         const auto v = it->second->get<std::vector<float>>(kVecField);
                         if (v.has_value() && static_cast<int>(v->size()) == dim_) {
                             prev_bare_vec = *v;
@@ -1182,7 +1411,14 @@ void ZvecVectorIndex::remove(persistence::Connection& conn,
                     }
                 }
             }
+        } else if (fetch.error().code() == zvec::StatusCode::NOT_SUPPORTED) {
+            bare_may_exist = has_legacy_alias;
+            prev_scoped_vec = fetch_single_sqlite_mirror_vec(
+                conn.raw(), tenant_id, stmt_id, has_deleted_col, dim_,
+                "ZvecVectorIndex::remove prior select prepare");
         }
+    } else {
+        bare_may_exist = has_legacy_alias;
     }
 
     if (has_zvec_table) {
@@ -1202,10 +1438,11 @@ void ZvecVectorIndex::remove(persistence::Connection& conn,
             throw make_sqlite_error(conn.raw(), "ZvecVectorIndex::remove zvec_vectors step");
     }
 
-    // Delete the tenant-scoped key, plus the pre-v1 bare alias only when stmt_id
-    // is a distinct, valid zvec PK (avoids INVALID_ARGUMENT on non-PK chars / >64 chars).
+    // Delete the tenant-scoped key, plus the pre-v1 bare alias only when it is a
+    // distinct, non-encoded, valid zvec PK owned by this statement.
     std::vector<std::string> pks{encoded_pk};
-    if (has_legacy_alias) {
+    const bool deleting_bare = has_legacy_alias && bare_may_exist && !bare_belongs_to_other_doc;
+    if (deleting_bare) {
         pks.emplace_back(stmt_id);
     }
     auto r = coll_->Delete(pks);
@@ -1213,9 +1450,26 @@ void ZvecVectorIndex::remove(persistence::Connection& conn,
         try {
             tx_guard->commit();
         } catch (...) {
-            if (has_zvec_table) {
+            bool restored_scoped = !prev_scoped_vec.has_value();
+            if (prev_scoped_vec.has_value()) {
+                std::vector<zvec::Doc> docs{make_zvec_doc(
+                    encoded_pk, tenant_id, stmt_id, *prev_scoped_vec, has_stmt_id_field_)};
+                auto ur = coll_->Upsert(docs);
+                restored_scoped = ur.has_value() && !ur.value().empty() && ur.value()[0].ok();
+            }
+            if (deleting_bare && prev_bare_vec.has_value()) {
+                zvec::Doc bdoc;
+                bdoc.set_pk(std::string(stmt_id));
+                bdoc.set<std::string>("tenant_id", std::string(tenant_id));
+                bdoc.set<std::vector<float>>(kVecField, *prev_bare_vec);
+                std::vector<zvec::Doc> bdocs{std::move(bdoc)};
+                (void)coll_->Upsert(bdocs);
+            }
+            if (!restored_scoped) {
                 std::lock_guard<std::mutex> state_lock(state_mu_);
-                outer_tx_touched_[std::string(tenant_id)].insert(std::string(stmt_id));
+                pending_outer_tx_[std::string(tenant_id)][std::string(stmt_id)] =
+                    PendingSyncEntry{nullptr, ++sync_generation_};
+                persist_pending_sync_locked();
             }
             throw;
         }
@@ -1224,6 +1478,7 @@ void ZvecVectorIndex::remove(persistence::Connection& conn,
         throw std::runtime_error("ZvecVectorIndex::remove: " + r.error().message());
     const auto& statuses = r.value();
     std::vector<std::string> deleted_pks;
+    std::optional<std::string> first_err;
     for (std::size_t i = 0; i < pks.size(); ++i) {
         if (i >= statuses.size()) {
             if (!first_err.has_value()) {
@@ -1239,32 +1494,22 @@ void ZvecVectorIndex::remove(persistence::Connection& conn,
     }
     {
         std::lock_guard<std::mutex> state_lock(state_mu_);
+        bool changed = false;
         for (const auto& pk : deleted_pks) {
-            quarantined_pks_.erase(pk);
+            if (quarantined_pks_.erase(pk) > 0U) changed = true;
         }
-        if (in_outer_tx) {
-            outer_tx_touched_[std::string(tenant_id)].insert(std::string(stmt_id));
-            outer_tx_undos_[conn.raw()].push_back(OuterTxUndoEntry{
-                std::string(tenant_id),
-                std::string(stmt_id),
-                encoded_pk,
-                std::move(prev_scoped_vec),
-                prev_bare_vec.has_value(),
-                std::move(prev_bare_vec),
-            });
-        } else {
-            if (auto tit = outer_tx_touched_.find(std::string(tenant_id));
-                tit != outer_tx_touched_.end()) {
-                tit->second.erase(std::string(stmt_id));
+        if (auto tit = pending_outer_tx_.find(std::string(tenant_id));
+            tit != pending_outer_tx_.end()) {
+            if (tit->second.erase(std::string(stmt_id)) > 0U) {
+                changed = true;
                 if (tit->second.empty()) {
-                    outer_tx_touched_.erase(tit);
+                    pending_outer_tx_.erase(tit);
                 }
             }
         }
-    }
-    }
-    if (in_outer_tx) {
-        TxHookRegistry::instance().attach(conn.raw(), this);
+        if (changed) {
+            persist_pending_sync_locked();
+        }
     }
     if (first_err.has_value()) {
         throw std::runtime_error(*first_err);

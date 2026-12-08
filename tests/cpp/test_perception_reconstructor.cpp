@@ -841,4 +841,41 @@ TEST(PerceptionReconstructor, RejectedOrForgottenTransfersPruneStaleRowsAndPrese
                             "SELECT COUNT(*) FROM cognizer_presence_log WHERE cognizer_id='Bo' AND engram_id='eng-ck1'"),
                   0);
     }
+
+    // 3. Round 11 P2 #10: When an approved transfer is later rejected and only a LATER
+    //    independent non-episodic statement (D7) corroborates Bo on an earlier placement (D5),
+    //    reconstruct_strict retimes Bo's presence row from D5 to D7 so D5/D6 visibility is false.
+    {
+        auto a = open_migrated();
+        const char* T = "t-corrob-retime";
+        seed_event_engram(*a, T, "rt1", "Bo",  "enter", "kitchen", "",      R"(["Bo"])",  1,
+                          "2026-06-01T00:00:00Z", "eng-rt1", "hrt1");
+        seed_event_engram(*a, T, "rt2", "Ann", "enter", "room",    "",      R"(["Ann"])", 2,
+                          "2026-06-02T00:00:00Z", "eng-rt2", "hrt2");
+        seed_event_engram(*a, T, "rt3", "Bo",  "enter", "room",    "",      R"(["Bo"])",  3,
+                          "2026-06-03T00:00:00Z", "eng-rt3", "hrt3");
+        seed_event_engram(*a, T, "rt4", "Ann", "place", "box",     "shelf", R"(["Ann"])", 4,
+                          "2026-06-05T00:00:00Z", "eng-rt4", "hrt4");
+        PerceptionReconstructor(a->connection(), *a).reconstruct_strict(T, {});
+
+        a->connection().exec(
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+            "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+            "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+            "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+            "('st-bo-d7','t-corrob-retime','Bo','first_person','cognizer','Ann','noted','str','box on shelf',"
+            "'hbo-d7','v1','knows','POS',0.9,'2026-06-07T00:00:00Z',0.5,'{}',0.0,'2026-06-07T00:00:00Z',"
+            "'user_input','[{\"engram_ref\":\"eng-rt4\"}]','[\"Bo\"]',1,'consolidated','approved',0,"
+            "'2026-06-07T00:00:00Z','2026-06-07T00:00:00Z');");
+        starling::cognizer::KnowledgeFrontier frontier(*a);
+        frontier.record_presence_from_statement(T, {"Bo"}, "eng-rt4", "2026-06-07T00:00:00Z", a->connection());
+
+        a->connection().exec("UPDATE statements SET review_status='rejected' WHERE id='rt3';");
+        PerceptionReconstructor(a->connection(), *a).reconstruct_strict(T, {});
+
+        EXPECT_FALSE(frontier.visible_engrams_at(T, "Bo", "2026-06-05T12:00:00Z").contains("eng-rt4"));
+        EXPECT_FALSE(frontier.visible_engrams_at(T, "Bo", "2026-06-06T12:00:00Z").contains("eng-rt4"));
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Bo", "2026-06-07T12:00:00Z").contains("eng-rt4"));
+    }
 }

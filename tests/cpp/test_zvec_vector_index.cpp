@@ -2,6 +2,7 @@
 // 仅 STARLING_VECTOR_ZVEC=ON 编译/链接(见 tests/cpp/CMakeLists.txt)。验证 zvec
 // 后端的 insert/search_topk/remove 与 SQLite 后端 scope 过滤 + 召回一致。
 #include "starling/vector/zvec_vector_index.hpp"
+#include "starling/vector/zvec_primary_key.hpp"
 #include "starling/memory/memory_ops.hpp"
 #include "starling/vector/vector_index.hpp"
 
@@ -692,6 +693,59 @@ TEST(ZvecVectorIndex, HashedPkForLongColonIdsAndOuterRollbackRestore) {
     EXPECT_TRUE(zvp->search_topk(conn, v1, 5, scope).empty());
 
     zvp.reset();
+    std::filesystem::remove_all(coll);
+}
+
+TEST(ZvecVectorIndex, SavepointRollbackEncodedLiteralCoexistAndOwnerHooksPreserved) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    const std::string coll = temp_coll("savepoint_and_hooks");
+    std::filesystem::remove_all(coll);
+
+    const std::vector<float> v1{1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> v2{0.0f, 1.0f, 0.0f, 0.0f};
+    const std::string lit_encoded = detail::encode_zvec_primary_key("default", "s1");
+    seed_stmt(conn, "s1", "alice", "consolidated");
+    seed_stmt(conn, lit_encoded.c_str(), "alice", "consolidated");
+    seed_stmt(conn, "sp-rolled", "alice", "consolidated");
+
+    int commits = 0;
+    int rollbacks = 0;
+    sqlite3_commit_hook(conn.raw(), [](void* p) { ++*static_cast<int*>(p); return 0; }, &commits);
+    sqlite3_rollback_hook(conn.raw(), [](void* p) { ++*static_cast<int*>(p); }, &rollbacks);
+
+    {
+        ZvecVectorIndex idx(coll, 4);
+        // Encoded key for s1 and literal ID equal to that encoded key must coexist.
+        idx.insert(conn, "s1", "default", v1);
+        idx.insert(conn, lit_encoded, "default", v2);
+
+        // Savepoint rollback inside outer transaction must not leak across reopen and
+        // must not overwrite caller's SQLite commit/rollback hooks.
+        conn.exec("BEGIN IMMEDIATE");
+        conn.exec("SAVEPOINT sp1");
+        idx.insert(conn, "sp-rolled", "default", v1);
+        conn.exec("ROLLBACK TO sp1");
+        conn.exec("RELEASE sp1");
+        conn.exec("COMMIT");
+
+        conn.exec("BEGIN IMMEDIATE");
+        conn.exec("ROLLBACK");
+    }
+
+    sqlite3_commit_hook(conn.raw(), nullptr, nullptr);
+    sqlite3_rollback_hook(conn.raw(), nullptr, nullptr);
+    EXPECT_GE(commits, 3);
+    EXPECT_GE(rollbacks, 1);
+
+    ZvecVectorIndex reopened(coll, 4);
+    SearchScope scope;
+    scope.tenant_id = "default";
+    scope.holder_id = "alice";
+    scope.visible_only = true;
+    const auto hits = reopened.search_topk(conn, v1, 10, scope);
+    EXPECT_EQ(id_set(hits), (std::set<std::string>{"s1", lit_encoded}));
+
     std::filesystem::remove_all(coll);
 }
 

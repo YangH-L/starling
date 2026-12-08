@@ -86,84 +86,8 @@ void CommonGroundContainer::rebuild(
 {
     sqlite3* db = conn.raw();
 
-    // ── Step 1: Collect statement_ids grouped by status ───────────────────────
-    // Only collect grounded, asserted_unack, suspected_diverge (ignore expired/recanted).
-    std::vector<std::string> grounded;
-    std::vector<std::string> asserted_unack;
-    std::vector<std::string> suspected_diverge;
-    std::unordered_set<std::string> all_ledger_sids;
-    std::unordered_map<std::string, std::string> min_ledger_created_at;
-    std::unordered_set<std::string> undated_ledger_sids;
-    std::unordered_set<std::string> seen_grounded;
-    std::unordered_set<std::string> seen_unack;
-    std::unordered_set<std::string> seen_div;
-
-    {
-        // A scoped ref must match the complete canonical party set. Legacy refs
-        // without a separator retain the historical all-tenant materialization.
-        const auto scoped_parties = schema::common_ground_parties_from_ref(cg_ref);
-        std::unordered_map<std::string, std::unordered_set<std::string>> vis_cache;
-        const char* sel_sql =
-            "SELECT statement_id, status, parties_json, COALESCE(superseded_by, ''), "
-            "       COALESCE(created_at, '') "
-            "FROM common_ground WHERE tenant_id=?";
-        sqlite3_stmt* raw = nullptr;
-        if (sqlite3_prepare_v2(db, sel_sql, -1, &raw, nullptr) != SQLITE_OK)
-            throw make_sqlite_error(db, "CommonGroundContainer::rebuild: prepare SELECT");
-        StmtHandle h(raw);
-        bind_sv(h.get(), 1, tenant_id);
-        while (sqlite3_step(h.get()) == SQLITE_ROW) {
-            if (scoped_parties) {
-                const std::string pjson = persistence::detail::column_text_exact(h.get(), 2);
-                if (pjson.empty()) continue;
-                const auto row_parties = schema::parse_common_ground_parties_json(pjson);
-                if (!row_parties || *row_parties != *scoped_parties) continue;
-            }
-            const std::string sid = persistence::detail::column_text_exact(h.get(), 0);
-            const std::string row_created_at = persistence::detail::column_text_exact(h.get(), 4);
-            if (!sid.empty()) {
-                all_ledger_sids.insert(sid);
-                if (row_created_at.empty() ||
-                    !persistence::canonical_utc_timestamp_key(row_created_at).has_value()) {
-                    undated_ledger_sids.insert(sid);
-                } else {
-                    auto it = min_ledger_created_at.find(sid);
-                    if (it == min_ledger_created_at.end()) {
-                        min_ledger_created_at.emplace(sid, row_created_at);
-                    } else {
-                        const auto cmp = persistence::try_compare_timestamps(
-                            row_created_at, it->second);
-                        if (cmp.has_value() && *cmp < 0) {
-                            it->second = row_created_at;
-                        }
-                    }
-                }
-            }
-            const std::string sta = persistence::detail::column_text_exact(h.get(), 1);
-            const std::string sup = persistence::detail::column_text_exact(h.get(), 3);
-            if (!sup.empty() ||
-                (sta != "grounded" && sta != "asserted_unack" && sta != "suspected_diverge")) {
-                continue;
-            }
-            if (scoped_parties &&
-                !tom::common_ground::statement_is_eligible_for_parties(
-                    adapter_, tenant_id, sid, *scoped_parties, now_iso,
-                    /*include_volatile=*/true, &vis_cache)) {
-                continue;
-            }
-            if (sta == "grounded") {
-                if (seen_grounded.insert(sid).second) grounded.push_back(sid);
-            } else if (sta == "asserted_unack") {
-                if (seen_unack.insert(sid).second) asserted_unack.push_back(sid);
-            } else if (sta == "suspected_diverge") {
-                if (seen_div.insert(sid).second) suspected_diverge.push_back(sid);
-            }
-        }
-    }
-
-    // Check if a row exists already, and preserve materialized-only legacy items
-    // (entries absent from common_ground or materialized strictly before their
-    // earliest common_ground row whose underlying statement still exists).
+    // Check if a row exists already before scanning common_ground so we can
+    // disambiguate pre-ledger materialized entries from rows created at existing_ts.
     std::string existing_id;
     int64_t existing_version = 0;
     std::string existing_content_json;
@@ -186,6 +110,133 @@ void CommonGroundContainer::rebuild(
             existing_content_json = persistence::detail::column_text_exact(h.get(), 2);
             existing_created_at = persistence::detail::column_text_exact(h.get(), 3);
             existing_updated_at = persistence::detail::column_text_exact(h.get(), 4);
+        }
+    }
+    const std::string& existing_ts =
+        !existing_updated_at.empty() ? existing_updated_at : existing_created_at;
+
+    // ── Step 1: Collect statement_ids grouped by status ───────────────────────
+    // Only collect grounded, asserted_unack, suspected_diverge (ignore expired/recanted).
+    std::vector<std::string> grounded;
+    std::vector<std::string> asserted_unack;
+    std::vector<std::string> suspected_diverge;
+    std::unordered_set<std::string> all_ledger_sids;
+    std::unordered_map<std::string, std::string> min_ledger_created_at;
+    std::unordered_set<std::string> undated_ledger_sids;
+    std::unordered_map<std::string, std::unordered_set<std::string>> ledger_statuses_at_existing_ts;
+    std::unordered_set<std::string> seen_grounded;
+    std::unordered_set<std::string> seen_unack;
+    std::unordered_set<std::string> seen_div;
+
+    {
+        // A scoped ref must match the complete canonical party set. Legacy refs
+        // without a separator retain the historical all-tenant materialization.
+        const auto scoped_parties = schema::common_ground_parties_from_ref(cg_ref);
+        std::unordered_map<std::string, std::unordered_set<std::string>> vis_cache;
+        const char* sel_sql =
+            "SELECT statement_id, status, parties_json, COALESCE(superseded_by, ''), "
+            "       COALESCE(created_at, ''), id, COALESCE(grounded_at, ''), "
+            "       COALESCE(expired_at, ''), COALESCE(updated_at, '') "
+            "FROM common_ground WHERE tenant_id=?";
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(db, sel_sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw make_sqlite_error(db, "CommonGroundContainer::rebuild: prepare SELECT");
+        StmtHandle h(raw);
+        bind_sv(h.get(), 1, tenant_id);
+        while (sqlite3_step(h.get()) == SQLITE_ROW) {
+            if (scoped_parties) {
+                const std::string pjson = persistence::detail::column_text_exact(h.get(), 2);
+                if (pjson.empty()) continue;
+                const auto row_parties = schema::parse_common_ground_parties_json(pjson);
+                if (!row_parties || *row_parties != *scoped_parties) continue;
+            }
+            const std::string sid = persistence::detail::column_text_exact(h.get(), 0);
+            const std::string sta = persistence::detail::column_text_exact(h.get(), 1);
+            const std::string sup = persistence::detail::column_text_exact(h.get(), 3);
+            const std::string row_created_at = persistence::detail::column_text_exact(h.get(), 4);
+            const std::string cg_id = persistence::detail::column_text_exact(h.get(), 5);
+            const std::string row_grounded_at = persistence::detail::column_text_exact(h.get(), 6);
+            const std::string row_expired_at = persistence::detail::column_text_exact(h.get(), 7);
+            const std::string row_updated_at = persistence::detail::column_text_exact(h.get(), 8);
+            if (!sid.empty()) {
+                all_ledger_sids.insert(sid);
+                if (row_created_at.empty() ||
+                    !persistence::canonical_utc_timestamp_key(row_created_at).has_value()) {
+                    undated_ledger_sids.insert(sid);
+                } else {
+                    auto it = min_ledger_created_at.find(sid);
+                    if (it == min_ledger_created_at.end()) {
+                        min_ledger_created_at.emplace(sid, row_created_at);
+                    } else {
+                        const auto cmp = persistence::try_compare_timestamps(
+                            row_created_at, it->second);
+                        if (cmp.has_value() && *cmp < 0) {
+                            it->second = row_created_at;
+                        }
+                    }
+                    if (!existing_ts.empty()) {
+                        const auto cmp_ex = persistence::try_compare_timestamps(
+                            row_created_at, existing_ts);
+                        if (cmp_ex.has_value() && *cmp_ex == 0) {
+                            auto& statuses = ledger_statuses_at_existing_ts[sid];
+                            const auto at_ex = tom::common_ground::resolve_state_as_of(
+                                db, tenant_id, cg_id, sta, row_created_at, row_grounded_at,
+                                row_expired_at, sup, row_updated_at, existing_ts);
+                            if (!at_ex.superseded && !at_ex.status.empty()) {
+                                statuses.insert(at_ex.status);
+                            }
+                            if (!row_grounded_at.empty()) {
+                                const auto gcmp = persistence::try_compare_timestamps(
+                                    row_grounded_at, existing_ts);
+                                if (gcmp.has_value() && *gcmp <= 0) {
+                                    statuses.insert("grounded");
+                                }
+                            }
+                            if (persistence::detail::table_exists(db, "grounding_acts")) {
+                                sqlite3_stmt* ar = nullptr;
+                                if (sqlite3_prepare_v2(
+                                        db,
+                                        "SELECT act, COALESCE(occurred_at, '') FROM grounding_acts "
+                                        "WHERE tenant_id = ?1 AND common_ground_id = ?2",
+                                        -1, &ar, nullptr) == SQLITE_OK) {
+                                    StmtHandle ah(ar);
+                                    bind_sv(ah.get(), 1, tenant_id);
+                                    bind_sv(ah.get(), 2, cg_id);
+                                    while (sqlite3_step(ah.get()) == SQLITE_ROW) {
+                                        const std::string act =
+                                            persistence::detail::column_text_exact(ah.get(), 0);
+                                        const std::string occ =
+                                            persistence::detail::column_text_exact(ah.get(), 1);
+                                        const auto ocmp = occ.empty()
+                                            ? std::nullopt
+                                            : persistence::try_compare_timestamps(occ, existing_ts);
+                                        if (!ocmp.has_value() || *ocmp > 0) continue;
+                                        if (act == "acknowledge") statuses.insert("grounded");
+                                        else if (act == "repair") statuses.insert("suspected_diverge");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!sup.empty() ||
+                (sta != "grounded" && sta != "asserted_unack" && sta != "suspected_diverge")) {
+                continue;
+            }
+            if (scoped_parties &&
+                !tom::common_ground::statement_is_eligible_for_parties(
+                    adapter_, tenant_id, sid, *scoped_parties, now_iso,
+                    /*include_volatile=*/true, &vis_cache)) {
+                continue;
+            }
+            if (sta == "grounded") {
+                if (seen_grounded.insert(sid).second) grounded.push_back(sid);
+            } else if (sta == "asserted_unack") {
+                if (seen_unack.insert(sid).second) asserted_unack.push_back(sid);
+            } else if (sta == "suspected_diverge") {
+                if (seen_div.insert(sid).second) suspected_diverge.push_back(sid);
+            }
         }
     }
 
@@ -236,8 +287,6 @@ void CommonGroundContainer::rebuild(
                 carry_legacy_mat("asserted_unack", legacy_mat_unack);
                 carry_legacy_mat("suspected_diverge", legacy_mat_div);
             }
-            const std::string& existing_ts =
-                !existing_updated_at.empty() ? existing_updated_at : existing_created_at;
             auto merge_legacy_bucket = [&](const char* key,
                                            std::vector<std::string>& out,
                                            std::unordered_set<std::string>& seen_bucket,
@@ -278,7 +327,11 @@ void CommonGroundContainer::rebuild(
                             !existing_created_at.empty() && !existing_updated_at.empty()) {
                             const auto cmp_crt = persistence::try_compare_timestamps(
                                 existing_created_at, it->second);
-                            pre_ledger = cmp_crt.has_value() && *cmp_crt < 0;
+                            const auto st_it = ledger_statuses_at_existing_ts.find(sid);
+                            const bool matched_at_existing =
+                                (st_it != ledger_statuses_at_existing_ts.end() &&
+                                 st_it->second.contains(std::string(key)));
+                            pre_ledger = cmp_crt.has_value() && *cmp_crt < 0 && !matched_at_existing;
                         }
                         if (pre_ledger && stmt_is_live(sid)) {
                             legacy_mat_seen.insert(sid);
@@ -492,9 +545,12 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
         return cmp.has_value() && *cmp <= 0;
     };
 
+    const std::string& container_ts =
+        !container_updated_at.empty() ? container_updated_at : container_created_at;
     std::unordered_set<std::string> ledger_stmt_ids_as_of;
     std::unordered_map<std::string, std::string> min_ledger_created_at;
     std::unordered_set<std::string> undated_ledger_sids;
+    std::unordered_map<std::string, std::unordered_set<std::string>> ledger_statuses_at_container_ts;
     std::unordered_set<std::string> seen_grounded;
     std::unordered_set<std::string> seen_unack;
     std::unordered_set<std::string> seen_div;
@@ -544,6 +600,50 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
                     const auto cmp = persistence::try_compare_timestamps(created_at, it->second);
                     if (cmp.has_value() && *cmp < 0) {
                         it->second = created_at;
+                    }
+                }
+                if (!container_ts.empty()) {
+                    const auto cmp_ct = persistence::try_compare_timestamps(
+                        created_at, container_ts);
+                    if (cmp_ct.has_value() && *cmp_ct == 0) {
+                        auto& statuses = ledger_statuses_at_container_ts[sid];
+                        const auto at_ct = tom::common_ground::resolve_state_as_of(
+                            db, tenant_id, cg_id, cur_status, created_at, grounded_at,
+                            expired_at, sup, updated_at, container_ts);
+                        if (!at_ct.superseded && !at_ct.status.empty()) {
+                            statuses.insert(at_ct.status);
+                        }
+                        if (!grounded_at.empty()) {
+                            const auto gcmp = persistence::try_compare_timestamps(
+                                grounded_at, container_ts);
+                            if (gcmp.has_value() && *gcmp <= 0) {
+                                statuses.insert("grounded");
+                            }
+                        }
+                        if (persistence::detail::table_exists(db, "grounding_acts")) {
+                            sqlite3_stmt* ar = nullptr;
+                            if (sqlite3_prepare_v2(
+                                    db,
+                                    "SELECT act, COALESCE(occurred_at, '') FROM grounding_acts "
+                                    "WHERE tenant_id = ?1 AND common_ground_id = ?2",
+                                    -1, &ar, nullptr) == SQLITE_OK) {
+                                StmtHandle ah(ar);
+                                bind_sv(ah.get(), 1, tenant_id);
+                                bind_sv(ah.get(), 2, cg_id);
+                                while (sqlite3_step(ah.get()) == SQLITE_ROW) {
+                                    const std::string act =
+                                        persistence::detail::column_text_exact(ah.get(), 0);
+                                    const std::string occ =
+                                        persistence::detail::column_text_exact(ah.get(), 1);
+                                    const auto ocmp = occ.empty()
+                                        ? std::nullopt
+                                        : persistence::try_compare_timestamps(occ, container_ts);
+                                    if (!ocmp.has_value() || *ocmp > 0) continue;
+                                    if (act == "acknowledge") statuses.insert("grounded");
+                                    else if (act == "repair") statuses.insert("suspected_diverge");
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -618,8 +718,6 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
         fill_legacy_mat("suspected_diverge", v.suspected_diverge, seen_div);
     }
 
-    const std::string& container_ts =
-        !container_updated_at.empty() ? container_updated_at : container_created_at;
     auto fill = [&](const char* key,
                     std::vector<std::string>& out,
                     std::unordered_set<std::string>& seen_set) {
@@ -645,7 +743,12 @@ CommonGroundView CommonGroundContainer::read(persistence::Connection& conn,
                         !container_created_at.empty() && !container_updated_at.empty()) {
                         const auto cmp_crt = persistence::try_compare_timestamps(
                             container_created_at, it->second);
-                        allow_pre_ledger = cmp_crt.has_value() && *cmp_crt < 0;
+                        const auto st_it = ledger_statuses_at_container_ts.find(sid);
+                        const bool matched_at_container =
+                            (st_it != ledger_statuses_at_container_ts.end() &&
+                             st_it->second.contains(std::string(key)));
+                        allow_pre_ledger =
+                            cmp_crt.has_value() && *cmp_crt < 0 && !matched_at_container;
                     }
                     if (!allow_pre_ledger) {
                         continue;

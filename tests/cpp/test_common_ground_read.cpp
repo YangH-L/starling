@@ -688,3 +688,41 @@ TEST(CommonGroundRead, Round9MaintenanceRebuildWithoutLegacyMatSurvivesRound10Re
     cg.rebuild(conn, "default", "alice::bob", "2026-06-06T00:00:00Z");
     verify();
 }
+
+TEST(CommonGroundRead, LaterGroundedItemAtD5RebuildNeverBackdatesToD2) {
+    // Round 11 P2 #9: Grounding a second item on D5 and rebuilding at D5/D6 must NOT
+    // backdate the D5-grounded item into D2 historical reads (while D2 item stays visible).
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    seed_stmt(db, "s-d2-old", "summer_schedule", R"(["alice","bob"])",
+              /*audience_authoritative=*/1);
+    seed_stmt(db, "s-d5-new", "winter_schedule", R"(["alice","bob"])",
+              /*audience_authoritative=*/1);
+
+    starling::tom::CommonGroundWriter writer(*adapter);
+    CommonGroundContainer cg(*adapter);
+
+    const std::string cid_old =
+        writer.assert_(conn, "default", "s-d2-old", {"alice", "bob"}, "2026-06-02T00:00:00Z");
+    writer.acknowledge(conn, cid_old, "bob", "2026-06-02T00:00:00Z");
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+
+    const std::string cid_new =
+        writer.assert_(conn, "default", "s-d5-new", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+    writer.acknowledge(conn, cid_new, "bob", "2026-06-05T00:00:00Z");
+
+    auto check_d2_only_summer = [&]() {
+        const auto d2 = cg.read(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+        ASSERT_EQ(d2.grounded.size(), 1u);
+        EXPECT_NE(d2.grounded[0].find("summer_schedule"), std::string::npos);
+        const auto d5 = cg.read(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+        EXPECT_EQ(d5.grounded.size(), 2u);
+    };
+
+    check_d2_only_summer();
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-05T00:00:00Z");
+    check_d2_only_summer();
+    cg.rebuild(conn, "default", "alice::bob", "2026-06-06T00:00:00Z");
+    check_d2_only_summer();
+}
