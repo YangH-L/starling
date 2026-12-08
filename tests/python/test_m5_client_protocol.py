@@ -74,11 +74,22 @@ class _ASGIBridge(httpx.BaseTransport):
         self._tc = tc
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        return self._tc.request(
+        resp = self._tc.request(
             request.method,
             request.url.raw_path.decode("ascii"),
             content=request.content,
             headers=dict(request.headers),
+        )
+        headers = (
+            resp.headers.multi_items()
+            if hasattr(resp.headers, "multi_items")
+            else list(resp.headers.items())
+        )
+        return httpx.Response(
+            status_code=resp.status_code,
+            headers=headers,
+            content=resp.content,
+            request=request,
         )
 
 
@@ -1015,7 +1026,7 @@ def test_http_client_nanosecond_and_year9999_as_of_roundtrip(tmp_path):
                 cid = ret.unit_content_ids[0]
                 for ts in (nano, y9999):
                     assert alice.resolve_source_units([cid], as_of=ts)[cid].text == "Nano precision line"
-                    assert alice.plan_query("Nano precision", as_of=ts).source_results
+                    assert alice.plan_query("Nano precision line", as_of=ts).source_results
                     alice.working_set("alice", goal="Nano", as_of=ts)
                     assert alice.nested_beliefs("bob", as_of=ts) == []
                     assert alice.commitments(as_of=ts) == []

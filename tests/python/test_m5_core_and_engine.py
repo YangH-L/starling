@@ -264,19 +264,23 @@ def test_plan_query_filter_source_by_tau_and_statement_ids(tmp_path):
         eng.remember_event("stmt-1", "launch status on track", holder="alice", interlocutor="bob")
         eng.embed_pending("2026-06-01T00:01:00Z")
 
-        # Unrelated query -> similarity < 0.9999 -> filtered out when filter_source_by_tau=True.
+        # Query matches the statement exactly (keeping the planner non-abstained across
+        # std::hash implementations), while the unrelated source text has similarity < 0.9999
+        # and is dropped when filter_source_by_tau=True but retained when False.
         filtered = eng.plan_query(
-            "completely unrelated topic",
+            "launch status on track",
             holder="alice",
             as_of="2026-06-02T00:00:00Z",
+            include_volatile=True,
             filter_source_by_tau=True,
         )
         assert filtered["source_results"] == []
 
         unfiltered = eng.plan_query(
-            "completely unrelated topic",
+            "launch status on track",
             holder="alice",
             as_of="2026-06-02T00:00:00Z",
+            include_volatile=True,
             filter_source_by_tau=False,
         )
         assert len(unfiltered["source_results"]) == 1
