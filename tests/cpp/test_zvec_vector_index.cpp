@@ -825,4 +825,57 @@ TEST(ZvecVectorIndex, MirrorAbsentSavepointRollbackAndSecondConnectionIsolation)
     std::filesystem::remove(db_path);
 }
 
+TEST(ZvecVectorIndex, CommittedOuterTxReconcilesThroughSecondConnectionAfterWriterCloses) {
+    // Round 13 P2 #4: After conn1 commits an outer-tx replacement and closes without
+    // reconciling, conn2 must reconcile the committed write and delete the pending sidecar.
+    const std::string coll = temp_coll("r13_handoff");
+    const std::string db_path = coll + ".sqlite";
+    std::filesystem::remove_all(coll);
+    std::filesystem::remove(db_path);
+
+    auto a1 = persistence::SqliteAdapter::open(db_path);
+    persistence::MigrationRunner(a1->connection().raw()).migrate_to_latest();
+    auto a2 = persistence::SqliteAdapter::open(db_path);
+    auto& conn1 = a1->connection();
+    auto& conn2 = a2->connection();
+
+    const std::vector<float> v1{1.0f, 0.0f, 0.0f, 0.0f};
+    const std::vector<float> v2{0.0f, 1.0f, 0.0f, 0.0f};
+    seed_stmt(conn1, "s1", "alice", "consolidated");
+
+    SearchScope scope;
+    scope.tenant_id = "default";
+    scope.holder_id = "alice";
+    scope.visible_only = true;
+
+    {
+        ZvecVectorIndex idx(coll, 4);
+        idx.insert(conn1, "s1", "default", v1);
+        conn1.exec("BEGIN IMMEDIATE");
+        idx.insert(conn1, "s1", "default", v2);
+        // While conn1 is uncommitted, conn2 still sees v1 (score ~1.0 on v1, ~0.0 on v2).
+        const auto r_uncommitted = idx.search_topk(conn2, v1, 5, scope);
+        ASSERT_EQ(r_uncommitted.size(), 1u);
+        EXPECT_GT(r_uncommitted[0].score, 0.99);
+        conn1.exec("COMMIT");
+        a1->close();
+
+        // Now conn1 is closed; conn2 search reconciles and removes the pending sidecar.
+        const auto r_committed = idx.search_topk(conn2, v2, 5, scope);
+        ASSERT_EQ(r_committed.size(), 1u);
+        EXPECT_GT(r_committed[0].score, 0.99);
+        EXPECT_FALSE(std::filesystem::exists(
+            std::filesystem::path(coll) / ".starling_pending_sync"));
+    }
+
+    ZvecVectorIndex reopened(coll, 4);
+    const auto r_reopen = reopened.search_topk(conn2, v2, 5, scope);
+    ASSERT_EQ(r_reopen.size(), 1u);
+    EXPECT_GT(r_reopen[0].score, 0.99);
+
+    a2->close();
+    std::filesystem::remove_all(coll);
+    std::filesystem::remove(db_path);
+}
+
 }  // namespace starling::vector

@@ -1714,7 +1714,7 @@ TEST(MigrationRunner, FreshV44StrictWitnessesStayStableAcrossReopensAndCrossRoom
             // Validate frozen-read semantics (trust_presence_log=false, require_proven_initial=false).
             EXPECT_EQ(starling::cognizer::evaluate_engram_witness(
                           conn.raw(), "default", "bo", "eng-ic1", /*trust_presence_log=*/false).authorized,
-                      true)
+                      with_bo)
                 << tag;
             // Validate synthesis semantics (require_proven_initial=true) does NOT invent bo for without_bo.
             EXPECT_FALSE(starling::cognizer::evaluate_engram_witness(
@@ -1739,6 +1739,80 @@ TEST(MigrationRunner, FreshV44StrictWitnessesStayStableAcrossReopensAndCrossRoom
         EXPECT_TRUE(bo_vis.contains("eng-ic2")) << tag;
         EXPECT_EQ(bo_vis.contains("eng-ic3"), with_bo) << tag;
         rw2->close();
+    }
+
+    // Round 13 P2 #8: (a) entrance-only & leave initial-Bo v41 archives preserve all genuine
+    // initial witnesses (5/5 and 6/6), AND (b) an isolated stale v41 row ('bo', 'eng-ic1') in
+    // the empty-cast placement archive is rejected and pruned (5/5, not promoted to 6).
+    {
+        // (a) Entrance-only with initial=['bo'] (5 witnesses).
+        const std::string ent_path = (tmp_dir / "v41_entrances_bo.db").string();
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(ent_path);
+            auto& conn = rw->connection();
+            conn.exec(
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+                "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+                "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+                "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+                "('en1','default','cog','first_person','cognizer','ann','enter','entity','room','hen1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:01Z',0.5,'{}',0.0,'2026-06-01T00:00:01Z','user_input','[{\"engram_id\":\"eng-en1\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:01Z','2026-06-01T00:00:01Z'),"
+                "('en2','default','cog','first_person','cognizer','cy','enter','entity','room','hen2','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z','user_input','[{\"engram_id\":\"eng-en2\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z');"
+                "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+                "('en1','default',1,'room','[\"ann\"]','enter'),"
+                "('en2','default',2,'room','[\"cy\"]','enter');");
+            starling::cognizer::PerceptionReconstructor(conn, *rw).reconstruct_strict("default", {"bo"});
+            EXPECT_EQ(count_rows(conn.raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 5);
+            conn.exec(
+                "UPDATE cognizer_presence_log SET witness_provenance='legacy';"
+                "DELETE FROM migration_data_state WHERE name='reconcile_episodic_witnesses_v2';"
+                "DELETE FROM migration_data_state WHERE name='reconcile_legacy_frontier_grants_v1';");
+            rw->close();
+        }
+        auto rw_ent = starling::persistence::SqliteAdapter::open(ent_path);
+        EXPECT_EQ(count_rows(rw_ent->connection().raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 5);
+        rw_ent->close();
+
+        // (b) Stale future-role row ('bo', 'eng-sf1') injected into empty-cast placement archive.
+        const std::string sf_path = (tmp_dir / "v41_stale_future_role.db").string();
+        {
+            auto rw = starling::persistence::SqliteAdapter::open(sf_path);
+            auto& conn = rw->connection();
+            conn.exec(
+                "INSERT INTO statements("
+                "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+                "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+                "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+                "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+                "('sf1','default','cog','first_person','cognizer','ann','enter','entity','room','hsf1','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:01Z',0.5,'{}',0.0,'2026-06-01T00:00:01Z','user_input','[{\"engram_id\":\"eng-sf1\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:01Z','2026-06-01T00:00:01Z'),"
+                "('sf2','default','cog','first_person','cognizer','bo','place','entity','box','hsf2','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z','user_input','[{\"engram_id\":\"eng-sf2\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z'),"
+                "('sf3','default','cog','first_person','cognizer','cy','enter','entity','room','hsf3','v1','occurred','pos',0.9,"
+                "'2026-06-01T00:00:03Z',0.5,'{}',0.0,'2026-06-01T00:00:03Z','user_input','[{\"engram_id\":\"eng-sf3\"}]','[]',0,'consolidated','approved',0,'2026-06-01T00:00:03Z','2026-06-01T00:00:03Z');"
+                "INSERT INTO episodic_events(statement_id,tenant_id,seq,location,participants_json,action_raw) VALUES"
+                "('sf1','default',1,'room','[\"ann\"]','enter'),"
+                "('sf2','default',2,'shelf','[\"bo\"]','place'),"
+                "('sf3','default',3,'room','[\"cy\"]','enter');");
+            starling::cognizer::PerceptionReconstructor(conn, *rw).reconstruct_strict("default", {});
+            conn.exec(
+                "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) "
+                "VALUES('p-stale-bo','default','bo','eng-sf1','2026-06-01T00:00:01Z','default','legacy');"
+                "UPDATE cognizer_presence_log SET witness_provenance='legacy';"
+                "DELETE FROM migration_data_state WHERE name='reconcile_episodic_witnesses_v2';"
+                "DELETE FROM migration_data_state WHERE name='reconcile_legacy_frontier_grants_v1';");
+            rw->close();
+        }
+        auto rw_sf = starling::persistence::SqliteAdapter::open(sf_path);
+        EXPECT_EQ(count_rows(rw_sf->connection().raw(), "SELECT COUNT(*) FROM cognizer_presence_log"), 5);
+        starling::cognizer::KnowledgeFrontier sf_frontier(*rw_sf);
+        const auto sf_bo = sf_frontier.visible_engrams_at("default", "bo", "2026-06-05T00:00:00Z");
+        EXPECT_FALSE(sf_bo.contains("eng-sf1"));
+        EXPECT_TRUE(sf_bo.contains("eng-sf2"));
+        EXPECT_FALSE(sf_bo.contains("eng-sf3"));
+        rw_sf->close();
     }
 
     fs::remove_all(tmp_dir);

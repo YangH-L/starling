@@ -59,6 +59,10 @@ private:
         sqlite3* origin_db = nullptr;
         std::uint64_t generation = 0;
         bool is_remove = false;
+        bool clean_bare = true;
+        bool has_pre_state = false;
+        std::int64_t pre_rowid = 0;
+        int pre_deleted = 0;
     };
 
     void load_pending_sync_locked();

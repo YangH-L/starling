@@ -773,3 +773,61 @@ TEST(CommonGroundRead, Round12D5AckOnCrossingContainerPreservesD2Grounded) {
     cg.rebuild(conn, "default", "alice::bob", "2026-06-06T00:00:00Z");
     check_d2();
 }
+
+TEST(CommonGroundRead, Round13WriterSnapshotBumpsVersionAndUpgradeAfterAssertPreservesD2) {
+    // Round 13 P2 #6 & #7:
+    // (a) assert_ snapshotting legacy_materialized bumps containers.version so a concurrent
+    //     CAS rebuild reading the old version fails with ConcurrentRebuildError.
+    // (b) When a DB was upgraded between a legacy D5 assert_ (no legacy_materialized) and
+    //     a D5 acknowledge, acknowledge snapshots legacy_materialized and bumps version so
+    //     D2 history survives immediately and across D5/D6 rebuilds.
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    seed_stmt(db, "s-r13-cas", "summer_cas_schedule", R"(["alice","bob"])",
+              /*audience_authoritative=*/1);
+    seed_stmt(db, "s-r13-upg", "summer_upg_schedule", R"(["carol","dave"])",
+              /*audience_authoritative=*/1);
+    ASSERT_EQ(sqlite3_exec(db,
+        "INSERT INTO containers(id,tenant_id,kind,holder_id,scope_descriptor,"
+        "content_json,version,created_at,updated_at) VALUES"
+        "('c-r13-cas','default','common_ground','alice::bob','{}',"
+        "'{\"grounded\":[\"s-r13-cas\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+        "2,'2026-06-02T00:00:00Z','2026-06-05T00:00:00Z'),"
+        "('c-r13-upg','default','common_ground','carol::dave','{}',"
+        "'{\"grounded\":[\"s-r13-upg\"],\"asserted_unack\":[],\"suspected_diverge\":[]}',"
+        "2,'2026-06-02T00:00:00Z','2026-06-05T00:00:00Z');",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    starling::tom::CommonGroundWriter writer(*adapter);
+    CommonGroundContainer cg(*adapter);
+
+    // (a) assert_ bumps version 2 -> 3 when snapshotting legacy_materialized.
+    (void)writer.assert_(conn, "default", "s-r13-cas", {"alice", "bob"}, "2026-06-05T00:00:00Z");
+    const auto cas_view = cg.read(conn, "default", "alice::bob", "2026-06-02T00:00:00Z");
+    EXPECT_EQ(cas_view.version, 3);
+    ASSERT_EQ(cas_view.grounded.size(), 1u);
+    EXPECT_NE(cas_view.grounded[0].find("summer_cas_schedule"), std::string::npos);
+
+    // (b) Simulate legacy R12 D5 assert_ directly in common_ground without legacy_materialized.
+    ASSERT_EQ(sqlite3_exec(db,
+        "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,created_at,updated_at) "
+        "VALUES('cg-r12-legacy','default','s-r13-upg','asserted_unack','[\"carol\",\"dave\"]',"
+        "'2026-06-05T00:00:00Z','2026-06-05T00:00:00Z');"
+        "INSERT INTO grounding_acts(id,tenant_id,common_ground_id,act,actor_cognizer_id,statement_id,occurred_at,metadata_json) "
+        "VALUES('act-r12-legacy','default','cg-r12-legacy','assert','','s-r13-upg','2026-06-05T00:00:00Z','{}');",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    writer.acknowledge(conn, "cg-r12-legacy", "dave", "2026-06-05T00:00:00Z");
+    auto check_upg_d2 = [&](int min_ver) {
+        const auto d2 = cg.read(conn, "default", "carol::dave", "2026-06-02T00:00:00Z");
+        EXPECT_GE(d2.version, min_ver);
+        ASSERT_EQ(d2.grounded.size(), 1u);
+        EXPECT_NE(d2.grounded[0].find("summer_upg_schedule"), std::string::npos);
+    };
+    check_upg_d2(3);
+    cg.rebuild(conn, "default", "carol::dave", "2026-06-05T00:00:00Z");
+    check_upg_d2(4);
+    cg.rebuild(conn, "default", "carol::dave", "2026-06-06T00:00:00Z");
+    check_upg_d2(5);
+}

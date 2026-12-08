@@ -488,11 +488,32 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
             }
         }
     }
+    std::unordered_set<std::string> plog_engrams;
+    if (!require_proven_initial && table_exists(db, "cognizer_presence_log")) {
+        sqlite3_stmt* pl_raw = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT DISTINCT engram_id FROM cognizer_presence_log "
+                "WHERE tenant_id = ?1 AND cognizer_id = ?2 "
+                "  AND engram_id IS NOT NULL AND engram_id <> ''",
+                -1, &pl_raw, nullptr) == SQLITE_OK) {
+            StmtHandle pl_h(pl_raw);
+            bind_sv(pl_h.get(), 1, tenant_id);
+            bind_sv(pl_h.get(), 2, cognizer_id);
+            while (sqlite3_step(pl_h.get()) == SQLITE_ROW) {
+                const std::string eid = column_text_exact(pl_h.get(), 0);
+                if (!eid.empty()) {
+                    plog_engrams.insert(eid);
+                }
+            }
+        }
+    }
     sqlite3_stmt* raw = nullptr;
     const char* sql =
         "SELECT s.id, COALESCE(s.subject_id, ''), LOWER(COALESCE(s.predicate, '')), "
         "       LOWER(COALESCE(e.action_raw, '')), COALESCE(s.object_value, ''), "
-        "       COALESCE(e.location, ''), COALESCE(e.participants_json, '[]') "
+        "       COALESCE(e.location, ''), COALESCE(e.participants_json, '[]'), "
+        "       COALESCE(s.evidence_json, '[]') "
         "FROM statements s "
         "JOIN episodic_events e ON e.statement_id = s.id AND e.tenant_id = s.tenant_id "
         "WHERE s.tenant_id = ?1 "
@@ -516,6 +537,7 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
         std::string obj;
         std::string loc;
         std::vector<std::string> participants;
+        std::string primary_engram_id;
         bool is_enter = false;
         bool is_leave = false;
         bool is_close = false;
@@ -537,6 +559,24 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
             for (const auto& item : parsed) {
                 if (item.is_string() && !item.get_ref<const std::string&>().empty()) {
                     row.participants.push_back(item.get<std::string>());
+                }
+            }
+        }
+        const std::string ev_json = column_text_exact(h.get(), 7);
+        const auto ev_parsed =
+            nlohmann::json::parse(ev_json, nullptr, /*allow_exceptions=*/false);
+        if (ev_parsed.is_array()) {
+            for (const auto& item : ev_parsed) {
+                if (!item.is_object()) continue;
+                if (const auto it = item.find("engram_id");
+                    it != item.end() && it->is_string() && !it->get_ref<const std::string&>().empty()) {
+                    row.primary_engram_id = it->get<std::string>();
+                    break;
+                }
+                if (const auto it = item.find("engram_ref");
+                    it != item.end() && it->is_string() && !it->get_ref<const std::string&>().empty()) {
+                    row.primary_engram_id = it->get<std::string>();
+                    break;
                 }
             }
         }
@@ -605,12 +645,27 @@ bool cognizer_present_at_episodic_event(sqlite3* db,
                 initially_present = true;
                 break;
             }
-            if (!require_proven_initial && (has_ps || involves)) {
-                // Validating an existing legacy presence row: uncontradicted prior or
-                // subsequent physical involvement before first enter/leave is consistent
-                // with initial presence (e.g. initial=['bo'] witnessing an earlier enter).
+        }
+        if (!initially_present && !require_proven_initial && !plog_engrams.empty()) {
+            // An initially-present cognizer starts with agent_room == "" (matches every
+            // room), so PerceptionReconstructor writes a presence_log entry for EVERY
+            // non-tell episodic event with an engram before its first enter/leave.
+            // Requiring complete pre-move coverage preserves entrance-only and leave
+            // initial casts while rejecting isolated stale presence rows.
+            bool has_pre_move_event = false;
+            bool all_pre_move_present = true;
+            for (std::size_t j = 0; j < first_move_idx; ++j) {
+                if (rows[j].is_tell || rows[j].primary_engram_id.empty()) {
+                    continue;
+                }
+                has_pre_move_event = true;
+                if (!plog_engrams.contains(rows[j].primary_engram_id)) {
+                    all_pre_move_present = false;
+                    break;
+                }
+            }
+            if (has_pre_move_event && all_pre_move_present) {
                 initially_present = true;
-                break;
             }
         }
     }
