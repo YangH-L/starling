@@ -107,13 +107,16 @@ py::dict remember_outcome_dict(const starling::memoryops::RememberOutcome& resul
                                      "error_kind"_a = attempt.error_kind,
                                      "error_detail"_a = diagnostic_text(attempt.error_detail)));
         }
-        channel_outcomes[py::str(name)] = py::dict(
-            "status"_a = channel.status, "run_id"_a = channel.run_id,
-            "stored_count"_a = channel.stored_count, "replayed_count"_a = channel.replayed_count,
-            "stored_review_duplicates"_a = channel.stored_review_duplicates,
-            "filtered_by_reason"_a = channel.filtered_by_reason,
-            "failure_kind"_a = channel.failure_kind, "failure_detail"_a = diagnostic_text(channel.failure_detail),
-            "skip_reason"_a = channel.skip_reason, "attempts"_a = attempts);
+        channel_outcomes.attr("__setitem__")(
+            py::str(name),
+            py::dict(
+                "status"_a = channel.status, "run_id"_a = channel.run_id,
+                "stored_count"_a = channel.stored_count, "replayed_count"_a = channel.replayed_count,
+                "stored_review_duplicates"_a = channel.stored_review_duplicates,
+                "filtered_by_reason"_a = channel.filtered_by_reason,
+                "failure_kind"_a = channel.failure_kind,
+                "failure_detail"_a = diagnostic_text(channel.failure_detail),
+                "skip_reason"_a = channel.skip_reason, "attempts"_a = attempts));
     }
     return py::dict("engram_ref"_a = result.engram_ref,
                     "statement_ids"_a = result.statement_ids,
@@ -406,8 +409,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
               py::list result;
               for (const auto& outcome : outcomes) {
                   auto row = remember_outcome_dict(outcome);
-                  row["holder_id"] = outcome.holder_id;
-                  row["receipt"] = outcome.receipt;
+                  row.attr("__setitem__")("holder_id", outcome.holder_id);
+                  row.attr("__setitem__")("receipt", outcome.receipt);
                   result.append(std::move(row));
               }
               return result;

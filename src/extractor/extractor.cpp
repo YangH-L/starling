@@ -150,13 +150,13 @@ std::string extraction_failure_detail(const ExtractionLlmResult& result) {
 ExtractionChannelOutcome describe_extraction(const ExtractionLlmResult& result) {
     ExtractionChannelOutcome out;
     for (std::size_t i = 0; i < result.attempts.size(); ++i) {
-        const auto& rec = result.attempts[i];
+        const auto& rec = result.attempts.at(i);
         ExtractionAttemptDiagnostic diagnostic;
         diagnostic.attempt = rec.attempt;
         diagnostic.batch_index = rec.batch_index;
         diagnostic.terminal = rec.terminal;
         diagnostic.retry_scheduled = i + 1 < result.attempts.size()
-            && rec.batch_index == result.attempts[i + 1].batch_index;
+            && rec.batch_index == result.attempts.at(i + 1).batch_index;
         diagnostic.candidate_count = rec.parse.candidate_count;
         if (!rec.parse.errors.empty()) {
             const auto& error = rec.parse.errors.front();
@@ -173,8 +173,13 @@ ExtractionChannelOutcome describe_extraction(const ExtractionLlmResult& result) 
             if (!diagnostic.candidate_count) {
                 diagnostic.candidate_count = diagnostic.retained_count;
             }
-            diagnostic.status = diagnostic.retained_count > 0 ? "candidates"
-                : *diagnostic.candidate_count > 0 ? "filtered" : "empty";
+            if (diagnostic.retained_count > 0) {
+                diagnostic.status = "candidates";
+            } else if (*diagnostic.candidate_count > 0) {
+                diagnostic.status = "filtered";
+            } else {
+                diagnostic.status = "empty";
+            }
         }
         out.attempts.push_back(std::move(diagnostic));
     }

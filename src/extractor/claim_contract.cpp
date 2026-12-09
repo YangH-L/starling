@@ -1040,7 +1040,7 @@ ClaimParseResult parse_claim_response(std::string_view raw,std::string_view payl
         fields(root,claim_contract_catalog()["root_fields"].get<std::set<std::string>>());
         require(root.contains("schema_version") && root["schema_version"].is_number_integer() && root["schema_version"]==2,"schema_failure","schema_version must be 2");
         require(root.contains("statements") && root["statements"].is_array(),"schema_failure","statements must be array");
-        out.candidate_count = root["statements"].size();
+        out.candidate_count = root.at("statements").size();
         if (target_clause_ids != nullptr) {
             // Inspect all wire rows before any semantic filtering. Even a row
             // with an unauthorized holder cannot hide an out-of-batch source.
