@@ -280,7 +280,8 @@ void bind_06_extractor(pybind11::module_& m) {
           py::arg("payload"), py::arg("policy"));
     m.def("claim_source_units", &starling::extractor::claim_source_units, py::arg("payload"));
     m.def("claim_source_turn_payload", &starling::extractor::claim_source_turn_payload,
-          py::arg("turns_json"), py::arg("preserve_invalid_time")=false);
+          py::arg("turns_json"), py::arg("preserve_invalid_time")=false,
+          py::arg("allow_observer_only")=false, py::arg("require_explicit_tz")=true);
     m.def("claim_extraction_prompt", &starling::extractor::claim_extraction_prompt,
           py::arg("payload"), py::arg("holder"));
     m.def("claim_admission_prompt", &starling::extractor::claim_admission_prompt,

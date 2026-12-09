@@ -1,4 +1,5 @@
 #include "starling/tom/common_ground_subscriber.hpp"
+#include "starling/tom/common_ground.hpp"
 #include "starling/tom/common_ground_writer.hpp"
 #include "starling/neocortex/common_ground_container.hpp"
 
@@ -18,13 +19,13 @@
 namespace starling::tom {
 
 using starling::persistence::detail::bind_sv;
+using starling::persistence::detail::column_text_exact;
 using starling::persistence::detail::make_sqlite_error;
 using starling::persistence::StmtHandle;
 
 namespace {
 std::string col(sqlite3_stmt* h, int i) {
-    const char* t = reinterpret_cast<const char*>(sqlite3_column_text(h, i));
-    return t ? t : "";
+    return column_text_exact(h, i);
 }
 
 // Highest outbox sequence currently in bus_events (0 when empty).
@@ -154,7 +155,8 @@ int CommonGroundSubscriber::tick_one_batch(persistence::SqliteAdapter& adapter,
             sqlite3_stmt* raw = nullptr;
             if (sqlite3_prepare_v2(db,
                 "SELECT holder_id, subject_id, predicate, canonical_object_hash, polarity, "
-                "       COALESCE(scope_parties_json,'') FROM statements WHERE id=? AND tenant_id=?",
+                "       COALESCE(scope_parties_json,'') "
+                "FROM statements WHERE id=? AND tenant_id=?",
                 -1, &raw, nullptr) != SQLITE_OK)
                 throw make_sqlite_error(db, "cg_subscriber: load statement prepare");
             StmtHandle h(raw);
@@ -168,13 +170,18 @@ int CommonGroundSubscriber::tick_one_batch(persistence::SqliteAdapter& adapter,
         if (const auto parsed = schema::parse_common_ground_parties_json(sp_json))
             parties = *parsed;
         if (parties.size() < 2) continue;
+        if (!common_ground::statement_is_eligible_for_parties(
+                adapter, ev.tenant, ev.stmt_id, parties, now_iso,
+                /*include_volatile=*/true)) {
+            continue;
+        }
 
-        struct Match { std::string cg_id, asserter, polarity, parties_json; };
+        struct Match { std::string cg_id, stmt_id, asserter, polarity, parties_json; };
         std::vector<Match> matches;
         {
             sqlite3_stmt* raw = nullptr;
             if (sqlite3_prepare_v2(db,
-                "SELECT cg.id, st.holder_id, st.polarity, cg.parties_json "
+                "SELECT cg.id, cg.statement_id, st.holder_id, st.polarity, cg.parties_json "
                 "FROM common_ground cg "
                 "JOIN statements st ON st.id=cg.statement_id AND st.tenant_id=cg.tenant_id "
                 "WHERE cg.tenant_id=? AND cg.status='asserted_unack' "
@@ -188,7 +195,8 @@ int CommonGroundSubscriber::tick_one_batch(persistence::SqliteAdapter& adapter,
             bind_sv(h.get(), 4, hash);
             while (sqlite3_step(h.get()) == SQLITE_ROW)
                 matches.push_back({col(h.get(), 0), col(h.get(), 1),
-                                   col(h.get(), 2), col(h.get(), 3)});
+                                   col(h.get(), 2), col(h.get(), 3),
+                                   col(h.get(), 4)});
         }
 
         bool handled = false;
@@ -196,6 +204,11 @@ int CommonGroundSubscriber::tick_one_batch(persistence::SqliteAdapter& adapter,
             const auto match_parties =
                 schema::parse_common_ground_parties_json(m.parties_json);
             if (!match_parties || *match_parties != parties) continue;
+            if (!common_ground::statement_is_eligible_for_parties(
+                    adapter, ev.tenant, m.stmt_id, parties, now_iso,
+                    /*include_volatile=*/true)) {
+                continue;
+            }
             if (m.asserter == holder) continue;            // 同一方不算确认/repair
             if (m.polarity == polarity) writer.acknowledge(conn, m.cg_id, holder, now_iso);  // #1/#3
             else                        writer.repair(conn, m.cg_id, holder, now_iso);        // 矛盾
@@ -206,25 +219,29 @@ int CommonGroundSubscriber::tick_one_batch(persistence::SqliteAdapter& adapter,
         if (!handled) {
             writer.assert_(conn, ev.tenant, ev.stmt_id, parties, now_iso);
         }
-        // #2 共同在场推定：该 scope 下 asserted_unack 条目轮次+1，达 N=3 自动 grounded。
-        // 设计要求 perceived_by⊇parties；本期恒成立——extractor.cpp 在对话语境把
-        // perceived_by 设成与 scope_parties 同一 sorted pair，故此处不再单独校验。
+        // #2 共同在场推定：仅对共享权威/独立目击且未遗忘/拒绝的 asserted_unack
+        // 条目推进轮次，防止私密陈述通过共在场计数被错误 grounded。
         const std::string parties_js = schema::common_ground_parties_json(parties);
         {
             std::vector<std::string> scope_rows;
             sqlite3_stmt* raw = nullptr;
             if (sqlite3_prepare_v2(db,
-                "SELECT id, parties_json FROM common_ground "
-                "WHERE tenant_id=? AND status='asserted_unack'",
+                "SELECT cg.id, cg.statement_id, cg.parties_json "
+                "FROM common_ground cg "
+                "WHERE cg.tenant_id=? AND cg.status='asserted_unack'",
                 -1, &raw, nullptr) != SQLITE_OK)
                 throw make_sqlite_error(db, "cg_subscriber: select rounds scope prepare");
             StmtHandle h(raw);
             bind_sv(h.get(), 1, ev.tenant);
             while (sqlite3_step(h.get()) == SQLITE_ROW) {
                 const auto row_parties =
-                    schema::parse_common_ground_parties_json(col(h.get(), 1));
-                if (row_parties && *row_parties == parties)
+                    schema::parse_common_ground_parties_json(col(h.get(), 2));
+                if (row_parties && *row_parties == parties &&
+                    common_ground::statement_is_eligible_for_parties(
+                        adapter, ev.tenant, col(h.get(), 1), parties, now_iso,
+                        /*include_volatile=*/true)) {
                     scope_rows.push_back(col(h.get(), 0));
+                }
             }
 
             for (const auto& id : scope_rows) {
@@ -244,18 +261,26 @@ int CommonGroundSubscriber::tick_one_batch(persistence::SqliteAdapter& adapter,
             }
         }
         {
-            // 达 N=3 → grounded（co-presence），逐条 acknowledge 走审计 + grounded_at。
+            // 达 N=3 → grounded（co-presence），逐条 acknowledge 前核对 statement witness 与状态。
             std::vector<std::string> due;
             sqlite3_stmt* raw = nullptr;
             if (sqlite3_prepare_v2(db,
-                "SELECT id FROM common_ground WHERE tenant_id=? AND status='asserted_unack' "
-                "AND parties_json=? AND rounds_since_assert >= 3",
+                "SELECT cg.id, cg.statement_id "
+                "FROM common_ground cg "
+                "WHERE cg.tenant_id=? AND cg.status='asserted_unack' "
+                "  AND cg.parties_json=? AND cg.rounds_since_assert >= 3",
                 -1, &raw, nullptr) != SQLITE_OK)
                 throw make_sqlite_error(db, "cg_subscriber: copresence select prepare");
             StmtHandle h(raw);
             bind_sv(h.get(), 1, ev.tenant);
             bind_sv(h.get(), 2, parties_js);
-            while (sqlite3_step(h.get()) == SQLITE_ROW) due.push_back(col(h.get(), 0));
+            while (sqlite3_step(h.get()) == SQLITE_ROW) {
+                if (common_ground::statement_is_eligible_for_parties(
+                        adapter, ev.tenant, col(h.get(), 1), parties, now_iso,
+                        /*include_volatile=*/true)) {
+                    due.push_back(col(h.get(), 0));
+                }
+            }
             for (const auto& id : due) writer.acknowledge(conn, id, "copresence", now_iso);
         }
         rebuilt.emplace_back(ev.tenant, schema::common_ground_ref(parties));

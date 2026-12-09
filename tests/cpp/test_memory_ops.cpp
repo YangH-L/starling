@@ -7,13 +7,16 @@
 #include "starling/embedding/embedding_adapter.hpp"
 #include "starling/extractor/fake_llm_adapter.hpp"
 #include "starling/governance/write_gate.hpp"
+#include "starling/memory/memory_events.hpp"
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/stmt.hpp"
 #include "starling/runtime_health.hpp"
+#include "starling/vector/source_vector_index.hpp"
 #include "starling/vector/vector_index.hpp"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 #include <sqlite3.h>
 #include <unistd.h>
 
@@ -28,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 namespace starling::memoryops {
@@ -536,6 +540,217 @@ TEST(MemoryOps, EmbedPendingContinuesPastBatchWithPartialFailure) {
         "SELECT COUNT(*) FROM statement_vectors WHERE status='embedded'"), 40);
 }
 
+namespace {
+
+class CountingSourceEmbedder final : public embedding::EmbeddingAdapter {
+public:
+    enum class Mode { Succeed, AlwaysDown, PermanentWithPoison };
+    explicit CountingSourceEmbedder(Mode mode = Mode::Succeed, std::string poison_text = {})
+        : mode_(mode), poison_text_(std::move(poison_text)) {}
+
+    embedding::EmbeddingResult embed(std::string_view text) override {
+        ++embed_calls;
+        if (mode_ == Mode::AlwaysDown) {
+            throw embedding::EmbeddingError("down");
+        }
+        if (mode_ == Mode::PermanentWithPoison && text == poison_text_) {
+            throw std::runtime_error("poison unit");
+        }
+        return inner_.embed(text);
+    }
+
+    std::vector<embedding::EmbeddingResult> embed_batch(
+            const std::vector<std::string>& texts) override {
+        ++embed_batch_calls;
+        if (mode_ == Mode::AlwaysDown) {
+            throw embedding::EmbeddingError("batch down");
+        }
+        if (mode_ == Mode::PermanentWithPoison) {
+            throw std::runtime_error("permanent_batch");
+        }
+        std::vector<embedding::EmbeddingResult> out;
+        out.reserve(texts.size());
+        for (const auto& text : texts) {
+            out.push_back(inner_.embed(text));
+        }
+        return out;
+    }
+
+    int dim() const override { return inner_.dim(); }
+    std::string model() const override { return inner_.model(); }
+
+    int embed_calls = 0;
+    int embed_batch_calls = 0;
+
+private:
+    Mode mode_;
+    std::string poison_text_;
+    embedding::StubEmbeddingAdapter inner_{8};
+};
+
+void seed_pending_source_units(persistence::SqliteAdapter& adapter, int count) {
+    nlohmann::json turns = nlohmann::json::array();
+    for (int idx = 0; idx < count; ++idx) {
+        turns.push_back({
+            {"speaker", "alice"},
+            {"text", "source utterance number " + std::to_string(idx)},
+            {"session_id", "scene-drain"},
+            {"turn_index", idx},
+            {"audience", {"alice", "bob"}},
+            {"turn_id", nullptr},
+            {"observed_at", "2026-06-11T10:00:00Z"},
+            {"provenance", "source_time"},
+        });
+    }
+    const auto res = retain_shared_source_event(
+        adapter, "default", "ev-src-" + std::to_string(count), {"alice", "bob"},
+        turns.dump(), "", "2026-06-11T10:00:00Z");
+    ASSERT_EQ(res.outcome, "accepted");
+    ASSERT_EQ(res.turns, static_cast<std::size_t>(count));
+}
+
+}  // namespace
+
+TEST(EmbedPending, DrainsOver32SourceUnitsWithEmbedBatch) {
+    auto a = make_adapter();
+    constexpr int kUnits = 45;
+    const int batch_size = embedding::WorkerConfig().batch_size;
+    ASSERT_GT(kUnits, batch_size);
+    ASSERT_NO_FATAL_FAILURE(seed_pending_source_units(*a, kUnits));
+
+    CountingSourceEmbedder emb(CountingSourceEmbedder::Mode::Succeed);
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex source_idx;
+    embedding::EmbeddingWorker worker(*a, emb, stmt_idx, {}, &source_idx);
+
+    const auto out = embed_pending(*a, worker, "2026-06-11T10:05:00Z");
+    EXPECT_EQ(out.embedded, 0);
+    EXPECT_EQ(out.failed, 0);
+    EXPECT_EQ(out.source_embedded, kUnits);
+    EXPECT_EQ(out.source_failed, 0);
+    const int expected_batches = (kUnits + batch_size - 1) / batch_size;
+    EXPECT_EQ(emb.embed_batch_calls, expected_batches);
+    EXPECT_EQ(emb.embed_calls, 0);
+    EXPECT_EQ(row_count(a->connection(),
+        "SELECT COUNT(*) FROM source_unit_vectors WHERE status='embedded'"), kUnits);
+
+    const auto again = embed_pending(*a, worker, "2026-06-11T10:05:01Z");
+    EXPECT_EQ(again.embedded, 0);
+    EXPECT_EQ(again.failed, 0);
+    EXPECT_EQ(again.source_embedded, 0);
+    EXPECT_EQ(again.source_failed, 0);
+    EXPECT_EQ(emb.embed_batch_calls, expected_batches);
+}
+
+TEST(EmbedPending, ReportsSourceFailed) {
+    auto a = make_adapter();
+    constexpr int kUnits = 40;
+    const int batch_size = embedding::WorkerConfig().batch_size;
+    ASSERT_NO_FATAL_FAILURE(seed_pending_source_units(*a, kUnits));
+
+    CountingSourceEmbedder emb(CountingSourceEmbedder::Mode::AlwaysDown);
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex source_idx;
+    embedding::EmbeddingWorker worker(*a, emb, stmt_idx, {}, &source_idx);
+
+    const auto out = embed_pending(*a, worker, "2026-06-11T10:05:00Z");
+    EXPECT_EQ(out.embedded, 0);
+    EXPECT_EQ(out.failed, 0);
+    EXPECT_EQ(out.source_embedded, 0);
+    EXPECT_EQ(out.source_failed, batch_size);
+    EXPECT_EQ(emb.embed_batch_calls, 1);
+    EXPECT_EQ(emb.embed_calls, 0);
+    EXPECT_EQ(row_count(a->connection(),
+        "SELECT MAX(retry_count) FROM source_unit_vectors WHERE status='failed'"), 1);
+}
+
+TEST(EmbedPending, DrainsMixedStatementsAndSourceUnits) {
+    auto a = make_adapter();
+    ASSERT_NO_FATAL_FAILURE(seed_pending_statements(*a, 2));
+    ASSERT_NO_FATAL_FAILURE(seed_pending_source_units(*a, 45));
+
+    CountingSourceEmbedder emb(CountingSourceEmbedder::Mode::Succeed);
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex source_idx;
+    embedding::EmbeddingWorker worker(*a, emb, stmt_idx, {}, &source_idx);
+
+    const auto out = embed_pending(*a, worker, "2026-06-11T10:05:00Z");
+    EXPECT_EQ(out.embedded, 2);
+    EXPECT_EQ(out.failed, 0);
+    EXPECT_EQ(out.source_embedded, 45);
+    EXPECT_EQ(out.source_failed, 0);
+    EXPECT_EQ(emb.embed_calls, 0);
+}
+
+TEST(EmbedPending, ContinuesPastPartialSourceFailureAndStopsAtMaxRetry) {
+    auto a = make_adapter();
+    constexpr int kUnits = 40;
+    ASSERT_NO_FATAL_FAILURE(seed_pending_source_units(*a, kUnits));
+
+    CountingSourceEmbedder emb(CountingSourceEmbedder::Mode::PermanentWithPoison,
+                               "source utterance number 0");
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex source_idx;
+    embedding::EmbeddingWorker worker(*a, emb, stmt_idx, {}, &source_idx);
+
+    const auto out = embed_pending(*a, worker, "2026-06-11T10:05:00Z");
+    EXPECT_EQ(out.embedded, 0);
+    EXPECT_EQ(out.failed, 0);
+    EXPECT_EQ(out.source_embedded, kUnits - 1);
+    EXPECT_EQ(out.source_failed, embedding::WorkerConfig().max_retry);
+    EXPECT_EQ(row_count(a->connection(),
+        "SELECT COUNT(*) FROM source_unit_vectors WHERE status='embedded'"), kUnits - 1);
+    EXPECT_EQ(row_count(a->connection(),
+        "SELECT COUNT(*) FROM source_unit_vectors WHERE status='failed' AND retry_count=3"), 1);
+
+    // P2 #2 + P2 #5: Subsequent embed_pending call with 0 new work keeps attempt failure counts at 0
+    // while surfacing live exhausted counts separately until the underlying row is forgotten/erased.
+    const auto repeat = embed_pending(*a, worker, "2026-06-11T10:06:00Z");
+    EXPECT_EQ(repeat.embedded, 0);
+    EXPECT_EQ(repeat.source_embedded, 0);
+    EXPECT_EQ(repeat.source_failed, 0);
+    EXPECT_EQ(repeat.source_exhausted, 1);
+
+    // Same for exhausted statement vectors: retry_count >= max_retry surfaces in exhausted,
+    // and disappears from exhausted once the failed statement is forgotten.
+    ASSERT_NO_FATAL_FAILURE(seed_pending_statements(*a, 1));
+    ScriptedEmbedder stmt_down(ScriptedEmbedder::Mode::AlwaysDown);
+    embedding::EmbeddingWorker stmt_worker(*a, stmt_down, stmt_idx);
+    for (int i = 0; i < embedding::WorkerConfig().max_retry; ++i) {
+        (void)embed_pending(*a, stmt_worker, "2026-06-11T10:07:0" + std::to_string(i) + "Z");
+    }
+    ASSERT_EQ(row_count(a->connection(),
+        "SELECT COUNT(*) FROM statement_vectors WHERE status='failed' AND retry_count>=3"), 1);
+    const auto stmt_repeat = embed_pending(*a, stmt_worker, "2026-06-11T10:08:00Z");
+    EXPECT_EQ(stmt_repeat.failed, 0);
+    EXPECT_EQ(stmt_repeat.exhausted, 1);
+    EXPECT_EQ(stmt_repeat.source_exhausted, 0);   // stmt_worker has source lane disabled
+
+    // With a source-aware worker, both live exhausted counts appear while failures stay 0.
+    embedding::EmbeddingWorker both_worker(*a, stmt_down, stmt_idx, {}, &source_idx);
+    const auto both_repeat = embed_pending(*a, both_worker, "2026-06-11T10:08:30Z");
+    EXPECT_EQ(both_repeat.failed, 0);
+    EXPECT_EQ(both_repeat.source_failed, 0);
+    EXPECT_EQ(both_repeat.exhausted, 1);
+    EXPECT_EQ(both_repeat.source_exhausted, 1);
+
+    // Forgetting the failed statement and erasing the failed source engram drops exhausted counts to 0.
+    std::string failed_stmt_id;
+    {
+        persistence::Stmt st(a->connection().raw(), "SELECT id FROM statements LIMIT 1");
+        ASSERT_TRUE(st.step_row());
+        failed_stmt_id = reinterpret_cast<const char*>(sqlite3_column_text(st.raw(), 0));
+    }
+    ASSERT_EQ(forget(*a, "default", {failed_stmt_id}, "2026-06-11T10:09:00Z"), 1);
+    a->connection().exec("UPDATE engrams SET erased_at='2026-06-11T10:09:00Z'");
+    const auto after_cleanup = embed_pending(*a, stmt_worker, "2026-06-11T10:10:00Z");
+    EXPECT_EQ(after_cleanup.failed, 0);
+    EXPECT_EQ(after_cleanup.exhausted, 0);
+    const auto src_after_cleanup = embed_pending(*a, worker, "2026-06-11T10:10:01Z");
+    EXPECT_EQ(src_after_cleanup.source_failed, 0);
+    EXPECT_EQ(src_after_cleanup.source_exhausted, 0);
+}
+
 // ── 设置页「危险区」:clear_tenant ───────────────────────────────────────────
 // 钉:单租户物理清空(保留 self 认知体)、其他租户零影响、无悬空外键、写门、
 // 新增租户作用域表必须纳入删除清单、清空后同文本重新 remember 是全新 accepted。
@@ -731,6 +946,132 @@ TEST(ClearTenant, RememberStartsFreshAfterClear) {
     EXPECT_FALSE(again.statement_ids.empty());
     EXPECT_GE(count_rows(adapter->connection(),
         "SELECT COUNT(*) FROM statements WHERE tenant_id='default'"), 1);
+}
+
+namespace {
+
+class PartialFailVectorIndex final : public vector::VectorIndex {
+public:
+    std::unordered_set<std::string> ext_ids{"mirror-ok", "ext-ok", "fail-mirror", "fail-external"};
+    std::unordered_set<std::string> skipped_seen;
+
+    void insert(persistence::Connection& /*conn*/, std::string_view stmt_id,
+                std::string_view /*tenant_id*/, const std::vector<float>& /*vec*/) override {
+        ext_ids.insert(std::string(stmt_id));
+    }
+
+    std::vector<vector::ScoredId> search_topk(persistence::Connection& /*conn*/,
+                                              const std::vector<float>& /*query*/, int /*k*/,
+                                              const vector::SearchScope& /*scope*/) override {
+        return {};
+    }
+
+    void remove(persistence::Connection& conn, std::string_view stmt_id,
+                std::string_view tenant_id) override {
+        persistence::Stmt tomb(
+            conn.raw(),
+            "INSERT INTO zvec_vectors(tenant_id, stmt_id, vector_blob, deleted) "
+            "VALUES(?1, ?2, X'', 1) "
+            "ON CONFLICT(tenant_id, stmt_id) DO UPDATE SET vector_blob=X'', deleted=1");
+        tomb.bind(tenant_id, stmt_id);
+        tomb.step_done();
+        if (stmt_id == "fail-mirror") {
+            throw std::runtime_error("simulated mirror external delete failure");
+        }
+        ext_ids.erase(std::string(stmt_id));
+    }
+
+    std::size_t clear_tenant_external(
+            std::string_view /*tenant_id*/,
+            std::size_t* failed_out,
+            const std::unordered_set<std::string>* skip_stmt_ids) override {
+        std::size_t removed = 0;
+        std::size_t failed = 0;
+        for (auto it = ext_ids.begin(); it != ext_ids.end();) {
+            if (skip_stmt_ids != nullptr && skip_stmt_ids->contains(*it)) {
+                skipped_seen.insert(*it);
+                ++it;
+                continue;
+            }
+            if (*it == "fail-external" || *it == "fail-mirror") {
+                ++failed;
+                ++it;
+                continue;
+            }
+            it = ext_ids.erase(it);
+            ++removed;
+        }
+        if (failed_out != nullptr) {
+            *failed_out += failed;
+        } else if (failed > 0) {
+            throw std::runtime_error("external clear failed");
+        }
+        return removed;
+    }
+};
+
+}  // namespace
+
+TEST(ClearTenant, PreservesFailedMirrorTombstoneAndReportsPartialExternalFailures) {
+    auto adapter = make_adapter();
+    auto& conn = adapter->connection();
+    PartialFailVectorIndex idx;
+    conn.exec(
+        "INSERT INTO zvec_vectors(tenant_id, stmt_id, vector_blob, deleted) VALUES"
+        "('default', 'mirror-ok', X'01', 0),"
+        "('default', 'fail-mirror', X'02', 0);");
+
+    const auto out = clear_tenant(*adapter, "default", &idx);
+    EXPECT_EQ(out.vectors_removed, 2);
+    EXPECT_EQ(out.vector_remove_failed, 2);
+    EXPECT_TRUE(idx.skipped_seen.contains("fail-mirror"));
+    EXPECT_EQ(idx.ext_ids, (std::unordered_set<std::string>{"fail-mirror", "fail-external"}));
+
+    EXPECT_EQ(count_rows(conn, "SELECT COUNT(*) FROM zvec_vectors WHERE tenant_id='default'"), 1);
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM zvec_vectors WHERE tenant_id='default' AND stmt_id='fail-mirror' AND deleted=1"),
+        1);
+}
+
+namespace {
+
+class MultiBatchSweepFailVectorIndex final : public vector::VectorIndex {
+public:
+    void insert(persistence::Connection& /*conn*/, std::string_view /*stmt_id*/,
+                std::string_view /*tenant_id*/, const std::vector<float>& /*vec*/) override {}
+
+    std::vector<vector::ScoredId> search_topk(persistence::Connection& /*conn*/,
+                                              const std::vector<float>& /*query*/, int /*k*/,
+                                              const vector::SearchScope& /*scope*/) override {
+        return {};
+    }
+
+    void remove(persistence::Connection& /*conn*/, std::string_view /*stmt_id*/,
+                std::string_view /*tenant_id*/) override {}
+
+    std::size_t clear_tenant_external(
+            std::string_view /*tenant_id*/,
+            std::size_t* failed_out,
+            const std::unordered_set<std::string>* /*skip_stmt_ids*/) override {
+        // Batch 1 deletes 3 external keys and records 2 failed keys; batch 2 query fails (+1).
+        const std::size_t removed = 3U;
+        const std::size_t failed_keys_count = 2U;
+        if (failed_out != nullptr) {
+            *failed_out += failed_keys_count + 1U;
+            return removed;
+        }
+        throw std::runtime_error("batch-2 query failed");
+    }
+};
+
+}  // namespace
+
+TEST(ClearTenant, PreservesBatch1RemovedAndFailedCountsWhenBatch2SweepFails) {
+    auto adapter = make_adapter();
+    MultiBatchSweepFailVectorIndex idx;
+    const auto out = clear_tenant(*adapter, "default", &idx);
+    EXPECT_EQ(out.vectors_removed, 3);
+    EXPECT_EQ(out.vector_remove_failed, 3);
 }
 
 // ── backup_to:VACUUM INTO 加只读 integrity_check ────────────────────────────
@@ -980,6 +1321,32 @@ TEST(BackupTo, CopyOfCopyIsStable) {
         EXPECT_EQ(read_only_scalar(dir.path() / "copy1.db", sql),
                   read_only_scalar(dir.path() / "copy2.db", sql)) << sql;
     }
+}
+
+TEST(MemoryOps, RejectsInteriorControlBytesBeforeAnyEngramOrOutboxWrite) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    extractor::FakeLLMAdapter llm;
+    llm.set_default_response(extractor::LLMResponse{.raw_xml = kCannedJson, .ok = true});
+
+    auto check_rejected_cleanly = [&](RememberParams bad) {
+        EXPECT_THROW((void)remember_prepare(*a, bad), std::invalid_argument);
+        EXPECT_THROW((void)remember(*a, llm, "", bad), std::invalid_argument);
+        EXPECT_EQ(row_count(conn, "SELECT COUNT(*) FROM engrams"), 0);
+        EXPECT_EQ(row_count(conn, "SELECT COUNT(*) FROM bus_events"), 0);
+    };
+
+    auto bad_holder = params("hello");
+    bad_holder.holder_id = "ali\x01" "ce";
+    check_rejected_cleanly(bad_holder);
+
+    auto bad_interlocutor = params("hello");
+    bad_interlocutor.interlocutor = "bo\nb";
+    check_rejected_cleanly(bad_interlocutor);
+
+    auto bad_audience = params("hello");
+    bad_audience.audience = {"cog-self", "bo\x01" "b"};
+    check_rejected_cleanly(bad_audience);
 }
 
 }  // namespace starling::memoryops

@@ -119,7 +119,7 @@ TEST(EpisodicEventStore, UpsertOverwritesAndNullRoundTrips) {
 }
 
 // Task 2.2(b):两条 OCCURRED 主题 "ball" 事件,events_for_theme 按 seq 返回二者。
-// Task 2.2(c):latest_event_location 取最高 seq 的 location。
+// Task 2.2(c):latest_event_location 取最新事件的 location。
 TEST(EpisodicEventStore, EventsForThemeOrderedAndLatestLocation) {
     auto a = make_adapter();
     auto& conn = a->connection();
@@ -164,6 +164,50 @@ TEST(EpisodicEventStore, EventsForThemeOrderedAndLatestLocation) {
     EXPECT_EQ(store.latest_event_location("default", "ball"), "box");
     EXPECT_EQ(store.latest_event_location("default", "cup"), "shelf");
     EXPECT_EQ(store.latest_event_location("default", "absent"), "");
+}
+
+TEST(EpisodicEventStore, LatestLocationOrdersAcrossBatchesBeforeLocalSequence) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    seed_occurred(conn, "old", "pass", "2026-11-02T08:00:00Z");
+    seed_occurred(conn, "new", "pass", "2026-11-02T09:00:00Z");
+    EpisodicEventStore store(conn);
+    store.upsert({.statement_id = "old", .tenant_id = "default", .seq = 9, .location = "cubby"});
+    store.upsert({.statement_id = "new", .tenant_id = "default", .seq = 1, .location = "security desk"});
+    EXPECT_EQ(store.latest_event_location("default", "pass"), "security desk");
+}
+
+TEST(EpisodicEventStore, LatestLocationDistinguishesOccurrenceFromLaterReports) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    seed_occurred(conn, "new-event", "parcel", "2026-11-02T10:00:00Z");
+    seed_occurred(conn, "late-report", "parcel", "2026-11-02T13:00:00Z");
+    EpisodicEventStore store(conn);
+    store.upsert({.statement_id = "new-event", .tenant_id = "default", .seq = 1,
+                  .event_time = "2026-11-02T10:00:00Z", .location = "porch"});
+    store.upsert({.statement_id = "late-report", .tenant_id = "default", .seq = 4,
+                  .event_time = "2026-11-02T09:00:00Z", .location = "loading dock"});
+    EXPECT_EQ(store.latest_event_location("default", "parcel"), "porch");
+}
+
+TEST(EpisodicEventStore, LatestLocationDoesNotInventOrderForTiedObservations) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    seed_occurred(conn, "one", "glasses");
+    seed_occurred(conn, "two", "glasses");
+    EpisodicEventStore store(conn);
+    store.upsert({.statement_id = "one", .tenant_id = "default", .seq = 1,
+                  .event_time = "now", .location = "table"});
+    store.upsert({.statement_id = "two", .tenant_id = "default", .seq = 1, .location = "counter"});
+    EXPECT_EQ(store.latest_event_location("default", "glasses"), "");
+    store.upsert({.statement_id = "two", .tenant_id = "default", .seq = 2, .location = "counter"});
+    // Different sources can each have a seq=1, 2, …; those sequences do not
+    // establish which of the two equally timed observations happened last.
+    EXPECT_EQ(store.latest_event_location("default", "glasses"), "");
+    ASSERT_EQ(sqlite3_exec(conn.raw(),
+        "UPDATE statements SET evidence_json=(SELECT evidence_json FROM statements WHERE id='one') "
+        "WHERE id='two'", nullptr, nullptr, nullptr), SQLITE_OK);
+    EXPECT_EQ(store.latest_event_location("default", "glasses"), "counter");
 }
 
 }  // namespace starling::store

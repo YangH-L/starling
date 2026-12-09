@@ -48,7 +48,14 @@ struct PredicateCatalog {
 // evidence inventory, not a linguistic clause parser.
 std::string claim_source_units(std::string_view payload);
 // Render validated source-owned metadata; bindings pass JSON without reimplementing it.
-std::string claim_source_turn_payload(std::string_view turns_json, bool preserve_invalid_time = false);
+std::string claim_source_turn_payload(std::string_view turns_json,
+                                      bool preserve_invalid_time = false,
+                                      bool allow_observer_only = false,
+                                      bool require_explicit_tz = true);
+// Parses an ISO-8601 timestamp with explicit UTC 'Z' or numeric offset and optional
+// fractional seconds (1-9 digits), normalizing to canonical UTC `YYYY-MM-DDTHH:MM:SS(.frac)?Z`
+// with trailing fractional zeros stripped. Returns std::nullopt on missing timezone or invalid time.
+std::optional<std::string> normalize_explicit_utc_time(std::string_view value);
 // Shared calendar validation for explicit native query/registration timestamps.
 bool claim_is_explicit_utc_time(const std::string& value);
 // Shared strict parser for model envelopes and native stored evidence.

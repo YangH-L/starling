@@ -550,6 +550,74 @@ TEST(ReconsolidationEngine, Pr1aRecallDoesNotDiluteConflictEvidence) {
     EXPECT_EQ(agg.path, ArbitrationPath::SevereContradict);
 }
 
+TEST(ReconsolidationEngine, DueCloseRollsBackWhenPendingCleanupFails) {
+    auto adapter = open_fresh(); auto& conn = adapter->connection();
+    ReconsolidationEngine engine(*adapter); seed_stmt(conn.raw(), "retry");
+    constexpr auto now = "2026-05-27T10:00:00Z";
+    for (int i = 0; i < 2; ++i)
+        engine.reconsolidate(conn, "retry", "belief.conflict", "retry-" + std::to_string(i), 1.0, now);
+    conn.exec("CREATE TRIGGER fail_evidence_cleanup BEFORE DELETE ON reconsolidation_pending_evidence "
+              "BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+    EXPECT_EQ(engine.close_due_windows(conn, "2026-05-27T10:30:00Z"), 0);
+    EXPECT_EQ(scol(conn.raw(), "SELECT status FROM reconsolidation_windows"), "open");
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM reconsolidation_pending_evidence"), 1);
+    EXPECT_EQ(scol(conn.raw(), "SELECT consolidation_state FROM statements WHERE id='retry'"), "consolidated");
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM statements"), 1);
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM statement_edges"), 0);
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM bus_events"), 0);
+    conn.exec("DROP TRIGGER fail_evidence_cleanup");
+    EXPECT_EQ(engine.close_due_windows(conn, "2026-05-27T10:30:00Z"), 1);
+    EXPECT_EQ(engine.close_due_windows(conn, "2026-05-27T10:30:00Z"), 0);
+    EXPECT_EQ(scol(conn.raw(), "SELECT status FROM reconsolidation_windows"), "closed");
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM reconsolidation_pending_evidence"), 0);
+    EXPECT_EQ(scol(conn.raw(), "SELECT consolidation_state FROM statements WHERE id='retry'"), "archived");
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM statements WHERE supersedes_id='retry'"), 1);
+}
+
+TEST(ReconsolidationEngine, DueArbitrationFailureUsesExistingFallback) {
+    auto adapter = open_fresh(); auto& conn = adapter->connection();
+    ReconsolidationEngine engine(*adapter); seed_stmt(conn.raw(), "fallback");
+    constexpr auto now = "2026-05-27T10:00:00Z";
+    conn.exec("UPDATE statements SET consolidation_state='replaying_reconsolidating' WHERE id='fallback'");
+    for (int i = 0; i < 2; ++i)
+        engine.reconsolidate(conn, "fallback", "belief.conflict", "fallback-" + std::to_string(i), 1.0, now);
+    conn.exec("CREATE TRIGGER fail_archive_event BEFORE INSERT ON bus_events "
+              "WHEN NEW.event_type='statement.archived' BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+    EXPECT_EQ(engine.close_due_windows(conn, "2026-05-27T10:30:00Z"), 1);
+    EXPECT_EQ(scol(conn.raw(), "SELECT status FROM reconsolidation_windows"), "closed");
+    EXPECT_EQ(scol(conn.raw(), "SELECT consolidation_state FROM statements WHERE id='fallback'"), "consolidated");
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM statements"), 1);
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM statement_edges"), 0);
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM bus_events"), 0);
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM reconsolidation_pending_evidence"), 0);
+}
+
+TEST(ReconsolidationEngine, MildEvidenceCannotReviveTerminalStatements) {
+    auto adapter = open_fresh(); auto& conn = adapter->connection();
+    ReconsolidationEngine engine(*adapter);
+    constexpr auto now = "2026-05-27T10:00:00Z";
+    for (const auto* state : {"archived", "forgotten"}) {
+        seed_stmt(conn.raw(), state);
+        engine.reconsolidate(conn, state, "belief.conflict", "open", 0.5, now);
+        engine.reconsolidate(conn, state, "belief.conflict", "evidence", 0.5, now);
+        conn.exec("UPDATE statements SET consolidation_state='" + std::string(state) +
+                  "' WHERE id='" + state + "'");
+        engine.reconsolidate(conn, state, "belief.conflict", "late", 0.5, now);
+        EXPECT_EQ(aggregate_evidence(conn, state, "default").summary_hash, "agg-1");
+    }
+    EXPECT_EQ(engine.close_due_windows(conn, "2026-05-27T10:30:00Z"), 2);
+    for (const auto* state : {"archived", "forgotten"}) {
+        EXPECT_EQ(scol(conn.raw(), "SELECT consolidation_state FROM statements WHERE id='" +
+                                   std::string(state) + "'"), state);
+        EXPECT_EQ(scol(conn.raw(), "SELECT confidence FROM statements WHERE id='" +
+                                   std::string(state) + "'"), "0.7");
+        engine.reconsolidate(conn, state, "belief.conflict", "after-due", 0.5, now);
+    }
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM reconsolidation_windows WHERE status='open'"), 0);
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM reconsolidation_pending_evidence"), 0);
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM bus_events"), 0);
+}
+
 TEST(ReconsolidationEngine, Pr1aForceCloseAlsoClearsPending) {
     auto adapter = open_fresh(); auto& conn = adapter->connection();
     ReconsolidationEngine engine(*adapter); seed_stmt(conn.raw(), "force");

@@ -10,26 +10,141 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import contextmanager
+from collections.abc import Iterator, Sequence
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from starling import _core
 
 
+class _CoreRoRow:
+    """DB-API `sqlite3.Row`-compatible immutable row returned by `_CoreRoCursor`.
+
+    Matches `sqlite3.Row`: `dict(row)` uses `keys()` + `row[name]`, while
+    iteration / tuple unpacking yields column values in positional order.
+    """
+
+    __slots__ = ("_cols", "_col_index", "_values")
+
+    def __init__(
+        self,
+        cols: tuple[str, ...],
+        col_index: dict[str, int],
+        values: tuple[Any, ...],
+    ) -> None:
+        self._cols = cols
+        self._col_index = col_index
+        self._values = values
+
+    def keys(self) -> tuple[str, ...]:
+        return self._cols
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._values)
+
+    def __getitem__(self, key: int | slice | str) -> Any:
+        if isinstance(key, str):
+            return self._values[self._col_index[key]]
+        return self._values[key]
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _CoreRoRow):
+            return self._cols == other._cols and self._values == other._values
+        if isinstance(other, tuple):
+            return self._values == other
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"_CoreRoRow({dict(self)!r})"
+
+
+class _CoreRoCursor:
+    """Minimal DB-API read-only cursor backed by C++ `_core.ReadOnlyConnection`."""
+
+    __slots__ = ("_rows", "_pos")
+
+    def __init__(self, cols: tuple[str, ...], rows: list[tuple[Any, ...]]) -> None:
+        col_index = {name: idx for idx, name in enumerate(cols)}
+        self._rows = [_CoreRoRow(cols, col_index, row) for row in rows]
+        self._pos = 0
+
+    def fetchone(self) -> _CoreRoRow | None:
+        if self._pos >= len(self._rows):
+            return None
+        row = self._rows[self._pos]
+        self._pos += 1
+        return row
+
+    def fetchall(self) -> list[_CoreRoRow]:
+        out = self._rows[self._pos :]
+        self._pos = len(self._rows)
+        return out
+
+    def __iter__(self) -> Iterator[_CoreRoRow]:
+        while True:
+            row = self.fetchone()
+            if row is None:
+                return
+            yield row
+
+
+class _CoreRoConnection:
+    """Read-only connection delegating SQL execution to C++ `_core.ReadOnlyConnection`.
+
+    Using Starling's own linked `libsqlite3` avoids loading a second SQLite copy
+    (Python's bundled `_sqlite3`) against C++-owned WAL world databases in the same
+    process (macOS/Linux dual-libsqlite3 WAL `-shm` SIGBUS hazard).
+    """
+
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw: Any) -> None:
+        self._raw = raw
+
+    @property
+    def immutable(self) -> bool:
+        return bool(self._raw.immutable)
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> _CoreRoCursor:
+        try:
+            cols, rows = self._raw.query(sql, tuple(params))
+        except _core.SqliteError as exc:
+            raise sqlite3.OperationalError(str(exc)) from None
+        return _CoreRoCursor(cols, rows)
+
+    def close(self) -> None:
+        self._raw.close()
+
+
 @contextmanager
 def open_ro(db_path: str, frozen: bool = False):
-    # 裁定 R36：URI 取自 C++（_core.read_only_uri）。frozen 默认 False（普通 mode=ro，别的连接可以照常写，读事务
-    # 一致）。只读打开的世界（种子、只读、可回收）由调用方传 _core.world_read_only_frozen(record)=True：WAL 头、
-    # 旁边没有 -wal/-shm 时走 immutable=1，不在库旁边新建文件。
-    uri = _core.read_only_uri(str(db_path), frozen=frozen)
-    conn = sqlite3.connect(uri, uri=True)
+    # 裁定 R36 + single-libsqlite3 守卫：经 C++ `_core.read_only_uri` 与 `_core.ReadOnlyConnection.open`
+    # 走与写者同一份 `libsqlite3`（同 `Connection::open_read_only` + `PRAGMA query_only = ON`），
+    # 彻底避免同进程 Python 内置 `sqlite3` 与 C++ `libsqlite3` 并发触碰 WAL `-shm` 导致 SIGBUS。
+    _core.read_only_uri(str(db_path), frozen=frozen)
     try:
-        conn.execute("PRAGMA query_only = ON")
-        conn.row_factory = sqlite3.Row
+        raw = _core.ReadOnlyConnection.open(str(db_path), frozen=frozen)
+    except _core.SqliteError as exc:
+        raise sqlite3.OperationalError(str(exc)) from None
+    conn = _CoreRoConnection(raw)
+    try:
         yield conn
     finally:
         conn.close()
+
+
+@contextmanager
+def _open_host_metrics_ro(metrics_db: Path):
+    """Read-only opener for host-only `metrics.db` (written exclusively by Python `sqlite3`)."""
+    with closing(sqlite3.connect(f"file:{metrics_db}?mode=ro", uri=True)) as conn:
+        conn.execute("PRAGMA query_only = ON")
+        conn.row_factory = sqlite3.Row
+        yield conn
 
 
 def _rows(conn, sql: str, params: tuple = ()) -> list[dict]:
@@ -1094,7 +1209,7 @@ def metrics_embed_depth(db_path: str, since_iso: str, bucket_s: int) -> dict:
     if not mp.exists():
         return {"series": []}
     since_dt = _parse_iso(since_iso)
-    with open_ro(str(mp)) as conn:
+    with _open_host_metrics_ro(mp) as conn:
         rows = _rows(conn, "SELECT ts, backlog, embedded FROM embed_depth_samples ORDER BY ts")
     buckets: dict = {}
     for r in rows:

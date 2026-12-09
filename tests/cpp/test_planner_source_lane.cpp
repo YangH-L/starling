@@ -25,8 +25,10 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
+#include <unistd.h>
 
 #include <cmath>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -507,6 +509,318 @@ TEST(PlannerSourceLane, Pr1aOriginalOnlyReceiptIsSufficient) {
     ASSERT_FALSE(r.abstained); ASSERT_TRUE(r.entries.empty());
     ASSERT_EQ(r.source_entries.size(), 1U);
     EXPECT_EQ(r.receipt.sufficiency_status, Sufficiency::SUFFICIENT);
+}
+
+TEST(PlannerSourceLane, Schema40ReadOnlySeedRecallsSourcesAndComputesContentId) {
+    const std::string db_path =
+        (std::filesystem::temp_directory_path() /
+         ("starling_planner_s40_test_" + std::to_string(::getpid()) + ".db"))
+            .string();
+    const auto cleanup_db = [&db_path]() {
+        std::error_code error_code;
+        std::filesystem::remove(db_path, error_code);
+        std::filesystem::remove(db_path + "-wal", error_code);
+        std::filesystem::remove(db_path + "-shm", error_code);
+    };
+    struct DbCleanupGuard {
+        std::string path;
+        DbCleanupGuard(const DbCleanupGuard&) = delete;
+        DbCleanupGuard& operator=(const DbCleanupGuard&) = delete;
+        DbCleanupGuard(DbCleanupGuard&&) = delete;
+        DbCleanupGuard& operator=(DbCleanupGuard&&) = delete;
+        explicit DbCleanupGuard(std::string target) : path(std::move(target)) {}
+        ~DbCleanupGuard() {
+            std::error_code error_code;
+            std::filesystem::remove(path, error_code);
+            std::filesystem::remove(path + "-wal", error_code);
+            std::filesystem::remove(path + "-shm", error_code);
+        }
+    };
+    cleanup_db();
+    const DbCleanupGuard guard{db_path};
+    std::string engram_id = "engram-s40";
+    {
+        auto rw = persistence::SqliteAdapter::open(db_path);
+        auto& conn = rw->connection();
+        seed_engram(conn, engram_id, {{"alice", "alpha schema40 source text"}});
+        DirectionalEmbedder emb;
+        vector::SqliteSourceVectorIndex sidx;
+        embed_engram(conn, sidx, engram_id, emb.embed("alpha schema40 source text").vector);
+        cognizer::KnowledgeFrontier frontier(*rw);
+        frontier.record_presence_from_statement("default", {"alice"}, engram_id,
+                                                "2026-06-01T00:00:00Z", conn);
+        // Downgrade to schema 40 shape (drop 0042 + 0041 objects).
+        conn.exec("DROP TABLE IF EXISTS holder_read_cutoffs;");
+        conn.exec("DROP TABLE IF EXISTS commitment_transitions;");
+        conn.exec("DROP TABLE IF EXISTS source_unit_backfill_unresolved;");
+        conn.exec("DROP TABLE IF EXISTS zvec_vectors;");
+        conn.exec("ALTER TABLE statements DROP COLUMN audience_authoritative;");
+        conn.exec("ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;");
+        conn.exec("ALTER TABLE commitment_triggers DROP COLUMN fired_at;");
+        conn.exec("DROP TABLE shared_source_events;");
+        conn.exec("DROP INDEX IF EXISTS idx_source_unit_meta_content_id;");
+        conn.exec("ALTER TABLE source_unit_meta DROP COLUMN content_id;");
+        conn.exec("ALTER TABLE events DROP COLUMN audience_json;");
+        conn.exec("DELETE FROM schema_migrations WHERE version>=41;");
+        rw->close();
+    }
+
+    auto ro = persistence::SqliteAdapter::open_read_only(
+        db_path, persistence::ReadOnlyFreeze::Frozen);
+    ASSERT_TRUE(ro->schema_behind());
+    DirectionalEmbedder emb;
+    vector::SqliteBlobVectorIndex stmt_idx;
+    vector::SqliteSourceVectorIndex src_idx;
+    SemanticRetriever sem(*ro, emb, stmt_idx);
+    RetrievalPlanner planner(*ro, sem);
+
+    PlannerQuery q;
+    q.tenant_id = "default";
+    q.querier = "alice";
+    q.perspective = "alice";
+    q.intent = QueryIntent::FACT_LOOKUP;
+    q.text = "alpha schema40 source text";
+    q.as_of_iso8601 = kNow;
+    q.k = 5;
+    q.trace_id = "t-s40";
+    q.query_id = "q-s40";
+    SourceLaneDeps deps;
+    deps.index = &src_idx;
+    deps.embedder = &emb;
+    deps.dim = emb.dim();
+    deps.model = emb.model();
+    deps.tau_source = 0.2;
+    q.source_lane = deps;
+
+    const auto r = planner.run(q);
+    EXPECT_FALSE(r.abstained) << r.receipt.abstention_reason;
+    ASSERT_EQ(r.source_entries.size(), 1U);
+    EXPECT_EQ(r.source_entries[0].content_id.size(), 64U);
+    EXPECT_EQ(r.source_entries[0].text, "alpha schema40 source text");
+
+    ro->close();
+    cleanup_db();
+}
+
+TEST(PlannerSourceLane, HasFutureVisibleSourcesTracksAsOfAndHolderReadCutoffs) {
+    Rig rig;
+    auto& conn = rig.adapter->connection();
+    // Seed a source unit at 2026-06-15 for cog-self and another at 2026-06-25 ONLY for bob.
+    seed_engram(conn, "eng-self-fut",
+                {Turn{.speaker = "alice",
+                      .text = "alpha future beacon",
+                      .observed_at = "2026-06-15T00:00:00Z",
+                      .audience = {"alice", "cog-self"}}});
+    exec(conn,
+         "UPDATE engrams SET created_at='2026-06-15T00:00:00Z' WHERE id='eng-self-fut';"
+         "UPDATE source_unit_meta SET observed_at='2026-06-15T00:00:00Z' WHERE engram_ref='eng-self-fut';");
+    embed_engram(conn, rig.source_index, "eng-self-fut",
+                 rig.embedder.embed("alpha future beacon").vector);
+    grant_presence(*rig.adapter, "eng-self-fut", {"alice", "cog-self"});
+
+    seed_engram(conn, "eng-bob-only",
+                {Turn{.speaker = "bob",
+                      .text = "beta private future",
+                      .observed_at = "2026-06-25T00:00:00Z",
+                      .audience = {"bob"}}});
+    exec(conn,
+         "UPDATE engrams SET created_at='2026-06-25T00:00:00Z' WHERE id='eng-bob-only';"
+         "UPDATE source_unit_meta SET observed_at='2026-06-25T00:00:00Z' WHERE engram_ref='eng-bob-only';");
+    embed_engram(conn, rig.source_index, "eng-bob-only",
+                 rig.embedder.embed("beta private future").vector);
+    grant_presence(*rig.adapter, "eng-bob-only", {"bob"});
+
+    // 1. Before 2026-06-15: cog-self has an uncovered future visible source -> true.
+    auto q_early = rig.query();
+    q_early.as_of_iso8601 = "2026-06-10T00:00:00Z";
+    q_early.text = "alpha";
+    q_early.source_lane = rig.deps();
+    const auto r_early = rig.planner.run(q_early);
+    EXPECT_TRUE(r_early.receipt.has_future_visible_sources);
+
+    // 2. At 2026-06-15: cog-self's sources are covered (bob's 06-25 source is invisible to cog-self) -> false!
+    auto q_covered = q_early;
+    q_covered.as_of_iso8601 = "2026-06-15T00:00:00Z";
+    const auto r_covered = rig.planner.run(q_covered);
+    EXPECT_FALSE(r_covered.receipt.has_future_visible_sources);
+
+    // 3. With holder_read_cutoffs covering 2026-06-15 + use_holder_cutoff=true on early as_of -> false!
+    exec(conn,
+         "INSERT INTO holder_read_cutoffs(tenant_id, holder_id, cutoff_ts) "
+         "VALUES('default', 'cog-self', '2026-06-15T00:00:00Z');");
+    auto q_cutoff = q_early;
+    q_cutoff.use_holder_cutoff = true;
+    const auto r_cutoff = rig.planner.run(q_cutoff);
+    EXPECT_FALSE(r_cutoff.receipt.has_future_visible_sources);
+}
+
+TEST(PlannerSourceLane, HasFutureVisibleSourcesMatchesKnowledgeFrontierParity) {
+    // 1. Round 9 Finding #10: D1 explicit_not_told denial on D15 source -> false at D5!
+    {
+        Rig rig;
+        auto& conn = rig.adapter->connection();
+        seed_engram(conn, "eng-denied-d15",
+                    {Turn{.speaker = "alice",
+                          .text = "alpha denied secret",
+                          .observed_at = "2026-06-15T00:00:00Z",
+                          .audience = {"alice", "cog-self"}}});
+        exec(conn,
+             "UPDATE engrams SET created_at='2026-06-15T00:00:00Z' WHERE id='eng-denied-d15';"
+             "UPDATE source_unit_meta SET observed_at='2026-06-15T00:00:00Z' WHERE engram_ref='eng-denied-d15';");
+        embed_engram(conn, rig.source_index, "eng-denied-d15",
+                     rig.embedder.embed("alpha denied secret").vector);
+        cognizer::KnowledgeFrontier frontier(*rig.adapter);
+        frontier.record_presence_from_statement(
+            "default", {"alice", "cog-self"}, "eng-denied-d15", "2026-06-15T00:00:00Z", conn);
+        frontier.record_explicit_negation(
+            "default", "cog-self", "s-deny", "eng-denied-d15", "2026-06-01T00:00:00Z", conn);
+
+        auto q = rig.query();
+        q.as_of_iso8601 = "2026-06-05T00:00:00Z";
+        q.text = "alpha";
+        q.source_lane = rig.deps();
+        EXPECT_FALSE(rig.planner.run(q).receipt.has_future_visible_sources);
+    }
+
+    // 2. Round 9 Finding #10: D15 presence grant on D2 source -> true at D5 (false at D15)!
+    {
+        Rig rig;
+        auto& conn = rig.adapter->connection();
+        seed_engram(conn, "eng-d2-grant-d15",
+                    {Turn{.speaker = "alice",
+                          .text = "alpha delayed witness",
+                          .observed_at = "2026-06-02T00:00:00Z",
+                          .audience = {"alice", "cog-self"}}});
+        exec(conn,
+             "UPDATE engrams SET created_at='2026-06-02T00:00:00Z' WHERE id='eng-d2-grant-d15';"
+             "UPDATE source_unit_meta SET observed_at='2026-06-02T00:00:00Z' WHERE engram_ref='eng-d2-grant-d15';");
+        embed_engram(conn, rig.source_index, "eng-d2-grant-d15",
+                     rig.embedder.embed("alpha delayed witness").vector);
+        cognizer::KnowledgeFrontier frontier(*rig.adapter);
+        frontier.record_presence_from_statement(
+            "default", {"cog-self"}, "eng-d2-grant-d15", "2026-06-15T00:00:00Z", conn);
+
+        auto q = rig.query();
+        q.as_of_iso8601 = "2026-06-05T00:00:00Z";
+        q.text = "alpha";
+        q.source_lane = rig.deps();
+        EXPECT_TRUE(rig.planner.run(q).receipt.has_future_visible_sources);
+
+        q.as_of_iso8601 = "2026-06-15T00:00:00Z";
+        EXPECT_FALSE(rig.planner.run(q).receipt.has_future_visible_sources);
+    }
+
+    // 3. Round 9 Finding #10: Membership-only grant on D15 source -> true at D5 (false at D15)!
+    {
+        Rig rig;
+        auto& conn = rig.adapter->connection();
+        seed_engram(conn, "eng-mem-d15",
+                    {Turn{.speaker = "alice",
+                          .text = "alpha group broadcast",
+                          .observed_at = "2026-06-15T00:00:00Z",
+                          .audience = {"alice"}}});
+        exec(conn,
+             "UPDATE engrams SET created_at='2026-06-15T00:00:00Z' WHERE id='eng-mem-d15';"
+             "UPDATE source_unit_meta SET observed_at='2026-06-15T00:00:00Z' WHERE engram_ref='eng-mem-d15';"
+             "INSERT INTO cognizer_frontier_facts("
+             "id,tenant_id,cognizer_id,statement_id,source_engram_id,fact_kind,asserted_at,metadata_json) VALUES("
+             "'ff-mem-d15','default','cog-self',NULL,'eng-mem-d15','membership','2026-06-15T00:00:00Z','{}');");
+        embed_engram(conn, rig.source_index, "eng-mem-d15",
+                     rig.embedder.embed("alpha group broadcast").vector);
+
+        auto q = rig.query();
+        q.as_of_iso8601 = "2026-06-05T00:00:00Z";
+        q.text = "alpha";
+        q.source_lane = rig.deps();
+        EXPECT_TRUE(rig.planner.run(q).receipt.has_future_visible_sources);
+
+        q.as_of_iso8601 = "2026-06-15T00:00:00Z";
+        EXPECT_FALSE(rig.planner.run(q).receipt.has_future_visible_sources);
+    }
+
+    // 4. Round 9 Finding #10: D15 grant + D15 source + D20 explicit_not_told denial -> true at D5, false at D20!
+    {
+        Rig rig;
+        auto& conn = rig.adapter->connection();
+        seed_engram(conn, "eng-d15-deny-d20",
+                    {Turn{.speaker = "alice",
+                          .text = "alpha window source",
+                          .observed_at = "2026-06-15T00:00:00Z",
+                          .audience = {"alice", "cog-self"}}});
+        exec(conn,
+             "UPDATE engrams SET created_at='2026-06-15T00:00:00Z' WHERE id='eng-d15-deny-d20';"
+             "UPDATE source_unit_meta SET observed_at='2026-06-15T00:00:00Z' WHERE engram_ref='eng-d15-deny-d20';");
+        embed_engram(conn, rig.source_index, "eng-d15-deny-d20",
+                     rig.embedder.embed("alpha window source").vector);
+        cognizer::KnowledgeFrontier frontier(*rig.adapter);
+        frontier.record_presence_from_statement(
+            "default", {"alice", "cog-self"}, "eng-d15-deny-d20", "2026-06-15T00:00:00Z", conn);
+        frontier.record_explicit_negation(
+            "default", "cog-self", "s-deny-20", "eng-d15-deny-d20", "2026-06-20T00:00:00Z", conn);
+
+        auto q = rig.query();
+        q.as_of_iso8601 = "2026-06-05T00:00:00Z";
+        q.text = "alpha";
+        q.source_lane = rig.deps();
+        EXPECT_TRUE(rig.planner.run(q).receipt.has_future_visible_sources);
+
+        q.as_of_iso8601 = "2026-06-20T00:00:00Z";
+        EXPECT_FALSE(rig.planner.run(q).receipt.has_future_visible_sources);
+    }
+
+    // 5. Round 10 P2 #12: D2 source with D3 + D15 authoritative statements, backdated D1
+    //    explicit_told referencing D15 statement, and D20 denial -> true at D5, false at D20!
+    {
+        Rig rig;
+        auto& conn = rig.adapter->connection();
+        seed_engram(conn, "eng-et-d15-win",
+                    {Turn{.speaker = "alice",
+                          .text = "alpha explicit told window",
+                          .observed_at = "2026-06-02T00:00:00Z",
+                          .audience = {"alice"}}});
+        exec(conn,
+             "UPDATE engrams SET created_at='2026-06-02T00:00:00Z' WHERE id='eng-et-d15-win';"
+             "UPDATE source_unit_meta SET observed_at='2026-06-02T00:00:00Z' WHERE engram_ref='eng-et-d15-win';"
+             "INSERT INTO statements("
+             "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+             "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+             "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+             "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+             "('s-et-d3','default','alice','first_person','cognizer','alice','said','str','early note',"
+             "'het-d3','v1','knows','pos',0.9,'2026-06-03T00:00:00Z',0.5,'{}',0.0,'2026-06-03T00:00:00Z',"
+             "'user_input','[{\"engram_ref\":\"eng-et-d15-win\"}]','[\"cog-self\"]',1,'consolidated','approved',0,"
+             "'2026-06-03T00:00:00Z','2026-06-03T00:00:00Z'),"
+             "('s-et-d15','default','alice','first_person','cognizer','alice','said','str','later told note',"
+             "'het-d15','v1','knows','pos',0.9,'2026-06-15T00:00:00Z',0.5,'{}',0.0,'2026-06-15T00:00:00Z',"
+             "'user_input','[{\"engram_ref\":\"eng-et-d15-win\"}]','[\"cog-self\"]',1,'consolidated','approved',0,"
+             "'2026-06-15T00:00:00Z','2026-06-15T00:00:00Z');");
+        embed_engram(conn, rig.source_index, "eng-et-d15-win",
+                     rig.embedder.embed("alpha explicit told window").vector);
+
+        cognizer::KnowledgeFrontier frontier(*rig.adapter);
+        // Backdated D1 explicit_told pointing to the D15 statement, followed by D20 denial.
+        frontier.record_explicit_told(
+            "default", {"cog-self"}, "s-et-d15", "eng-et-d15-win", "2026-06-01T00:00:00Z", conn);
+        frontier.record_explicit_negation(
+            "default", "cog-self", "s-deny-et-20", "eng-et-d15-win", "2026-06-20T00:00:00Z", conn);
+
+        // Sanity: invisible at D5, visible at D15, invisible at D20.
+        EXPECT_FALSE(frontier.visible_engrams_at("default", "cog-self", "2026-06-05T00:00:00Z")
+                         .contains("eng-et-d15-win"));
+        EXPECT_TRUE(frontier.visible_engrams_at("default", "cog-self", "2026-06-15T00:00:00Z")
+                        .contains("eng-et-d15-win"));
+        EXPECT_FALSE(frontier.visible_engrams_at("default", "cog-self", "2026-06-20T00:00:00Z")
+                         .contains("eng-et-d15-win"));
+
+        auto q = rig.query();
+        q.as_of_iso8601 = "2026-06-05T00:00:00Z";
+        q.text = "alpha";
+        q.source_lane = rig.deps();
+        EXPECT_TRUE(rig.planner.run(q).receipt.has_future_visible_sources);
+
+        q.as_of_iso8601 = "2026-06-20T00:00:00Z";
+        EXPECT_FALSE(rig.planner.run(q).receipt.has_future_visible_sources);
+    }
 }
 
 }  // namespace starling::retrieval

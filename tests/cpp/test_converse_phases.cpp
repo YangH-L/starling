@@ -526,10 +526,10 @@ TEST(GroundedAnswer, CommitStripsBlockFromReplyAndMemory) {
     // 摘抄当成助手说过的话再抽一遍。
     EXPECT_EQ(row_count(fx.adapter->connection(), "SELECT COUNT(*) FROM engrams"), 1);
     EXPECT_EQ(row_count(fx.adapter->connection(),
-                        "SELECT COUNT(*) FROM engrams WHERE payload_inline LIKE '%<evidence>%'"),
+                        "SELECT COUNT(*) FROM engrams WHERE CAST(payload_inline AS TEXT) LIKE '%<evidence>%'"),
               0);
     EXPECT_EQ(row_count(fx.adapter->connection(),
-                        "SELECT COUNT(*) FROM engrams WHERE payload_inline LIKE '%Not recorded.%'"),
+                        "SELECT COUNT(*) FROM engrams WHERE CAST(payload_inline AS TEXT) LIKE '%Not recorded.%'"),
               1);
 }
 

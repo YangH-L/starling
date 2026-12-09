@@ -16,7 +16,9 @@ constexpr bool space(char value) noexcept {
 // On valid UTF-8 input, return the longest prefix within the byte budget.
 constexpr std::size_t utf8_prefix_size(std::string_view text, std::size_t budget) noexcept {
     if (budget >= text.size()) { return text.size(); }
-    while (budget > 0 && (static_cast<unsigned char>(text[budget]) & 0xc0U) == 0x80U) {
+    text.remove_suffix(text.size() - budget - 1);
+    while (budget > 0 && (static_cast<unsigned char>(text.back()) & 0xc0U) == 0x80U) {
+        text.remove_suffix(1);
         --budget;
     }
     return budget;

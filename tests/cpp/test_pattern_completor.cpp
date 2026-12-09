@@ -30,19 +30,37 @@ namespace {
                const std::string& perspective = "first_person",
                const std::string& tenant = "default",
                const std::string& state = "consolidated",
-               const std::string& review = "approved") {
-    std::string s =
+               const std::string& review = "approved",
+               const std::string& perceived_by_json = "[]",
+               int audience_authoritative = 0,
+               const std::string& evidence_json = "[]") {
+    sqlite3_stmt* raw = nullptr;
+    const char* sql =
         "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,"
         "subject_kind,subject_id,predicate,object_kind,object_value,canonical_object_hash,"
         "canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
-        "affect_json,activation,last_accessed,provenance,consolidation_state,review_status,"
-        "created_at,updated_at) VALUES('"
-        + id + "','" + tenant + "','" + holder + "','" + perspective + "','cognizer',"
-        "'bob','knows','str','" + obj + "','" + std::string(64, 'a') + "','v1',"
+        "affect_json,activation,last_accessed,provenance,perceived_by_json,"
+        "audience_authoritative,evidence_json,consolidation_state,review_status,"
+        "created_at,updated_at) VALUES("
+        "?1,?2,?3,?4,'cognizer','bob','knows','str',?5,?6,'v1',"
         "'believes','pos',0.9,'2026-05-31T09:00:00Z',0.5,'{}',0.0,"
-        "'2026-05-31T09:00:00Z','user_input','" + state + "','" + review + "',"
+        "'2026-05-31T09:00:00Z','user_input',?7,?8,?9,?10,?11,"
         "'2026-05-31T09:00:00Z','2026-05-31T09:00:00Z')";
-    sqlite3_exec(db, s.c_str(), nullptr, nullptr, nullptr);
+    ASSERT_EQ(sqlite3_prepare_v2(db, sql, -1, &raw, nullptr), SQLITE_OK) << sqlite3_errmsg(db);
+    const std::string hval(64, 'a');
+    sqlite3_bind_text(raw, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 2, tenant.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 3, holder.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 4, perspective.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 5, obj.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 6, hval.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 7, perceived_by_json.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(raw, 8, audience_authoritative);
+    sqlite3_bind_text(raw, 9, evidence_json.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 10, state.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 11, review.c_str(), -1, SQLITE_TRANSIENT);
+    ASSERT_EQ(sqlite3_step(raw), SQLITE_DONE) << sqlite3_errmsg(db);
+    sqlite3_finalize(raw);
 }
 
 // Insert a statement_edges row. Default kind MAY_OVERLAP_WITH, tenant default.
@@ -394,4 +412,101 @@ TEST(PatternCompletor, LateShortcutReachesFixpoint) {
     EXPECT_DOUBLE_EQ(act["X"], 0.125) << "higher-value longer path wins";
     EXPECT_DOUBLE_EQ(act["Y"], 0.0625)
         << "X's raise must propagate downstream to Y (value-exact convergence)";
+}
+
+TEST(PatternCompletor, ExcludesMisattributedAndUncorroboratedEngramTargets) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    StubEmbeddingAdapter emb(8);
+    SqliteBlobVectorIndex idx;
+
+    seed_stmt(db, "seed", "cats", "alice", "first_person", "default", "consolidated", "approved",
+              R"(["alice"])", 1);
+    embed_existing(*adapter, emb, idx, conn);
+
+    // 1. Walk target with holder='alice' but perceived_by_json=['bob'] (misattributed!).
+    seed_stmt(db, "misattr", "cats", "alice", "first_person", "default", "consolidated", "approved",
+              R"(["bob"])", 0);
+    seed_edge(db, "e-mis", "seed", "misattr", 1.0);
+
+    // 2. Walk target referencing an engram whose metadata belongs exclusively to bob.
+    char* err = nullptr;
+    ASSERT_EQ(sqlite3_exec(
+        db,
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-bob-only','default','user_provided','store','standard','public','src-bo',"
+        "'facade','1','1',0,'[]',1,'hbo','keep','2026-05-31T09:00:00Z');"
+        "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) VALUES"
+        "('default','bob','eng-bob-only','2026-05-31T09:00:00Z');",
+        nullptr, nullptr, &err), SQLITE_OK) << (err ? err : "");
+    seed_stmt(db, "nonauth", "cats", "alice", "first_person", "default", "consolidated", "approved",
+              R"(["alice"])", 0, R"([{"engram_ref":"eng-bob-only"}])");
+    seed_edge(db, "e-nonauth", "seed", "nonauth", 1.0);
+
+    SemanticRetriever sr(*adapter, emb, idx);
+    PatternCompletor pc(*adapter, sr);
+    PatternCompletionParams p;
+    p.tenant_id = "default";
+    p.holder_id = "alice";
+    p.holder_perspective = "first_person";
+    p.cue_text = "bob knows cats";
+    p.result_k = 10;
+
+    const auto res = pc.complete(conn, p);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0].row.id, "seed");
+}
+
+TEST(PatternCompletor, LegacyDesireAndPreferenceWithBareEngramLackingRecipientMetaAreExcluded) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    sqlite3* db = conn.raw();
+    StubEmbeddingAdapter emb(8);
+    SqliteBlobVectorIndex idx;
+
+    // Seed: authoritative statement owned by bob.
+    seed_stmt(db, "seed", "espresso", "bob", "first_person", "default", "consolidated", "approved",
+              R"(["bob"])", 1);
+    embed_existing(*adapter, emb, idx, conn);
+
+    // Bare engram surviving WITHOUT any source_unit_meta / events / source_documents / episodic_events.
+    char* err = nullptr;
+    ASSERT_EQ(sqlite3_exec(
+        db,
+        "INSERT INTO engrams(id,tenant_id,source_kind,ingest_policy,ingest_mode,privacy_class,"
+        "source_item_id,adapter_name,adapter_version,source_version,chunk_index,"
+        "declared_transformations_json,byte_preserving,content_hash,retention_mode,created_at) VALUES"
+        "('eng-bare-desire','default','user_provided','store','standard','public','src-bd',"
+        "'facade','1','1',0,'[]',1,'hbd','keep','2026-05-31T09:00:00Z');",
+        nullptr, nullptr, &err), SQLITE_OK) << (err ? err : "");
+
+    // Legacy misattributed desires & prefers rows claiming holder='bob' with audience_authoritative=0
+    // citing the bare engram (no recipient metadata): excluded BOTH as seed and as graph walk target!
+    seed_stmt(db, "desire-walk", "espresso", "bob", "first_person", "default", "consolidated", "approved",
+              R"(["bob"])", 0, R"([{"engram_ref":"eng-bare-desire"}])");
+    seed_stmt(db, "prefer-seed", "espresso", "bob", "first_person", "default", "consolidated", "approved",
+              R"(["bob"])", 0, R"([{"engram_ref":"eng-bare-desire"}])");
+    ASSERT_EQ(sqlite3_exec(
+        db,
+        "UPDATE statements SET modality='desires' WHERE id='desire-walk';"
+        "UPDATE statements SET predicate='prefers' WHERE id='prefer-seed';",
+        nullptr, nullptr, &err), SQLITE_OK) << (err ? err : "");
+    idx.insert(conn, "prefer-seed", "default", emb.embed("bob knows espresso").vector);
+    seed_edge(db, "e-desire-walk", "seed", "desire-walk", 1.0);
+
+    SemanticRetriever sr(*adapter, emb, idx);
+    PatternCompletor pc(*adapter, sr);
+    PatternCompletionParams p;
+    p.tenant_id = "default";
+    p.holder_id = "bob";
+    p.holder_perspective = "first_person";
+    p.cue_text = "bob knows espresso";
+    p.result_k = 10;
+
+    const auto res = pc.complete(conn, p);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0].row.id, "seed");
 }

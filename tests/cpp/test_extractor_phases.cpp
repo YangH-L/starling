@@ -153,4 +153,59 @@ TEST(ExtractorPhases, NoopShortCircuitOnReRun) {
     EXPECT_GE(row_count(pa->connection(), "extraction_attempt", "status='noop'"), 1);
 }
 
+TEST(ExtractorPhases, DesireReattributionRequiresAuthoritativeAudienceContainingSubject) {
+    const char* kDesireJson =
+        R"JSON([{"holder":"narrator","holder_perspective":"INFERRED","subject":"XiaoHong","predicate":"desires","object":"oolong","modality":"DESIRES","polarity":"POS","nesting_depth":0}])JSON";
+
+    // 1. Without explicit audience or source audience (audience_authoritative=0), narrator stays holder!
+    {
+        auto a = make_adapter();
+        auto& conn = a->connection();
+        seed_engram(conn);
+        FakeLLMAdapter llm;
+        llm.set_default_response(LLMResponse{.raw_xml = kDesireJson, .ok = true});
+        ValidationPolicy policy;
+        policy.attribute_first_order_mental_to_holder = true;
+        Extractor ex(conn, llm, "", policy);
+        const auto res = ex.run("engram-1", {1, 2, 3}, "narrator", "default", {}, "XiaoHong");
+        ASSERT_EQ(res.status, ExtractionRunResult::Status::SUCCESS);
+        ASSERT_EQ(res.accepted_statement_ids.size(), 1u);
+        EXPECT_EQ(row_count(conn, "statements", "holder_id='narrator'"), 1);
+        EXPECT_EQ(row_count(conn, "statements", "holder_id='XiaoHong'"), 0);
+    }
+
+    // 2. Authoritative audience NOT containing XiaoHong -> narrator stays holder!
+    {
+        auto a = make_adapter();
+        auto& conn = a->connection();
+        seed_engram(conn);
+        FakeLLMAdapter llm;
+        llm.set_default_response(LLMResponse{.raw_xml = kDesireJson, .ok = true});
+        ValidationPolicy policy;
+        policy.attribute_first_order_mental_to_holder = true;
+        Extractor ex(conn, llm, "", policy);
+        const auto extr = ex.extract_llm({1, 2, 3}, "narrator", {});
+        const auto res = ex.persist("engram-1", "narrator", "default", "bob", extr, {"narrator", "bob"});
+        ASSERT_EQ(res.status, ExtractionRunResult::Status::SUCCESS);
+        EXPECT_EQ(row_count(conn, "statements", "holder_id='narrator'"), 1);
+        EXPECT_EQ(row_count(conn, "statements", "holder_id='XiaoHong'"), 0);
+    }
+
+    // 3. Authoritative audience containing XiaoHong -> reattributed to XiaoHong!
+    {
+        auto a = make_adapter();
+        auto& conn = a->connection();
+        seed_engram(conn);
+        FakeLLMAdapter llm;
+        llm.set_default_response(LLMResponse{.raw_xml = kDesireJson, .ok = true});
+        ValidationPolicy policy;
+        policy.attribute_first_order_mental_to_holder = true;
+        Extractor ex(conn, llm, "", policy);
+        const auto extr = ex.extract_llm({1, 2, 3}, "narrator", {});
+        const auto res = ex.persist("engram-1", "narrator", "default", "bob", extr, {"narrator", "XiaoHong"});
+        ASSERT_EQ(res.status, ExtractionRunResult::Status::SUCCESS);
+        EXPECT_EQ(row_count(conn, "statements", "holder_id='XiaoHong'"), 1);
+    }
+}
+
 }  // namespace starling::extractor

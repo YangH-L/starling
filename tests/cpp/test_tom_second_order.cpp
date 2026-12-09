@@ -64,18 +64,20 @@ void seed_self(sqlite3* db) {
 
 void seed_statement(sqlite3* db, const std::string& id, const std::string& holder,
                     int nesting_depth = 0, const std::string& provenance = "user_input",
-                    const std::string& observed = "2026-06-12T09:00:00Z") {
+                    const std::string& observed = "2026-06-12T09:00:00Z",
+                    const std::string& perceived_by_json = "[]") {
     exec(db,
         "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,"
         "subject_kind,subject_id,predicate,object_kind,object_value,"
         "canonical_object_hash,canonical_object_hash_version,modality,polarity,"
         "confidence,observed_at,salience,affect_json,activation,last_accessed,"
-        "provenance,evidence_json,consolidation_state,review_status,"
+        "provenance,evidence_json,perceived_by_json,consolidation_state,review_status,"
         "nesting_depth,created_at,updated_at) VALUES('" + id +
         "','default','" + holder + "','FIRST_PERSON','entity','proj','status',"
         "'str','on track','h-" + id + "','v1','BELIEVES','POS',0.8,'" + observed +
         "',0.5,'{}',0.0,'" + observed + "','" + provenance +
-        "','[{\"engram_id\":\"eng-" + id + "\"}]','consolidated','approved'," +
+        "','[{\"engram_id\":\"eng-" + id + "\"}]','" + perceived_by_json +
+        "','consolidated','approved'," +
         std::to_string(nesting_depth) + ",'" + observed + "','" + observed + "')");
 }
 
@@ -529,8 +531,12 @@ TEST(TomMentalizingMore, NestedQueryPredictionBasisAndWhoCommitted) {
     auto& conn = a->connection();
     sqlite3* db = conn.raw();
     seed_self(db);
-    // alice 的一手语句 P1 → 自动二阶建模(self believes alice believes P1)。
-    seed_statement(db, "P1", "alice");
+    // alice 的一手语句 P1(由 cog-self 与 alice 共同目击)→ 自动二阶建模(self believes alice believes P1)。
+    seed_statement(db, "P1", "alice", 0, "user_input", "2026-06-12T09:00:00Z",
+                   "[\"alice\",\"cog-self\"]");
+    exec(db,
+         "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel) "
+         "VALUES('cog-self:eng-P1','default','cog-self','eng-P1','2026-06-12T09:00:00Z','default')");
     exec(db, "BEGIN IMMEDIATE");
     const auto so = second_order::maybe_persist_second_order(conn, "default", "P1");
     exec(db, "COMMIT");

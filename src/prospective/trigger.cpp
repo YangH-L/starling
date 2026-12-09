@@ -6,6 +6,7 @@
 
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
@@ -45,7 +46,13 @@ std::string map_op(const std::string& op) {
 
 bool eval_time(const nlohmann::json& spec, const TriggerContext& ctx) {
     auto at = spec.value("at", std::string());
-    return !at.empty() && at <= ctx.now_iso;
+    if (at.empty()) {
+        return false;
+    }
+    if (const auto cmp = persistence::try_compare_timestamps(at, ctx.now_iso)) {
+        return *cmp <= 0;
+    }
+    return at <= ctx.now_iso;
 }
 
 bool eval_event(const nlohmann::json& spec, const TriggerContext& ctx) {

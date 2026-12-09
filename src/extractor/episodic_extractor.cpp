@@ -7,6 +7,7 @@
 // modality=OCCURRED 语句,再尽力补写一条 episodic_events 扩展行;扩展行失败
 // 不回滚语句(catch 后继续)。
 #include "starling/extractor/episodic_extractor.hpp"
+#include "starling/extractor/extractor.hpp"
 
 #include "starling/bus/statement_writer.hpp"
 #include "starling/cognizer/cognizer_hub.hpp"
@@ -18,6 +19,7 @@
 #include "starling/schema/canonicalize.hpp"
 #include "starling/schema/normalize_theme.hpp"
 #include "starling/schema/statement_enums.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/store/episodic_event_store.hpp"
 
 #include <optional>
@@ -25,7 +27,6 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <cctype>
 #include <string>
 #include <variant>
 #include <vector>
@@ -176,12 +177,25 @@ EpisodicExtractionResult EpisodicExtractor::persist(
         std::string_view tenant,
         std::string_view agent_self,
         std::string_view now,
-        const EpisodicLlmResult& llm_result) {
+        const EpisodicLlmResult& llm_result,
+        const std::vector<std::string>& audience) {
 
     EpisodicExtractionResult result;
     if (!llm_result.ok) {
         return result;  // 镜像单体 early-return:无合法数组 → 不开事务、零写。
     }
+    auto validate_identity = [](std::string_view value, const char* label) {
+        if (persistence::detail::has_disallowed_control_bytes(value)) {
+            throw std::invalid_argument(std::string(label) + " contains disallowed control bytes");
+        }
+    };
+    validate_identity(engram_ref, "engram_ref");
+    validate_identity(tenant, "tenant");
+    validate_identity(agent_self, "agent_self");
+    for (const auto& member : audience) {
+        validate_identity(member, "audience member");
+    }
+    const std::vector<std::string> explicit_audience = canonicalize_audience(audience);
 
     persistence::TransactionGuard guard(conn_);
     StatementWriter writer(conn_);
@@ -200,6 +214,13 @@ EpisodicExtractionResult EpisodicExtractor::persist(
         }
         return cognizer::resolve_or_register_cognizer(*hub, tenant, surface);
     };
+
+    const std::vector<std::string> source_audience =
+        explicit_audience.empty()
+            ? lookup_source_audience(conn_, engram_ref, tenant)
+            : std::vector<std::string>{};
+    const bool audience_authoritative =
+        !explicit_audience.empty() || !source_audience.empty();
 
     for (const auto& event : llm_result.events) {
         const bool actor_is_entity = (event.actor_kind == "entity");
@@ -233,12 +254,19 @@ EpisodicExtractionResult EpisodicExtractor::persist(
         // chunk_index = seq:让每个事件的 extraction_span_key 互不相同。
         stmt.chunk_index = static_cast<std::int32_t>(event.seq);
         stmt.source_hash = "episodic-" + std::to_string(event.seq);
-        stmt.perceived_by = {std::string(agent_self)};
+        if (!explicit_audience.empty()) {
+            stmt.perceived_by = explicit_audience;
+        } else if (!source_audience.empty()) {
+            stmt.perceived_by = source_audience;
+        } else {
+            stmt.perceived_by = {std::string(agent_self)};
+        }
 
         const std::string span_key = compute_extraction_span_key(
             engram_ref, stmt.chunk_index, stmt.predicate, stmt.canonical_object_hash);
         const auto outcome = writer.write(stmt, engram_ref, span_key,
-                                          /*causation_parent_event_id=*/std::nullopt);
+                                          /*causation_parent_event_id=*/std::nullopt,
+                                          audience_authoritative);
         std::string stmt_id;
         if (std::holds_alternative<StatementWriteAccepted>(outcome)) {
             stmt_id = std::get<StatementWriteAccepted>(outcome).stmt_id;
@@ -272,9 +300,10 @@ EpisodicExtractionResult EpisodicExtractor::extract(
         std::string_view engram_ref,
         std::string_view tenant,
         std::string_view agent_self,
-        std::string_view now) {
+        std::string_view now,
+        const std::vector<std::string>& audience) {
     // 单体 = 两相内联(单一语义源;host 分相调用与此逐字段等价,见 test_episodic_phases）。
-    return persist(engram_ref, tenant, agent_self, now, extract_llm(passage));
+    return persist(engram_ref, tenant, agent_self, now, extract_llm(passage), audience);
 }
 
 }  // namespace starling::extractor

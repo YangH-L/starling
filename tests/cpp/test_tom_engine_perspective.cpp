@@ -29,7 +29,8 @@ void insert_stmt(SqliteAdapter& a,
                  const std::string& consolidation_state,
                  const std::string& review_status,
                  const std::string& valid_from = "",
-                 const std::string& valid_to   = "") {
+                 const std::string& valid_to   = "",
+                 const std::string& perceived_by_json = "[]") {
     static constexpr const char* kInsertSql =
         "INSERT INTO statements("
         "  id, tenant_id, holder_id, holder_perspective,"
@@ -50,7 +51,7 @@ void insert_stmt(SqliteAdapter& a,
         "  'believes', 'pos', 0.9, '2026-05-01T00:00:00Z',"
         "  ?, ?,"
         "  0.5, '{}', 0.5, '2026-05-01T00:00:00Z',"
-        "  'user_input', '[]', '[]', '[]',"
+        "  'user_input', '[]', '[]', ?,"
         "  ?, ?,"
         "  '2026-05-01T00:00:00Z', '2026-05-01T00:00:00Z'"
         ")";
@@ -71,6 +72,7 @@ void insert_stmt(SqliteAdapter& a,
     // valid_to
     if (valid_to.empty()) sqlite3_bind_null(raw, i++);
     else sqlite3_bind_text(raw, i++, valid_to.c_str(),        -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, i++, perceived_by_json.c_str(),    -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(raw, i++, consolidation_state.c_str(),  -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(raw, i++, review_status.c_str(),        -1, SQLITE_TRANSIENT);
 
@@ -144,8 +146,11 @@ TEST_F(ToMEngineTest, CommonGroundReturnsGroundedEntries) {
     // Seed a grounded common_ground row with parties containing system_self + alice.
     // grounded_at is NULL so it passes the (grounded_at IS NULL OR grounded_at <= as_of) filter.
     insert_stmt(*adapter_, "stmt-x", "default", "system_self",
-                "consolidated", "approved");
+                "consolidated", "approved", "", "",
+                "[\"alice\",\"system_self\"]");
     sqlite3* db = adapter_->connection().raw();
+    ASSERT_EQ(sqlite3_exec(db, "UPDATE statements SET audience_authoritative=1 WHERE id='stmt-x'",
+                           nullptr, nullptr, nullptr), SQLITE_OK);
     const char* insert_sql =
         "INSERT INTO common_ground"
         "(id, tenant_id, statement_id, status, parties_json, created_at, updated_at)"

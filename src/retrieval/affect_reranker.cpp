@@ -1,40 +1,126 @@
 #include "starling/retrieval/affect_reranker.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/retrieval/claim_evidence.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
-#include <cstdio>
+#include <cstdint>
 #include <ctime>
+#include <limits>
 
 namespace starling::retrieval {
 
 namespace {
+bool parse_decimal_int(std::string_view text, std::size_t& pos, int& out_value) {
+    while (pos < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[pos])) != 0) {
+        ++pos;
+    }
+    if (pos >= text.size()) {
+        return false;
+    }
+    bool negative = false;
+    if (text[pos] == '-') {
+        negative = true;
+        ++pos;
+    } else if (text[pos] == '+') {
+        ++pos;
+    }
+    if (pos >= text.size() ||
+        std::isdigit(static_cast<unsigned char>(text[pos])) == 0) {
+        return false;
+    }
+    std::int64_t acc = 0;
+    const std::int64_t limit =
+        static_cast<std::int64_t>(std::numeric_limits<int>::max()) + (negative ? 1 : 0);
+    while (pos < text.size() &&
+           std::isdigit(static_cast<unsigned char>(text[pos])) != 0) {
+        const int digit = text[pos] - '0';
+        if (acc <= limit) {
+            acc = (acc * 10) + digit;
+        }
+        ++pos;
+    }
+    if (acc > limit) {
+        return false;
+    }
+    out_value = static_cast<int>(negative ? -acc : acc);
+    return true;
+}
+
+bool consume_literal_char(std::string_view text, std::size_t& pos, char expected) {
+    if (pos >= text.size() || text[pos] != expected) {
+        return false;
+    }
+    ++pos;
+    return true;
+}
+
 double parse_iso_epoch(std::string_view iso) {
-    if (iso.empty()) { return 0.0;
-}
-    std::tm tm{}; int y, mo, d, h, mi, s;
-    if (std::sscanf(std::string(iso).c_str(), "%d-%d-%dT%d:%d:%d",
-                    &y, &mo, &d, &h, &mi, &s) != 6) { return 0.0;
-}
-    tm.tm_year = y - 1900; tm.tm_mon = mo - 1; tm.tm_mday = d;
-    tm.tm_hour = h; tm.tm_min = mi; tm.tm_sec = s;
-    return static_cast<double>(timegm(&tm));
+    if (iso.empty()) { return 0.0; }
+    const auto key = persistence::canonical_utc_timestamp_key(iso);
+    std::string normalized;
+    std::string_view src = iso;
+    if (key.has_value()) {
+        normalized = *key;
+        src = normalized;
+    }
+    std::tm utc_tm{};
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    std::size_t pos = 0;
+    if (!parse_decimal_int(src, pos, year) ||
+        !consume_literal_char(src, pos, '-') ||
+        !parse_decimal_int(src, pos, month) ||
+        !consume_literal_char(src, pos, '-') ||
+        !parse_decimal_int(src, pos, day) ||
+        !consume_literal_char(src, pos, 'T') ||
+        !parse_decimal_int(src, pos, hour) ||
+        !consume_literal_char(src, pos, ':') ||
+        !parse_decimal_int(src, pos, minute) ||
+        !consume_literal_char(src, pos, ':') ||
+        !parse_decimal_int(src, pos, second)) {
+        return 0.0;
+    }
+    utc_tm.tm_year = year - 1900;
+    utc_tm.tm_mon = month - 1;
+    utc_tm.tm_mday = day;
+    utc_tm.tm_hour = hour;
+    utc_tm.tm_min = minute;
+    utc_tm.tm_sec = second;
+    auto secs = static_cast<double>(timegm(&utc_tm));
+    if (key.has_value() && key->size() == 30 && (*key)[19] == '.') {
+        double frac = 0.0;
+        double scale = 0.1;
+        for (std::size_t i = 20; i < 29; ++i) {
+            frac += static_cast<double>((*key)[i] - '0') * scale;
+            scale *= 0.1;
+        }
+        secs += frac;
+    }
+    return secs;
 }
 double clamp01(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
 }  // namespace
 
 double recency_factor(std::string_view observed_at_iso, std::string_view as_of_iso) {
     const double dt = parse_iso_epoch(as_of_iso) - parse_iso_epoch(observed_at_iso);
-    if (dt <= 0.0) { return 1.0;
-}
+    if (dt <= 0.0) { return 1.0; }
     return std::exp(-dt / (30.0 * 86400.0));
 }
 
 double activation_level(double activation) { return clamp01(activation); }
 
 double temporal_distance_penalty(const StatementRow& row, std::string_view as_of_iso) {
-    if (row.valid_to.empty()) { return 0.0;
-}
+    if (row.valid_to.empty()) { return 0.0; }
+    if (const auto cmp = persistence::try_compare_timestamps(row.valid_to, as_of_iso)) {
+        return *cmp <= 0 ? 0.3 : 0.0;
+    }
     return parse_iso_epoch(row.valid_to) <= parse_iso_epoch(as_of_iso) ? 0.3 : 0.0;
 }
 

@@ -37,7 +37,11 @@ TEST(NormalizeTheme, StripsLeadingQuantifiersAndMerges) {
 TEST(NormalizeTheme, PreservesProperNamesAcronymsAndShortWords) {
     for (const auto& word : {"AWS", "Texas", "Paris", "Kubernetes", "status", "as", "is"}) {
         std::string expected(word);
-        for (char& c : expected) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a'-'A')); }
+        for (char& chr : expected) {
+            if (chr >= 'A' && chr <= 'Z') {
+                chr = static_cast<char>(chr + ('a' - 'A'));
+            }
+        }
         EXPECT_EQ(normalize_theme(word), expected) << word;
         EXPECT_EQ(normalize_theme(expected), expected) << "idempotence: " << word;
     }
@@ -59,15 +63,16 @@ TEST(NormalizeTheme, PreservesMixedUtf8SuffixesAndUnicodeWhitespace) {
 
 
 
+#include <array>
 #include "starling/ascii.hpp"
 TEST(AsciiUtf8, PrefixNeverSplitsCodepoints) {
     const std::string text = "A中😀Z";
-    const std::size_t expected[] = {0, 1, 1, 1, 4, 4, 4, 4, 8, 9};
-    for (std::size_t n = 0; n < 10; ++n) {
-        EXPECT_EQ(starling::ascii::utf8_prefix_size(text, n), expected[n]);
+    constexpr std::array<std::size_t, 10> expected = {0, 1, 1, 1, 4, 4, 4, 4, 8, 9};
+    for (std::size_t idx = 0; idx < expected.size(); ++idx) {
+        EXPECT_EQ(starling::ascii::utf8_prefix_size(text, idx), expected.at(idx));
     }
-    for (int n = 128; n < 256; ++n) {
-        const char byte = static_cast<char>(n);
+    for (int code = 128; code < 256; ++code) {
+        const char byte = static_cast<char>(code);
         EXPECT_EQ(starling::ascii::lower(byte), byte);
         EXPECT_FALSE(starling::ascii::space(byte));
     }

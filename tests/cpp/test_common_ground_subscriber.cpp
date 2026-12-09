@@ -73,7 +73,10 @@ void insert_statement(Connection& conn,
                       const std::string& tenant_id = "default",
                       const std::string& subject_id = "bob",
                       const std::string& predicate = "p",
-                      const std::string& hash = "h") {
+                      const std::string& hash = "h",
+                      const std::string& perceived_by_json = "") {
+    const std::string effective_perceived =
+        perceived_by_json.empty() ? scope_parties_json : perceived_by_json;
     const char* sql =
         "INSERT INTO statements("
         "id,tenant_id,holder_id,holder_perspective,"
@@ -81,8 +84,8 @@ void insert_statement(Connection& conn,
         "canonical_object_hash,canonical_object_hash_version,modality,"
         "polarity,confidence,observed_at,salience,affect_json,activation,"
         "last_accessed,provenance,consolidation_state,review_status,"
-        "scope_parties_json,created_at,updated_at"
-        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+        "perceived_by_json,scope_parties_json,audience_authoritative,created_at,updated_at"
+        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)";
     sqlite3_stmt* raw = nullptr;
     ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr));
     StmtHandle h(raw);
@@ -113,6 +116,7 @@ void insert_statement(Connection& conn,
     bs("user_input");             // provenance
     bs("consolidated");           // consolidation_state
     bs("approved");               // review_status
+    bs(effective_perceived);      // perceived_by_json
     bs(scope_parties_json);       // scope_parties_json
     bs("2026-01-01T00:00:00Z");   // created_at
     bs("2026-01-01T00:00:00Z");   // updated_at
@@ -535,4 +539,77 @@ TEST(CommonGroundSubscriber, FullBatchDoesNotSkipPendingTriggerEvents) {
     EXPECT_EQ(cg_checkpoint(conn), 2);
     EXPECT_EQ(CommonGroundSubscriber::tick_one_batch(*adapter, conn, "2026-06-06T10:02:00Z", 1), 0);
     EXPECT_EQ(cg_checkpoint(conn), 3);
+}
+
+TEST(CommonGroundSubscriber, NarrowPerceivedByDoesNotAssertOrAdvanceRounds) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+
+    // 3 Alice statements claiming scope=["alice","bob"] while perceived_by=["alice"] ONLY:
+    // CommonGroundSubscriber must never create/ground common_ground without mutual witness.
+    insert_statement(conn, "P1", "alice", "pos", R"(["alice","bob"])",
+                     "default", "alice", "secret", "h-p1", R"(["alice"])");
+    insert_statement(conn, "P2", "alice", "pos", R"(["alice","bob"])",
+                     "default", "alice", "secret2", "h-p2", R"(["alice"])");
+    insert_statement(conn, "P3", "alice", "pos", R"(["alice","bob"])",
+                     "default", "alice", "secret3", "h-p3", R"(["alice"])");
+    insert_bus_event(conn, "ev-p1", "P1", 1);
+    insert_bus_event(conn, "ev-p2", "P2", 2);
+    insert_bus_event(conn, "ev-p3", "P3", 3);
+
+    // tick_one_batch returns the count of consumed statement.* outbox events (3),
+    // but none of them produce common_ground rows without mutual witness.
+    EXPECT_EQ(CommonGroundSubscriber::tick_one_batch(*adapter, conn, "2026-06-06T10:00:00Z"), 3);
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM common_ground"), 0);
+
+    // Even if a pre-existing asserted_unack row exists for ["alice","bob"], an unwitnessed event
+    // must NOT advance rounds_since_assert or acknowledge it.
+    insert_statement(conn, "S-pub", "alice", "pos", R"(["alice","bob"])",
+                     "default", "tea", "likes", "h-pub", R"(["alice","bob"])");
+    insert_bus_event(conn, "ev-spub", "S-pub", 4);
+    EXPECT_EQ(CommonGroundSubscriber::tick_one_batch(*adapter, conn, "2026-06-06T10:01:00Z"), 1);
+    ASSERT_EQ(icol(conn.raw(), "SELECT rounds_since_assert FROM common_ground WHERE statement_id='S-pub'"), 1);
+
+    insert_statement(conn, "P4", "bob", "pos", R"(["alice","bob"])",
+                     "default", "tea", "likes", "h-pub", R"(["bob"])");
+    insert_bus_event(conn, "ev-p4", "P4", 5);
+    EXPECT_EQ(CommonGroundSubscriber::tick_one_batch(*adapter, conn, "2026-06-06T10:02:00Z"), 1);
+    EXPECT_EQ(scol(conn.raw(), "SELECT status FROM common_ground WHERE statement_id='S-pub'"),
+              "asserted_unack");
+    EXPECT_EQ(icol(conn.raw(), "SELECT rounds_since_assert FROM common_ground WHERE statement_id='S-pub'"), 1);
+}
+
+TEST(CommonGroundSubscriber, HistoricalNonAuthoritativeDoesNotAssertOrAdvanceRounds) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+
+    auto insert_unauth = [&](const std::string& id, const std::string& holder,
+                             const std::string& pred, const std::string& hash) {
+        insert_statement(conn, id, holder, "pos", R"(["alice","bob"])",
+                         "default", "topic", pred, hash, R"(["alice","bob"])");
+        ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+            conn.raw(),
+            ("UPDATE statements SET audience_authoritative=0 WHERE id='" + id + "'").c_str(),
+            nullptr, nullptr, nullptr));
+    };
+
+    // Uncorroborated legacy inferred statements (audience_authoritative=0) must NOT create common_ground.
+    insert_unauth("L-unauth-1", "alice", "p1", "h1");
+    insert_bus_event(conn, "ev-lu1", "L-unauth-1", 1);
+    EXPECT_EQ(CommonGroundSubscriber::tick_one_batch(*adapter, conn, "2026-06-06T10:00:00Z"), 1);
+    EXPECT_EQ(icol(conn.raw(), "SELECT COUNT(*) FROM common_ground"), 0);
+
+    // Pre-existing authoritative asserted_unack row must NOT advance rounds or acknowledge on uncorroborated restatement.
+    insert_statement(conn, "S-auth", "alice", "pos", R"(["alice","bob"])",
+                     "default", "topic", "p_auth", "h_auth", R"(["alice","bob"])");
+    insert_bus_event(conn, "ev-sauth", "S-auth", 2);
+    EXPECT_EQ(CommonGroundSubscriber::tick_one_batch(*adapter, conn, "2026-06-06T10:01:00Z"), 1);
+    ASSERT_EQ(icol(conn.raw(), "SELECT rounds_since_assert FROM common_ground WHERE statement_id='S-auth'"), 1);
+
+    insert_unauth("L-unauth-ack", "bob", "p_auth", "h_auth");
+    insert_bus_event(conn, "ev-lu2", "L-unauth-ack", 3);
+    EXPECT_EQ(CommonGroundSubscriber::tick_one_batch(*adapter, conn, "2026-06-06T10:02:00Z"), 1);
+    EXPECT_EQ(scol(conn.raw(), "SELECT status FROM common_ground WHERE statement_id='S-auth'"),
+              "asserted_unack");
+    EXPECT_EQ(icol(conn.raw(), "SELECT rounds_since_assert FROM common_ground WHERE statement_id='S-auth'"), 1);
 }

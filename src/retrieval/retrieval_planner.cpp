@@ -1,5 +1,6 @@
 #include "starling/retrieval/retrieval_planner.hpp"
 #include "starling/retrieval/claim_evidence.hpp"
+#include "starling/retrieval/source_retriever.hpp"
 
 #include <algorithm>
 #include <ranges>
@@ -10,7 +11,9 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
+#include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
 #include "starling/bus/bus_event.hpp"
@@ -19,6 +22,8 @@
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
+#include "starling/persistence/timestamp_util.hpp"
+#include "starling/prospective/commitment_engine.hpp"
 #include "starling/tom/common_ground.hpp"
 #include "starling/vector/source_vector_index.hpp"
 #include "starling/extractor/claim_contract.hpp"
@@ -51,9 +56,7 @@ constexpr const char* kSelectCols =
 
 FetchedRow read_row(sqlite3_stmt* st) {
     auto txt = [&](int i) {
-        const auto* p = sqlite3_column_text(st, i);
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        return p != nullptr ? std::string(reinterpret_cast<const char*>(p)) : std::string();
+        return persistence::detail::column_text_exact(st, i);
     };
     FetchedRow f;
     auto& r = f.row;
@@ -76,11 +79,453 @@ FetchedRow read_row(sqlite3_stmt* st) {
 
 // Stable visibility and [valid_from, valid_to) bounds are shared by every path.
 // SQL NULL and empty strings both represent an unbounded endpoint.
-constexpr const char* kStableTail =
-    " AND consolidation_state IN ('consolidated','archived')"
+constexpr const char* kStableStateClause =
+    " AND consolidation_state IN ('consolidated','archived')";
+constexpr const char* kVolatileStateClause =
+    " AND consolidation_state IN ('volatile','consolidated','archived')";
+constexpr const char* kPerceivedByViewerClause =
+    " AND (?10 = '' OR perceived_by_json IS NULL OR perceived_by_json = ''"
+    "      OR (json_valid(perceived_by_json) AND json_type(perceived_by_json) = 'array'"
+    "          AND (json_array_length(perceived_by_json) = 0"
+    "               OR (EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb"
+    "                           WHERE _pb.value = ?10)"
+    "                   AND EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb_owner"
+    "                               WHERE _pb_owner.value = holder_id))))) ";
+constexpr const char* kReviewAndValidTail =
     " AND review_status NOT IN ('rejected','pending_review')"
-    " AND (valid_from IS NULL OR valid_from = '' OR valid_from <= ?9)"
-    " AND (valid_to   IS NULL OR valid_to   = '' OR valid_to   >  ?9) ";
+    " AND starling_ts_key(?9) IS NOT NULL"
+    " AND (observed_at IS NULL OR observed_at = ''"
+    "      OR (starling_ts_key(observed_at) IS NOT NULL AND starling_ts_key(observed_at) <= starling_ts_key(?9)))"
+    " AND (valid_from IS NULL OR valid_from = ''"
+    "      OR (starling_ts_key(valid_from) IS NOT NULL AND starling_ts_key(valid_from) <= starling_ts_key(?9)))"
+    " AND (valid_to   IS NULL OR valid_to   = ''"
+    "      OR (starling_ts_key(valid_to)   IS NOT NULL AND starling_ts_key(valid_to)   >  starling_ts_key(?9)))"
+    " AND (?10 = '' OR perceived_by_json IS NULL OR perceived_by_json = ''"
+    "      OR (json_valid(perceived_by_json) AND json_type(perceived_by_json) = 'array'"
+    "          AND (json_array_length(perceived_by_json) = 0"
+    "               OR (EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb"
+    "                           WHERE _pb.value = ?10)"
+    "                   AND EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb_owner"
+    "                               WHERE _pb_owner.value = holder_id))))) ";
+
+const char* state_clause(bool include_volatile) {
+    return include_volatile ? kVolatileStateClause : kStableStateClause;
+}
+
+std::string visibility_tail(bool include_volatile) {
+    return std::string(state_clause(include_volatile)) + kReviewAndValidTail;
+}
+
+bool json_array_has_member_exact(std::string_view json_text,
+                                 std::string_view target,
+                                 bool* non_empty_out = nullptr) {
+    if (non_empty_out != nullptr) {
+        *non_empty_out = false;
+    }
+    if (json_text.empty()) {
+        return false;
+    }
+    const auto parsed = nlohmann::json::parse(json_text, nullptr, /*allow_exceptions=*/false);
+    if (!parsed.is_array()) {
+        if (non_empty_out != nullptr) {
+            *non_empty_out = true;
+        }
+        return false;
+    }
+    if (parsed.empty()) {
+        return false;
+    }
+    if (non_empty_out != nullptr) {
+        *non_empty_out = true;
+    }
+    return std::ranges::any_of(parsed, [&](const nlohmann::json& item) {
+        return item.is_string() && item.get_ref<const std::string&>() == target;
+    });
+}
+
+bool planner_evidence_erased(sqlite3* raw_db,
+                             std::string_view tenant_id,
+                             std::string_view evidence_json) {
+    if (evidence_json.empty()) {
+        return false;
+    }
+    const auto refs = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
+    if (!refs.is_array()) {
+        return false;
+    }
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(
+            raw_db,
+            "SELECT 1 FROM engrams WHERE tenant_id = ?1 AND id = ?2 AND erased_at IS NOT NULL LIMIT 1",
+            -1, &raw, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtHandle handle(raw);
+    for (const auto& ref : refs) {
+        if (!ref.is_object()) {
+            continue;
+        }
+        std::string engram_id;
+        if (const auto ref_it = ref.find("engram_ref");
+            ref_it != ref.end() && ref_it->is_string()) {
+            engram_id = ref_it->get_ref<const std::string&>();
+        } else if (const auto id_it = ref.find("engram_id");
+                   id_it != ref.end() && id_it->is_string()) {
+            engram_id = id_it->get_ref<const std::string&>();
+        }
+        if (engram_id.empty()) {
+            continue;
+        }
+        sqlite3_reset(handle.get());
+        sqlite3_clear_bindings(handle.get());
+        bind_sv(handle.get(), 1, tenant_id);
+        bind_sv(handle.get(), 2, engram_id);
+        if (sqlite3_step(handle.get()) == SQLITE_ROW) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool statement_active_at(const StatementRow& row, std::string_view as_of) {
+    const auto as_of_key = persistence::canonical_utc_timestamp_key(as_of);
+    if (!as_of_key.has_value()) {
+        return false;
+    }
+    auto check_le = [&](std::string_view timestamp) {
+        if (timestamp.empty()) {
+            return true;
+        }
+        const auto cmp = persistence::try_compare_timestamps(timestamp, as_of);
+        return cmp.has_value() && *cmp <= 0;
+    };
+    if (!check_le(row.observed_at)) {
+        return false;
+    }
+    if (!check_le(row.valid_from)) {
+        return false;
+    }
+    if (!row.valid_to.empty()) {
+        const auto cmp = persistence::try_compare_timestamps(row.valid_to, as_of);
+        if (!cmp.has_value() || *cmp <= 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool has_future_visible_sources_after(
+    persistence::SqliteAdapter& adapter,
+    sqlite3* raw_db,
+    std::string_view tenant_id,
+    std::string_view perspective,
+    std::string_view effective_as_of,
+    const std::unordered_set<std::string>& source_visible,
+    bool include_unknown_time) {
+    if (effective_as_of.empty() || perspective.empty() ||
+        !persistence::canonical_utc_timestamp_key(effective_as_of).has_value() ||
+        !persistence::detail::table_exists(raw_db, "source_unit_meta") ||
+        !persistence::detail::table_exists(raw_db, "engrams")) {
+        return false;
+    }
+
+    auto ts_gt = [](std::string_view lhs, std::string_view rhs) -> bool {
+        const auto cmp = persistence::try_compare_timestamps(lhs, rhs);
+        return cmp.has_value() && *cmp > 0;
+    };
+    auto ts_le = [](std::string_view lhs, std::string_view rhs) -> bool {
+        const auto cmp = persistence::try_compare_timestamps(lhs, rhs);
+        return cmp.has_value() && *cmp <= 0;
+    };
+
+    cognizer::KnowledgeFrontier frontier(adapter);
+    const auto max_visible = frontier.visible_engrams_at(
+        tenant_id, perspective, "9999-12-31T23:59:59.999999999Z");
+
+    std::unordered_set<std::string> future_denied_engrams;
+    const bool has_frontier_facts =
+        persistence::detail::table_exists(raw_db, "cognizer_frontier_facts");
+    if (has_frontier_facts) {
+        sqlite3_stmt* den_raw = nullptr;
+        if (sqlite3_prepare_v2(
+                raw_db,
+                "SELECT DISTINCT source_engram_id FROM cognizer_frontier_facts "
+                "WHERE tenant_id = ?1 AND cognizer_id = ?2 "
+                "  AND fact_kind = 'explicit_not_told' "
+                "  AND source_engram_id IS NOT NULL "
+                "  AND starling_ts_key(?3) IS NOT NULL "
+                "  AND starling_ts_key(asserted_at) IS NOT NULL "
+                "  AND starling_ts_key(asserted_at) > starling_ts_key(?3)",
+                -1, &den_raw, nullptr) == SQLITE_OK) {
+            StmtHandle den_h(den_raw);
+            bind_sv(den_h.get(), 1, tenant_id);
+            bind_sv(den_h.get(), 2, perspective);
+            bind_sv(den_h.get(), 3, effective_as_of);
+            while (sqlite3_step(den_h.get()) == SQLITE_ROW) {
+                std::string eng = persistence::detail::column_text_exact(den_h.get(), 0);
+                if (!eng.empty()) {
+                    future_denied_engrams.insert(std::move(eng));
+                }
+            }
+        }
+    }
+    if (max_visible.empty() && future_denied_engrams.empty()) {
+        return false;
+    }
+
+    const bool has_presence_log =
+        persistence::detail::table_exists(raw_db, "cognizer_presence_log");
+    const bool has_presence_prov = has_presence_log &&
+        persistence::detail::column_exists(raw_db, "cognizer_presence_log", "witness_provenance");
+
+    const char* sql =
+        "SELECT DISTINCT m.engram_ref, COALESCE(m.observed_at, ''), COALESCE(e.created_at, '') "
+        "FROM source_unit_meta m "
+        "JOIN engrams e ON e.id = m.engram_ref AND e.tenant_id = m.tenant_id "
+        "WHERE m.tenant_id = ?1 "
+        "  AND e.erased_at IS NULL "
+        "  AND e.retention_mode = 'audit_retain' "
+        "  AND e.payload_inline IS NOT NULL "
+        "  AND starling_ts_key(e.created_at) IS NOT NULL "
+        "  AND (starling_ts_key(m.observed_at) IS NOT NULL "
+        "       OR (?2 = 1 AND (m.observed_at IS NULL OR m.observed_at = '')))";
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(raw_db, sql, -1, &raw, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtHandle handle(raw);
+    bind_sv(handle.get(), 1, tenant_id);
+    sqlite3_bind_int(handle.get(), 2, include_unknown_time ? 1 : 0);
+
+    while (sqlite3_step(handle.get()) == SQLITE_ROW) {
+        const std::string engram_ref = persistence::detail::column_text_exact(handle.get(), 0);
+        const std::string observed_at = persistence::detail::column_text_exact(handle.get(), 1);
+        const std::string created_at = persistence::detail::column_text_exact(handle.get(), 2);
+        if (engram_ref.empty()) {
+            continue;
+        }
+        const bool not_visible_now =
+            !source_visible.contains(engram_ref) ||
+            (!observed_at.empty() && ts_gt(observed_at, effective_as_of)) ||
+            ts_gt(created_at, effective_as_of);
+        if (!not_visible_now) {
+            continue;
+        }
+        if (max_visible.contains(engram_ref)) {
+            return true;
+        }
+        if (!future_denied_engrams.contains(engram_ref)) {
+            continue;
+        }
+
+        // An explicit_not_told denial occurs strictly after effective_as_of for
+        // this engram. Collect every candidate grant/unit timestamp > effective_as_of
+        // and test exact visibility via KnowledgeFrontier::visible_engrams_at.
+        std::set<std::string> candidate_ts;
+        auto add_clamped_candidate = [&](std::string_view raw_ts) {
+            std::string candidate(raw_ts);
+            if (!observed_at.empty() && ts_gt(observed_at, candidate)) {
+                candidate = observed_at;
+            }
+            if (ts_gt(created_at, candidate)) {
+                candidate = created_at;
+            }
+            if (ts_gt(candidate, effective_as_of)) {
+                candidate_ts.insert(std::move(candidate));
+            }
+        };
+        add_clamped_candidate(effective_as_of);
+
+        if (has_presence_log) {
+            const char* psql = has_presence_prov
+                ? "SELECT observed_at FROM cognizer_presence_log "
+                  "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND engram_id = ?3 "
+                  "  AND COALESCE(witness_provenance, 'authoritative') <> 'statement_inferred' "
+                  "  AND starling_ts_key(?4) IS NOT NULL "
+                  "  AND starling_ts_key(observed_at) IS NOT NULL "
+                  "  AND starling_ts_key(observed_at) > starling_ts_key(?4)"
+                : "SELECT observed_at FROM cognizer_presence_log "
+                  "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND engram_id = ?3 "
+                  "  AND starling_ts_key(?4) IS NOT NULL "
+                  "  AND starling_ts_key(observed_at) IS NOT NULL "
+                  "  AND starling_ts_key(observed_at) > starling_ts_key(?4)";
+            sqlite3_stmt* presence_raw = nullptr;
+            if (sqlite3_prepare_v2(raw_db, psql, -1, &presence_raw, nullptr) == SQLITE_OK) {
+                StmtHandle presence_handle(presence_raw);
+                bind_sv(presence_handle.get(), 1, tenant_id);
+                bind_sv(presence_handle.get(), 2, perspective);
+                bind_sv(presence_handle.get(), 3, engram_ref);
+                bind_sv(presence_handle.get(), 4, effective_as_of);
+                while (sqlite3_step(presence_handle.get()) == SQLITE_ROW) {
+                    const std::string obs = persistence::detail::column_text_exact(presence_handle.get(), 0);
+                    if (!obs.empty()) {
+                        add_clamped_candidate(obs);
+                    }
+                }
+            }
+        }
+        if (has_frontier_facts) {
+            sqlite3_stmt* fact_raw = nullptr;
+            if (sqlite3_prepare_v2(
+                    raw_db,
+                    "SELECT asserted_at FROM cognizer_frontier_facts "
+                    "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND source_engram_id = ?3 "
+                    "  AND fact_kind IN ('explicit_told','accessible_source','membership') "
+                    "  AND starling_ts_key(?4) IS NOT NULL "
+                    "  AND starling_ts_key(asserted_at) IS NOT NULL "
+                    "  AND starling_ts_key(asserted_at) > starling_ts_key(?4)",
+                    -1, &fact_raw, nullptr) == SQLITE_OK) {
+                StmtHandle fact_handle(fact_raw);
+                bind_sv(fact_handle.get(), 1, tenant_id);
+                bind_sv(fact_handle.get(), 2, perspective);
+                bind_sv(fact_handle.get(), 3, engram_ref);
+                bind_sv(fact_handle.get(), 4, effective_as_of);
+                while (sqlite3_step(fact_handle.get()) == SQLITE_ROW) {
+                    const std::string ast = persistence::detail::column_text_exact(fact_handle.get(), 0);
+                    if (!ast.empty()) {
+                        add_clamped_candidate(ast);
+                    }
+                }
+            }
+            sqlite3_stmt* etr = nullptr;
+            if (sqlite3_prepare_v2(
+                    raw_db,
+                    "SELECT COALESCE(statement_id, ''), COALESCE(asserted_at, '') "
+                    "FROM cognizer_frontier_facts "
+                    "WHERE tenant_id = ?1 AND cognizer_id = ?2 AND source_engram_id = ?3 "
+                    "  AND fact_kind = 'explicit_told'",
+                    -1, &etr, nullptr) == SQLITE_OK) {
+                StmtHandle eth(etr);
+                bind_sv(eth.get(), 1, tenant_id);
+                bind_sv(eth.get(), 2, perspective);
+                bind_sv(eth.get(), 3, engram_ref);
+                while (sqlite3_step(eth.get()) == SQLITE_ROW) {
+                    const std::string stmt_id = persistence::detail::column_text_exact(eth.get(), 0);
+                    const std::string ast = persistence::detail::column_text_exact(eth.get(), 1);
+                    if (const auto witness = cognizer::evaluate_explicit_told_grant(
+                            raw_db, tenant_id, perspective, stmt_id, engram_ref);
+                        witness.authorized && witness.earliest_witness_ts.has_value() &&
+                        !witness.earliest_witness_ts->empty()) {
+                        std::string eff = *witness.earliest_witness_ts;
+                        if (!ast.empty() && ts_gt(ast, eff)) {
+                            eff = ast;
+                        }
+                        if (ts_gt(eff, effective_as_of)) {
+                            add_clamped_candidate(eff);
+                        }
+                    }
+                }
+            }
+        }
+        if (const auto witness = cognizer::evaluate_engram_witness(raw_db, tenant_id, perspective, engram_ref);
+            witness.authorized && witness.earliest_witness_ts.has_value() && !witness.earliest_witness_ts->empty()) {
+            add_clamped_candidate(*witness.earliest_witness_ts);
+        }
+
+        for (const auto& cand_ts : candidate_ts) {
+            if ((observed_at.empty() || ts_le(observed_at, cand_ts)) &&
+                ts_le(created_at, cand_ts) &&
+                frontier.visible_engrams_at(tenant_id, perspective, cand_ts).contains(engram_ref)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool has_incompatible_source_vectors(
+    sqlite3* raw_db,
+    std::string_view tenant_id,
+    const std::unordered_set<std::string>& visible_engrams,
+    std::string_view as_of,
+    std::string_view expected_model,
+    int expected_dim) {
+    if (visible_engrams.empty()) {
+        return false;
+    }
+    std::string sql =
+        "SELECT 1 FROM source_unit_vectors v "
+        "JOIN source_unit_meta m ON m.tenant_id = v.tenant_id "
+        "  AND m.engram_ref = v.engram_ref AND m.clause_id = v.clause_id "
+        "JOIN engrams e ON e.id = v.engram_ref AND e.tenant_id = v.tenant_id "
+        "WHERE v.tenant_id = ?1 AND v.status = 'embedded' "
+        "  AND e.erased_at IS NULL AND e.retention_mode = 'audit_retain' "
+        "  AND e.payload_inline IS NOT NULL "
+        "  AND m.observed_at IS NOT NULL "
+        "  AND (?2 = '' OR (starling_ts_key(?2) IS NOT NULL "
+        "                   AND starling_ts_key(m.observed_at) IS NOT NULL "
+        "                   AND starling_ts_key(m.observed_at) <= starling_ts_key(?2) "
+        "                   AND starling_ts_key(e.created_at) IS NOT NULL "
+        "                   AND starling_ts_key(e.created_at) <= starling_ts_key(?2))) "
+        "  AND (COALESCE(v.dim, 0) <> ?3 OR COALESCE(v.model, '') <> ?4) "
+        "  AND v.engram_ref IN (";
+    for (std::size_t idx = 0; idx < visible_engrams.size(); ++idx) {
+        sql += (idx > 0 ? ",?" : "?");
+    }
+    sql += ") LIMIT 1";
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(raw_db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtHandle handle(raw);
+    bind_sv(handle.get(), 1, tenant_id);
+    bind_sv(handle.get(), 2, as_of);
+    sqlite3_bind_int(handle.get(), 3, expected_dim);
+    bind_sv(handle.get(), 4, expected_model);
+    int param_idx = 5;
+    for (const auto& eng : visible_engrams) {
+        bind_sv(handle.get(), param_idx++, eng);
+    }
+    return sqlite3_step(handle.get()) == SQLITE_ROW;
+}
+
+bool evidence_is_visible(std::string_view evidence_json,
+                         const std::unordered_set<std::string>& visible) {
+    if (evidence_json.empty() || visible.empty()) {
+        return false;
+    }
+    const auto refs = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
+    if (!refs.is_array()) {
+        return false;
+    }
+    for (const auto& ref : refs) {
+        if (!ref.is_object()) {
+            continue;
+        }
+        std::string engram_id;
+        if (const auto ref_it = ref.find("engram_ref");
+            ref_it != ref.end() && ref_it->is_string() &&
+            !ref_it->get_ref<const std::string&>().empty()) {
+            engram_id = ref_it->get_ref<const std::string&>();
+        } else if (const auto id_it = ref.find("engram_id");
+                   id_it != ref.end() && id_it->is_string() &&
+                   !id_it->get_ref<const std::string&>().empty()) {
+            engram_id = id_it->get_ref<const std::string&>();
+        }
+        if (!engram_id.empty() && visible.contains(engram_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> parse_audience_json(std::string_view audience_json) {
+    std::vector<std::string> audience;
+    if (audience_json.empty()) {
+        return audience;
+    }
+    const auto parsed = nlohmann::json::parse(audience_json, nullptr, /*allow_exceptions=*/false);
+    if (!parsed.is_array()) {
+        return audience;
+    }
+    for (const auto& item : parsed) {
+        if (item.is_string()) {
+            audience.push_back(item.get<std::string>());
+        }
+    }
+    std::ranges::sort(audience);
+    return audience;
+}
 
 void push_filter(RetrievalScopeStep& step, std::string name, std::string value) {
     step.filters.emplace_back(std::move(name), std::move(value));
@@ -164,6 +609,15 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         throw std::invalid_argument(
             "RetrievalPlanner: tenant_id/querier/as_of/query_id are required");
     }
+    const auto norm_as_of = persistence::normalize_utc_timestamp(
+        q.as_of_iso8601, /*require_tz=*/true);
+    if (!norm_as_of.has_value()) {
+        throw std::invalid_argument("RetrievalPlanner: invalid as_of_iso8601 timestamp");
+    }
+    if (!q.bound_statements_by_as_of) {
+        throw std::invalid_argument(
+            "RetrievalPlanner: bound_statements_by_as_of cannot be disabled");
+    }
     if(q.temporal_evidence && q.temporal_evidence->tenant_id!=q.tenant_id) {
         throw std::invalid_argument("RetrievalPlanner: temporal evidence tenant must match query tenant");
 }
@@ -185,35 +639,14 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     rc.scope_plan.mode =
         (q.intent == QueryIntent::ABSTAIN_CHECK) ? "exhaustive" : "progressive";
     const std::string perspective = rc.perspective;
+    const std::string effective_as_of = persistence::apply_holder_read_cutoff(
+        db, q.tenant_id, perspective, *norm_as_of, q.use_holder_cutoff);
 
     // ── 1. parse:意图显式传入;归一结构化提示。──────────────────────────
     rc.plan_steps.push_back({"parse",
         std::string("intent=") + rc.intent_name +
         (q.subject_id.empty() ? "" : " subject=" + q.subject_id) +
         (q.predicate.empty() ? "" : " predicate=" + q.predicate)});
-
-    // ── 2. mask:perspective ≠ querier 时取 KnowledgeFrontier 可见集。────
-    const bool need_mask = perspective != q.querier;
-    std::unordered_set<std::string> visible;
-    if (need_mask) {
-        cognizer::KnowledgeFrontier frontier(adapter_);
-        visible = frontier.visible_engrams_at(q.tenant_id, perspective,
-                                              q.as_of_iso8601);
-    }
-    // 左脑 lane 的感知过滤**无条件**生效（§3.2）：原话不按 holder 归属，
-    // 自查时若不过滤，agent 就能召回它从未听到的话。这是与右脑 planner 遮罩
-    // （只在 perspective≠querier 时套）的关键差异。
-    std::unordered_set<std::string> source_visible;
-    if (q.source_lane.has_value()) {
-        validate_source_lane(*q.source_lane);
-        cognizer::KnowledgeFrontier frontier(adapter_);
-        source_visible = frontier.visible_engrams_at(q.tenant_id, perspective,
-                                                     q.as_of_iso8601);
-        rc.frontier_visible_engrams = static_cast<std::int64_t>(source_visible.size());
-    }
-    rc.plan_steps.push_back({"mask",
-        need_mask ? "frontier visible_engrams=" + std::to_string(visible.size())
-                  : "perspective==querier, no mask"});
 
     // ── ground 集预查(COMMON_GROUND intent 的 fetch 也要用,提前到这里;
     //    plan_steps 的 "ground" 行仍按管线位序在 fuse 之后写入)。──────────
@@ -222,15 +655,20 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     const std::string cg_other = q.target.empty() ? perspective : q.target;
     rc.common_ground_degenerate = cg_other == q.querier;
     if (!rc.common_ground_degenerate) {
-    for (const auto& e : tom::common_ground::query(adapter_, q.querier, cg_other,
-                                                   q.tenant_id, q.as_of_iso8601)) {
-        if (e.status == "grounded") pctx.common_ids.insert(e.statement_id);
-        if (e.status == "recanted") pctx.recanted_ids.insert(e.statement_id);
+        for (const auto& entry : tom::common_ground::query(adapter_, q.querier, cg_other,
+                                                           q.tenant_id, effective_as_of,
+                                                           q.include_volatile)) {
+            if (entry.status == "grounded") {
+                pctx.common_ids.insert(entry.statement_id);
+            }
+            if (entry.status == "recanted") {
+                pctx.recanted_ids.insert(entry.statement_id);
+            }
+        }
     }
 
-    }
-
-    // ── 3. plan:Intent→Path。────────────────────────────────────────────
+    // ── 3. plan(提前生成 scope_plan.steps 供 mask 判定跨主体步骤;
+    //    plan_steps 的 "plan" 行仍按 parse→mask→plan 位序写入)。──────────
     auto add_step = [&](std::string scope, std::string holder,
                         int max_candidates) {
         RetrievalScopeStep step;
@@ -266,8 +704,8 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             break;
         case QueryIntent::COMMITMENT_DUE:
             extra_where =
-                " AND id IN (SELECT stmt_id FROM commitments WHERE tenant_id = ?1"
-                "            AND state IN ('ACTIVE','created')) ";
+                " AND id IN (SELECT c.stmt_id FROM commitments c WHERE c.tenant_id = ?1"
+                "            AND " + prospective::active_commitment_at_sql(db, "c", "?9") + ") ";
             add_step("statement_main", q.querier, q.k * 5);
             break;
         case QueryIntent::PREFERENCE:
@@ -290,6 +728,48 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             add_step("semantic_index", q.querier, q.k * 5);
             break;
     }
+
+    // ── 2. mask:perspective ≠ querier 或任一步跨主体时取 KnowledgeFrontier 可见集。
+    const bool has_cross_holder_step = std::ranges::any_of(
+        rc.scope_plan.steps,
+        [&](const RetrievalScopeStep& step) { return step.holder_scope != q.querier; });
+    const bool need_mask = (perspective != q.querier) || has_cross_holder_step;
+    std::unordered_set<std::string> visible;
+    std::optional<std::unordered_set<std::string>> perspective_visible_cache;
+    auto get_perspective_visible = [&]() -> const std::unordered_set<std::string>& {
+        if (need_mask) {
+            return visible;
+        }
+        if (!perspective_visible_cache.has_value()) {
+            cognizer::KnowledgeFrontier frontier(adapter_);
+            perspective_visible_cache = frontier.visible_engrams_at(
+                q.tenant_id, perspective, effective_as_of);
+        }
+        return *perspective_visible_cache;
+    };
+    if (need_mask) {
+        cognizer::KnowledgeFrontier frontier(adapter_);
+        visible = frontier.visible_engrams_at(q.tenant_id, perspective,
+                                              effective_as_of);
+    }
+    // 左脑 lane 的感知过滤**无条件**生效（§3.2）：原话不按 holder 归属，
+    // 自查时若不过滤，agent 就能召回它从未听到的话。这是与右脑 planner 遮罩
+    // （只在 perspective≠querier 或跨主体时套）的关键差异。
+    std::unordered_set<std::string> source_visible;
+    if (q.source_lane.has_value()) {
+        validate_source_lane(*q.source_lane);
+        source_visible = get_perspective_visible();
+        rc.frontier_visible_engrams = static_cast<std::int64_t>(source_visible.size());
+        if (!effective_as_of.empty()) {
+            rc.has_future_visible_sources = has_future_visible_sources_after(
+                adapter_, db, q.tenant_id, perspective, effective_as_of,
+                source_visible, /*include_unknown_time=*/false);
+        }
+    }
+    rc.plan_steps.push_back({"mask",
+        need_mask ? "frontier visible_engrams=" + std::to_string(visible.size())
+                  : "perspective==querier, no mask"});
+
     // 混合过滤拒绝(spec §filter 混合形式拒绝规则)。
     if (!q.global_holder_filter.empty()) {
         for (const auto& step : rc.scope_plan.steps) {
@@ -317,11 +797,10 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         if (!q.predicate.empty()) {  sql += " AND predicate  = ?4 ";
 }
         sql += extra_where;
-        sql += kStableTail;
-        if (q.bound_statements_by_as_of) { sql += " AND (observed_at IS NULL OR observed_at = '' OR observed_at <= ?9) "; }
+        sql += visibility_tail(q.include_volatile);
         sql += (q.intent == QueryIntent::HISTORY)
-                   ? " ORDER BY observed_at ASC LIMIT ?5"
-                   : " ORDER BY observed_at DESC LIMIT ?5";
+                   ? " ORDER BY starling_ts_key(observed_at) ASC, observed_at ASC"
+                   : " ORDER BY starling_ts_key(observed_at) DESC, observed_at DESC";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
             throw make_sqlite_error(db, "planner: statement_main prepare");
@@ -333,42 +812,85 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
 }
         if (!q.predicate.empty()) {  bind_sv(h.get(), 4, q.predicate);
 }
-        sqlite3_bind_int(h.get(), 5, step.max_candidates);
-        bind_sv(h.get(), 9, q.as_of_iso8601);
-        while (sqlite3_step(h.get()) == SQLITE_ROW) { fetched.push_back(read_row(h.get()));
-}
+        bind_sv(h.get(), 9, effective_as_of);
+        bind_sv(h.get(), 10, perspective);
+        int kept = 0;
+        while (sqlite3_step(h.get()) == SQLITE_ROW) {
+            auto row = read_row(h.get());
+            if (need_mask && !evidence_is_visible(row.row.evidence_json, visible)) {
+                continue;
+            }
+            // Validate evidence certificates before admitting rows or counting toward
+            // progressive sufficiency so invalid rows never suppress semantic recall.
+            const auto claim_reason = claim_evidence_error(conn, row.row);
+            if (!claim_reason.empty()) {
+                record_claim_exclusion(rc, row.row.tenant_id, row.row.id, claim_reason);
+                continue;
+            }
+            fetched.push_back(std::move(row));
+            ++kept;
+            if (step.max_candidates >= 0 && kept >= step.max_candidates) {
+                break;
+            }
+        }
     };
-    auto fetch_by_id = [&](const std::string& id, const SemanticScored* semantic_row=nullptr) {
+    auto fetch_by_id = [&](const std::string& stmt_id,
+                           std::string_view viewer_scope,
+                           const SemanticScored* semantic_row=nullptr,
+                           bool require_witness=false) {
         sqlite3_stmt* raw = nullptr;
-        std::string sql = std::string(kSelectCols) +
+        const std::string sql = std::string(kSelectCols) +
             "WHERE id = ?1 AND tenant_id = ?2" +
             (q.intent == QueryIntent::HISTORY
-                ? " AND holder_id = ?3"
-                  " AND consolidation_state IN ('consolidated','archived')"
+                ? std::string(" AND holder_id = ?3") +
+                  state_clause(q.include_volatile) +
                   " AND review_status NOT IN ('rejected','pending_review')"
-                  " AND (valid_from IS NULL OR valid_from = '' OR valid_from <= ?9) "
-                : kStableTail);
-        if (q.bound_statements_by_as_of) { sql += " AND (observed_at IS NULL OR observed_at = '' OR observed_at <= ?9) "; }
+                  " AND starling_ts_key(?9) IS NOT NULL"
+                  " AND (observed_at IS NULL OR observed_at = ''"
+                  "      OR (starling_ts_key(observed_at) IS NOT NULL AND starling_ts_key(observed_at) <= starling_ts_key(?9)))"
+                  " AND (valid_from IS NULL OR valid_from = ''"
+                  "      OR (starling_ts_key(valid_from) IS NOT NULL AND starling_ts_key(valid_from) <= starling_ts_key(?9)))" +
+                  kPerceivedByViewerClause
+                : visibility_tail(q.include_volatile));
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
             return;
-}
+        }
         StmtHandle h(raw);
-        bind_sv(h.get(), 1, id);
+        bind_sv(h.get(), 1, stmt_id);
         bind_sv(h.get(), 2, q.tenant_id);
         if (q.intent == QueryIntent::HISTORY) {
             // Both HISTORY scope steps use the querier's holder, like statement_main.
             bind_sv(h.get(), 3, q.querier);
         }
-        bind_sv(h.get(), 9, q.as_of_iso8601);
+        bind_sv(h.get(), 9, effective_as_of);
+        bind_sv(h.get(), 10, viewer_scope);
         if (sqlite3_step(h.get()) == SQLITE_ROW) {
-            auto f=read_row(h.get());
+            auto row_fetched = read_row(h.get());
             if (semantic_row != nullptr) {
                 // Keep the semantic DTO and cosine score, but materialize only
                 // after the same visibility/time query used by structured paths.
-                f.row=semantic_row->row;
-                f.base=semantic_row->score;
+                row_fetched.row = semantic_row->row;
+                row_fetched.base = semantic_row->score;
             }
-            fetched.push_back(std::move(f));
+            if (need_mask && !evidence_is_visible(row_fetched.row.evidence_json, visible)) {
+                return;
+            }
+            if (require_witness) {
+                std::unordered_map<std::string, std::unordered_set<std::string>> cg_vis_cache;
+                if (!tom::common_ground::statement_is_eligible_for_parties(
+                        adapter_, row_fetched.row.tenant_id, stmt_id, {q.querier, cg_other},
+                        effective_as_of, q.include_volatile, &cg_vis_cache)) {
+                    return;
+                }
+            }
+            if (semantic_row == nullptr) {
+                const auto claim_reason = claim_evidence_error(conn, row_fetched.row);
+                if (!claim_reason.empty()) {
+                    record_claim_exclusion(rc, row_fetched.row.tenant_id, row_fetched.row.id, claim_reason);
+                    return;
+                }
+            }
+            fetched.push_back(std::move(row_fetched));
         }
     };
     auto fetch_semantic = [&](const RetrievalScopeStep& step) {
@@ -377,18 +899,88 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                                          rc.scope_plan.stop_policy});
             return;
         }
-        SemanticRetrieverParams sp;
-        sp.tenant_id = q.tenant_id; sp.holder_id = step.holder_scope;
-        sp.query_text = q.text; sp.k = step.max_candidates;
-        sp.trace_id = q.trace_id; sp.query_id = q.query_id;
-        const auto sr = semantic_.vector_recall(conn, sp);
-        for (const auto& [identity, reason] : sr.receipt.claim_exclusions)
-            record_claim_exclusion(rc, identity.first, identity.second, reason);
-        if (sr.degraded) {
-            rc.degraded_paths.push_back({"semantic_index", "embedder_unavailable",
-                                         "statement_main_only"});
-}
-        for (const auto& s : sr.rows) fetch_by_id(s.row.id,&s);
+        int max_want = step.max_candidates;
+        {
+            const bool has_zv = persistence::detail::table_exists(db, "zvec_vectors");
+            const bool has_zv_deleted = has_zv &&
+                persistence::detail::column_exists(db, "zvec_vectors", "deleted");
+            const std::string cnt_sql = has_zv
+                ? (std::string("SELECT COUNT(*) FROM ("
+                               "SELECT v.stmt_id FROM statement_vectors v "
+                               "JOIN statements s ON s.id=v.stmt_id AND s.tenant_id=v.tenant_id "
+                               "WHERE v.tenant_id=?1 AND v.status='embedded' AND s.holder_id=?2 "
+                               "UNION "
+                               "SELECT zv.stmt_id FROM zvec_vectors zv "
+                               "JOIN statements s ON s.id=zv.stmt_id AND s.tenant_id=zv.tenant_id "
+                               "WHERE zv.tenant_id=?1 AND s.holder_id=?2") +
+                   (has_zv_deleted ? " AND COALESCE(zv.deleted, 0)=0" : "") + ")")
+                : std::string(
+                    "SELECT COUNT(*) FROM statement_vectors v "
+                    "JOIN statements s ON s.id=v.stmt_id AND s.tenant_id=v.tenant_id "
+                    "WHERE v.tenant_id=?1 AND v.status='embedded' AND s.holder_id=?2");
+            sqlite3_stmt* cnt_raw = nullptr;
+            if (sqlite3_prepare_v2(
+                    db, cnt_sql.c_str(), -1, &cnt_raw, nullptr) == SQLITE_OK) {
+                StmtHandle count_handle(cnt_raw);
+                bind_sv(count_handle.get(), 1, q.tenant_id);
+                bind_sv(count_handle.get(), 2, step.holder_scope);
+                if (sqlite3_step(count_handle.get()) == SQLITE_ROW) {
+                    max_want = std::max(max_want, sqlite3_column_int(count_handle.get(), 0));
+                }
+            }
+        }
+        const int effective_max_want = std::max(max_want, 4096);
+        int want = step.max_candidates;
+        int prev_raw_hits = -1;
+        SemanticResult sem_result;
+        std::vector<SemanticScored> visible_rows;
+        while (true) {
+            SemanticRetrieverParams sem_params;
+            sem_params.tenant_id = q.tenant_id; sem_params.holder_id = step.holder_scope;
+            sem_params.query_text = q.text; sem_params.k = want;
+            sem_params.trace_id = q.trace_id; sem_params.query_id = q.query_id;
+            sem_params.include_volatile = q.include_volatile;
+            sem_params.as_of_iso8601 = effective_as_of;
+            sem_params.viewer_id = perspective;
+            sem_result = semantic_.vector_recall(conn, sem_params);
+            if (sem_result.degraded) {
+                if (q.strict_semantic) {
+                    throw RecallDegradedError("semantic_index: embedder_unavailable");
+                }
+                rc.degraded_paths.push_back({"semantic_index", "embedder_unavailable",
+                                             "statement_main_only"});
+                break;
+            }
+            visible_rows.clear();
+            for (const auto& scored : sem_result.rows) {
+                if (!need_mask || evidence_is_visible(scored.row.evidence_json, visible)) {
+                    visible_rows.push_back(scored);
+                }
+            }
+            if ((step.max_candidates >= 0 && std::cmp_greater_equal(visible_rows.size(), step.max_candidates)) ||
+                want >= effective_max_want || sem_result.raw_hits < want || sem_result.raw_hits <= prev_raw_hits) {
+                break;
+            }
+            prev_raw_hits = sem_result.raw_hits;
+            const int next_want =
+                (want > effective_max_want / 2) ? effective_max_want : want * 2;
+            if (next_want <= want) {
+                break;
+            }
+            want = next_want;
+        }
+        if (step.max_candidates >= 0 &&
+            std::cmp_greater(visible_rows.size(), step.max_candidates)) {
+            visible_rows.resize(static_cast<std::size_t>(step.max_candidates));
+        }
+        if (!need_mask) {
+            for (const auto& [identity, reason] : sem_result.receipt.claim_exclusions) {
+                record_claim_exclusion(rc, identity.first, identity.second, reason);
+            }
+        }
+        for (const auto& scored : visible_rows) {
+            fetch_by_id(scored.row.id, perspective, &scored);
+        }
     };
     auto fetch_graph_supersedes = [&]() {
         // HISTORY 辅路:从已取行沿 supersedes 边补链上行。
@@ -403,28 +995,36 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             if (sqlite3_prepare_v2(db,
                 "SELECT dst_id FROM statement_edges WHERE src_id=?1 AND "
                 "tenant_id=?2 AND edge_kind='supersedes' "
+                "AND (created_at IS NULL OR created_at = '' "
+                "     OR (starling_ts_key(?3) IS NOT NULL AND starling_ts_key(created_at) IS NOT NULL "
+                "         AND starling_ts_key(created_at) <= starling_ts_key(?3))) "
                 "UNION SELECT src_id FROM statement_edges WHERE dst_id=?1 AND "
-                "tenant_id=?2 AND edge_kind='supersedes'",
+                "tenant_id=?2 AND edge_kind='supersedes' "
+                "AND (created_at IS NULL OR created_at = '' "
+                "     OR (starling_ts_key(?3) IS NOT NULL AND starling_ts_key(created_at) IS NOT NULL "
+                "         AND starling_ts_key(created_at) <= starling_ts_key(?3)))",
                 -1, &raw, nullptr) != SQLITE_OK) continue;
             StmtHandle h(raw);
             bind_sv(h.get(), 1, seed_id); bind_sv(h.get(), 2, q.tenant_id);
+            bind_sv(h.get(), 3, effective_as_of);
             std::vector<std::string> others;
             while (sqlite3_step(h.get()) == SQLITE_ROW) {
-                const auto* p = sqlite3_column_text(h.get(), 0);
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                if (p != nullptr) { others.emplace_back(reinterpret_cast<const char*>(p)); }
+                std::string sid = persistence::detail::column_text_exact(h.get(), 0);
+                if (!sid.empty()) { others.push_back(std::move(sid)); }
             }
             for (const auto& other : others) {
                 if (have.contains(other)) { continue; }
                 have.insert(other);
                 const auto before = fetched.size();
-                fetch_by_id(other);
+                fetch_by_id(other, perspective);
                 if (fetched.size() > before) { seeds.push_back(other); }
             }
         }
     };
     auto fetch_container_view = [&]() {
-        for (const auto& id : pctx.common_ids) fetch_by_id(id);
+        for (const auto& common_id : pctx.common_ids) {
+            fetch_by_id(common_id, perspective, nullptr, /*require_witness=*/true);
+        }
     };
 
     for (const auto& step : rc.scope_plan.steps) {
@@ -455,8 +1055,9 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         vector::SourceSearchScope sscope;
         sscope.tenant_id = q.tenant_id;
         sscope.visible_engrams.insert(source_visible.begin(), source_visible.end());
-        sscope.as_of = q.as_of_iso8601;
+        sscope.as_of = effective_as_of;
         sscope.include_unknown_time = false;   // §4.2：无时间的 unit 不进召回
+        sscope.model = deps.model;
 
         if (!q.text.empty() && !sscope.visible_engrams.empty()) {
             try {
@@ -492,10 +1093,18 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                     if (fetched_count >= deps.k_max && fetched_count >= target) {
                         rc.source_truncated = 1;
                     }
+                    if (has_incompatible_source_vectors(
+                            db, q.tenant_id, source_visible, effective_as_of,
+                            deps.model, deps.dim)) {
+                        rc.source_degraded_reason = "source_vector_model_mismatch";
+                    }
                 }
             } catch (const std::exception& e) {
                 rc.source_degraded_reason = std::string("source_lane_failed: ") + e.what();
                 source_hits.clear();
+            }
+            if (q.strict_semantic && !rc.source_degraded_reason.empty()) {
+                throw RecallDegradedError(rc.source_degraded_reason);
             }
         } else if (!q.text.empty() && sscope.visible_engrams.empty()) {
             rc.source_degraded_reason = "no_visible_engrams";
@@ -507,6 +1116,8 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         // 的 payload 里、正文非空、且时间与 provenance 取权威元数据。
         std::vector<SourceEntryOut> verified;
         verified.reserve(source_hits.size());
+        const bool sum_has_content_id =
+            persistence::detail::column_exists(db, "source_unit_meta", "content_id");
         std::string loaded_engram;
         std::string loaded_payload;
         for (auto& entry : source_hits) {
@@ -542,12 +1153,18 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             }
             entry.text = std::move(text);
 
-            // 时间与 provenance 以权威元数据为准（索引里没有这两列）。
+            // 时间与 provenance 以权威元数据为准（索引里没有这两列）；兼容缺 content_id 的 schema-40 只读库。
             sqlite3_stmt* raw = nullptr;
-            if (sqlite3_prepare_v2(db,
-                    "SELECT observed_at, provenance, session_id, speaker"
-                    " FROM source_unit_meta WHERE tenant_id = ?1 AND engram_ref = ?2"
-                    "   AND clause_id = ?3", -1, &raw, nullptr) != SQLITE_OK) {
+            const char* meta_sql = sum_has_content_id
+                ? "SELECT observed_at, provenance, session_id, speaker,"
+                  " audience_json, COALESCE(turn_index, -1), content_id"
+                  " FROM source_unit_meta WHERE tenant_id = ?1 AND engram_ref = ?2"
+                  "   AND clause_id = ?3"
+                : "SELECT observed_at, provenance, session_id, speaker,"
+                  " audience_json, COALESCE(turn_index, -1), ''"
+                  " FROM source_unit_meta WHERE tenant_id = ?1 AND engram_ref = ?2"
+                  "   AND clause_id = ?3";
+            if (sqlite3_prepare_v2(db, meta_sql, -1, &raw, nullptr) != SQLITE_OK) {
                 ++rc.source_rejected;
                 continue;
             }
@@ -560,52 +1177,44 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                 continue;
             }
             const auto text_col = [&](int column) {
-                const auto* ptr = sqlite3_column_text(handle.get(), column);
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                return ptr != nullptr ? std::string(reinterpret_cast<const char*>(ptr))
-                                      : std::string();
+                return persistence::detail::column_text_exact(handle.get(), column);
             };
             entry.observed_at = text_col(0);
             entry.provenance = text_col(1);
-            if (entry.session_id.empty()) { entry.session_id = text_col(2); }
-            if (entry.speaker.empty())    { entry.speaker = text_col(3); }
+            const std::string meta_session = text_col(2);
+            const std::string meta_speaker = text_col(3);
+            if (entry.session_id.empty()) { entry.session_id = meta_session; }
+            if (entry.speaker.empty())    { entry.speaker = meta_speaker; }
+            std::string cid = text_col(6);
+            if (cid.empty()) {
+                const std::string audience_json = text_col(4);
+                const std::int64_t turn_index = sqlite3_column_int64(handle.get(), 5);
+                cid = legacy_raw_source_unit_content_id(
+                    meta_session.empty() ? entry.session_id : meta_session,
+                    turn_index,
+                    meta_speaker.empty() ? entry.speaker : meta_speaker,
+                    entry.text,
+                    parse_audience_json(audience_json),
+                    entry.observed_at,
+                    entry.provenance);
+            }
+            entry.content_id = std::move(cid);
             if (entry.observed_at.empty()) {
                 ++rc.source_no_time;   // 无时间不参与召回，也不渲染日期
             }
             verified.push_back(std::move(entry));
         }
         source_hits = std::move(verified);
-    }
-
-    // mask 应用:rerank 之前(spec :107 位序硬约束);evidence 任一可见即可见。
-    std::int64_t masked = 0;
-    const std::size_t before_mask = fetched.size();
-    if (need_mask) {
-        std::vector<FetchedRow> kept;
-        kept.reserve(fetched.size());
-        for (auto& f : fetched) {
-            bool any_visible = false;
-            for (const auto& eng : visible) {
-                if (f.row.evidence_json.find(eng) != std::string::npos) {
-                    any_visible = true; break;
-                }
-            }
-            if (any_visible) kept.push_back(std::move(f));
-            else ++masked;
+        if (q.filter_source_by_tau && q.source_lane.has_value()) {
+            const double tau = q.source_lane->tau_source;
+            std::erase_if(source_hits, [tau](const SourceEntryOut& entry) {
+                return entry.score < tau;
+            });
         }
-        fetched = std::move(kept);
     }
-    rc.frontier_masked_count = masked;
 
-    // Direct evidence eligibility is checked after tenant/perspective masking,
-    // before ranking; malformed certificates cannot become answer context.
-    fetched.erase(std::remove_if(fetched.begin(), fetched.end(), [&](const auto& f) {
-        const auto reason = claim_evidence_error(conn, f.row);
-        if (reason.empty()) { return false;
-}
-        record_claim_exclusion(rc, f.row.tenant_id, f.row.id, reason);
-        return true;
-    }), fetched.end());
+    // mask 应用:在 fetch 阶段已前置过滤，不再积累/泄露不可见行的 masked count。
+    rc.frontier_masked_count = 0;
 
     // ── 5. fuse:按 id 去重(保最高 base)→ Affect-aware rerank → 截断 k。──
     std::unordered_map<std::string, FetchedRow> dedup;
@@ -622,7 +1231,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         cands.push_back({std::move(f.row), f.base, f.salience, f.activation});
     }
     QuerierAffectState qa{};
-    auto breakdown = rerank(cands, qa, q.as_of_iso8601);
+    auto breakdown = rerank(cands, qa, effective_as_of);
     if(q.temporal_evidence) {
         auto request=*q.temporal_evidence;
         request.limit=std::min(request.limit,q.k);
@@ -677,18 +1286,75 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         " returned<=" + std::to_string(q.k)});
 
     // ── 6. ground:承诺/冲突两集补查 + 共识集(已预查)记录。──────────────
+    // 只收集对当前 perspective 可见且在 as_of 有效的声明/边，防止私有承诺或
+    // 私密冲突边污染 todo= 计数、行标签或 unresolved_conflict 拒答判定。
+    std::unordered_map<std::string, bool> ground_elig_cache;
+    auto is_ground_statement_eligible = [&](const std::string& stmt_id) -> bool {
+        if (stmt_id.empty()) {
+            return false;
+        }
+        if (const auto cache_it = ground_elig_cache.find(stmt_id); cache_it != ground_elig_cache.end()) {
+            return cache_it->second;
+        }
+        bool eligible = false;
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT id, tenant_id, holder_id, holder_perspective, subject_kind, "
+                "subject_id, predicate, object_kind, object_value, canonical_object_hash, "
+                "modality, polarity, confidence, observed_at, valid_from, valid_to, "
+                "consolidation_state, review_status, evidence_json, affect_json, "
+                "salience, activation, provenance, semantic_claim_json, source_spans_json, "
+                "nesting_depth, COALESCE(perceived_by_json, '[]') "
+                "FROM statements WHERE id = ?1 AND tenant_id = ?2 LIMIT 1",
+                -1, &raw, nullptr) == SQLITE_OK) {
+            StmtHandle handle(raw);
+            bind_sv(handle.get(), 1, stmt_id);
+            bind_sv(handle.get(), 2, q.tenant_id);
+            if (sqlite3_step(handle.get()) == SQLITE_ROW) {
+                const auto fetched_row = read_row(handle.get());
+                const std::string pb_json = persistence::detail::column_text_exact(handle.get(), 26);
+                const bool state_ok =
+                    fetched_row.row.consolidation_state == "consolidated" ||
+                    fetched_row.row.consolidation_state == "archived" ||
+                    (q.include_volatile && fetched_row.row.consolidation_state == "volatile");
+                const bool review_ok =
+                    fetched_row.row.review_status != "rejected" &&
+                    fetched_row.row.review_status != "pending_review";
+                if (state_ok && review_ok &&
+                    statement_active_at(fetched_row.row, effective_as_of) &&
+                    !planner_evidence_erased(db, fetched_row.row.tenant_id, fetched_row.row.evidence_json) &&
+                    claim_evidence_error(conn, fetched_row.row).empty()) {
+                    bool non_empty_pb = false;
+                    const bool in_pb = json_array_has_member_exact(pb_json, perspective, &non_empty_pb);
+                    const bool owner_in_pb = json_array_has_member_exact(pb_json, fetched_row.row.holder_id);
+                    if (!non_empty_pb || (in_pb && owner_in_pb)) {
+                        if (fetched_row.row.holder_id == perspective && fetched_row.row.holder_id != q.tenant_id) {
+                            eligible = true;
+                        } else {
+                            eligible = evidence_is_visible(fetched_row.row.evidence_json, get_perspective_visible());
+                        }
+                    }
+                }
+            }
+        }
+        ground_elig_cache.emplace(stmt_id, eligible);
+        return eligible;
+    };
     {
         sqlite3_stmt* raw = nullptr;
-        if (sqlite3_prepare_v2(db,
-            "SELECT stmt_id FROM commitments WHERE tenant_id=?1 AND "
-            "state IN ('ACTIVE','created')", -1, &raw, nullptr) == SQLITE_OK) {
+        const std::string cmt_sql =
+            "SELECT c.stmt_id FROM commitments c WHERE c.tenant_id=?1 "
+            "AND " + prospective::active_commitment_at_sql(db, "c", "?2");
+        if (sqlite3_prepare_v2(db, cmt_sql.c_str(), -1, &raw, nullptr) == SQLITE_OK) {
             StmtHandle h(raw);
             bind_sv(h.get(), 1, q.tenant_id);
+            bind_sv(h.get(), 2, effective_as_of);
             while (sqlite3_step(h.get()) == SQLITE_ROW) {
-                const auto* p = sqlite3_column_text(h.get(), 0);
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                if (p != nullptr) { pctx.todo_ids.insert(reinterpret_cast<const char*>(p));
-}
+                const std::string sid = persistence::detail::column_text_exact(h.get(), 0);
+                if (is_ground_statement_eligible(sid)) {
+                    pctx.todo_ids.insert(sid);
+                }
             }
         }
     }
@@ -696,18 +1362,21 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db,
             "SELECT src_id, dst_id FROM statement_edges WHERE tenant_id=?1 AND "
-            "edge_kind='conflicts_with'", -1, &raw, nullptr) == SQLITE_OK) {
+            "edge_kind='conflicts_with' "
+            "AND (created_at IS NULL OR created_at = '' "
+            "     OR (starling_ts_key(?2) IS NOT NULL AND starling_ts_key(created_at) IS NOT NULL "
+            "         AND starling_ts_key(created_at) <= starling_ts_key(?2)))",
+            -1, &raw, nullptr) == SQLITE_OK) {
             StmtHandle h(raw);
             bind_sv(h.get(), 1, q.tenant_id);
+            bind_sv(h.get(), 2, effective_as_of);
             while (sqlite3_step(h.get()) == SQLITE_ROW) {
-                const auto* a = sqlite3_column_text(h.get(), 0);
-                const auto* dst_text = sqlite3_column_text(h.get(), 1);
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                if (a != nullptr) { pctx.conflict_ids.insert(reinterpret_cast<const char*>(a));
-}
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                if (dst_text != nullptr) { pctx.conflict_ids.insert(reinterpret_cast<const char*>(dst_text));
-}
+                const std::string src_id = persistence::detail::column_text_exact(h.get(), 0);
+                const std::string dst_id = persistence::detail::column_text_exact(h.get(), 1);
+                if (is_ground_statement_eligible(src_id) && is_ground_statement_eligible(dst_id)) {
+                    pctx.conflict_ids.insert(src_id);
+                    pctx.conflict_ids.insert(dst_id);
+                }
             }
         }
     }
@@ -752,7 +1421,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     // 会被语句门槛误杀（阶段 A 冒烟发现）。
     abstain_input.max_score = breakdown.empty() ? 0.0 : breakdown.front().final_score;
     abstain_input.source_evidence = source_is_evidence;
-    abstain_input.frontier_denied = need_mask && before_mask > 0 && cands.empty() && !source_is_evidence;
+    abstain_input.frontier_denied = false;
     if (!cands.empty()) {
         bool all_recanted = true;
         for (const auto& c : cands)
@@ -865,10 +1534,13 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
             ev.event_type   = "statement.recalled";
             ev.primary_id   = e.row.id;
             ev.aggregate_id = e.row.id;
-            ev.payload_json = std::string("{\"statement_id\":\"") + e.row.id +
-                "\",\"querier\":\"" + q.querier + "\",\"perspective\":\"" +
-                perspective + "\",\"intent\":\"" + rc.intent_name +
-                "\",\"query_id\":\"" + q.query_id + "\"}";
+            ev.payload_json = nlohmann::json{
+                {"statement_id", e.row.id},
+                {"querier", q.querier},
+                {"perspective", perspective},
+                {"intent", rc.intent_name},
+                {"query_id", q.query_id},
+            }.dump();
             ev.version = "v1";
             ev.idempotency_key = bus::compute_idempotency_key(
                 "statement.recalled", e.row.id, e.row.id, q.query_id, bucket);

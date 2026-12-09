@@ -128,7 +128,9 @@ std::vector<NestedBelief> what_does_X_think_Y_believes(
     std::string_view y,
     std::string_view tenant,
     std::string_view as_of,
-    int max_unwrap = nesting_depth_writer::kDefaultMaxNestingDepth);
+    int max_unwrap = nesting_depth_writer::kDefaultMaxNestingDepth,
+    bool include_volatile = false,
+    bool use_holder_cutoff = false);
 
 // 预测依据(v1 诚实契约:返回可审计的 basis——X 的相关信念/偏好/承诺,
 // 不编造预测文本;LLM 模拟归 P3+)。
@@ -160,6 +162,19 @@ std::vector<CommitmentFact> who_committed(
     std::string_view about,
     std::string_view tenant,
     std::string_view as_of);
+
+// 7b. who_committed_visible:视角受限的活跃承诺查询——仅返回 holder 自有或
+//     evidence_json 命中 frontier.visible_engrams_at(tenant, holder, as_of) 的行,
+//     支持 '' 无界 valid_from/valid_to、审核守卫、include_volatile 与转义 LIKE。
+std::vector<CommitmentFact> who_committed_visible(
+    persistence::SqliteAdapter& adapter,
+    cognizer::KnowledgeFrontier& frontier,
+    std::string_view holder,
+    std::string_view about,
+    std::string_view tenant,
+    std::string_view as_of,
+    bool include_volatile = true,
+    bool use_holder_cutoff = false);
 
 // ─── per-family social-cognition operators ────────────────────────────────────
 

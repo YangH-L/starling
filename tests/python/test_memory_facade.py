@@ -126,3 +126,60 @@ def test_observed_at_follows_now_not_wall_clock(tmp_path):
     mem.remember("Bob owns the auth module", now="2026-01-01T00:00:07Z")
     with sqlite3.connect(str(tmp_path / "m.db")) as c:
         assert {r[0] for r in c.execute("SELECT observed_at FROM statements")} == {"2026-01-01T00:00:07Z"}
+    mem.close()
+
+
+def test_remember_control_bytes_fail_before_writing_and_cutoff_requires_bool(tmp_path):
+    """P2 #1 & P3 #3: Memory.remember and DashboardEngine.remember reject interior control bytes before
+    writing any engram or bus_events row, and use_holder_cutoff rejects string 'false'."""
+    import sqlite3
+    import pytest
+    from starling.dashboard import DashboardConfig
+    from starling.dashboard.engine import DashboardEngine
+
+    llm = starling.make_stub_llm(default_response=CANNED_JSON)
+    mem_db = str(tmp_path / "ctrl_mem.db")
+    mem = starling.Memory.open(mem_db, agent="alice", llm=llm)
+    try:
+        for kwargs in (
+            {"holder": "ali\x01ce"},
+            {"interlocutor": "bo\x01b"},
+            {"audience": ["alice", "bo\x01b"]},
+        ):
+            with pytest.raises((ValueError, RuntimeError)):
+                mem.remember("secret payload", **kwargs)
+        with sqlite3.connect(mem_db) as c:
+            assert c.execute("SELECT COUNT(*) FROM engrams").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM bus_events").fetchone()[0] == 0
+
+        for fn in (
+            lambda: mem.query("Bob", use_holder_cutoff="false"),
+            lambda: mem._core.resolve_source_units(["a" * 64], use_holder_cutoff="false"),
+            lambda: mem._core.build_working_set("bob", use_holder_cutoff="false"),
+            lambda: mem._core.nested_beliefs("bob", use_holder_cutoff="false"),
+            lambda: mem._core.commitments(use_holder_cutoff="false"),
+            lambda: mem._core.retain_source_turns("k", [], ["alice"], advance_holder_cutoff="false"),
+            lambda: mem._core.retain_source_turns("k", [], ["alice"], legacy_v1_replay_only="false"),
+        ):
+            with pytest.raises(TypeError):
+                fn()
+    finally:
+        mem.close()
+
+    eng_db = tmp_path / "ctrl_eng.db"
+    cfg = DashboardConfig(db_path=str(eng_db), agent="alice", token="")
+    eng = DashboardEngine(cfg)
+    eng.llm = llm
+    try:
+        for kwargs in (
+            {"holder": "ali\x01ce"},
+            {"interlocutor": "bo\x01b"},
+            {"audience": ["alice", "bo\x01b"]},
+        ):
+            with pytest.raises((ValueError, RuntimeError)):
+                eng.remember("secret payload", **kwargs)
+        with sqlite3.connect(str(eng_db)) as c:
+            assert c.execute("SELECT COUNT(*) FROM engrams").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM bus_events").fetchone()[0] == 0
+    finally:
+        eng.close()

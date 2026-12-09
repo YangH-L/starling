@@ -285,11 +285,29 @@ TEST(WorldFork, UpgradeSeedMigratesCopyAndKeepsOld) {
     // ALTER TABLE ADD COLUMN，不能跑两次：同时去掉 events.incarnation，库才真的是 39 版的样子，升级时补跑 0040 不报
     // duplicate column（之后新加迁移时按它的形状改这里）。
     insert_statements(old_seed.db_path, old_seed.tenant, 0, 3);
-    // 下面撤销的是 0040 的形状；最新迁移不是 40 就直接失败，免得将来造出形状与版本对不上的库（C2 审查 M2）。
-    ASSERT_EQ(schema_of(old_seed.db_path), 40);
+    // 下面撤销的是 0044 的形状；最新迁移不是 44 就直接失败，免得将来造出形状与版本对不上的库（C2 审查 M2）。
+    ASSERT_EQ(schema_of(old_seed.db_path), 44);
     run_sql(old_seed.db_path, "DELETE FROM schema_migrations "
                               "WHERE version = (SELECT MAX(version) FROM schema_migrations); "
-                              "ALTER TABLE events DROP COLUMN incarnation;");
+                              "CREATE TABLE grounding_acts_old ("
+                              "    id TEXT PRIMARY KEY, "
+                              "    tenant_id TEXT NOT NULL, "
+                              "    common_ground_id TEXT NOT NULL, "
+                              "    act TEXT NOT NULL CHECK (act IN "
+                              "        ('assert','acknowledge','repair','withdraw','supersede',"
+                              "         'expire','unground')), "
+                              "    actor_cognizer_id TEXT, "
+                              "    statement_id TEXT, "
+                              "    occurred_at TEXT NOT NULL, "
+                              "    metadata_json TEXT NOT NULL DEFAULT '{}'"
+                              "); "
+                              "INSERT INTO grounding_acts_old "
+                              "    SELECT id, tenant_id, common_ground_id, act, actor_cognizer_id, "
+                              "           statement_id, occurred_at, metadata_json FROM grounding_acts; "
+                              "DROP TABLE grounding_acts; "
+                              "ALTER TABLE grounding_acts_old RENAME TO grounding_acts; "
+                              "CREATE INDEX idx_grounding_acts_cg "
+                              "    ON grounding_acts(tenant_id, common_ground_id, occurred_at);");
     ASSERT_LT(schema_of(old_seed.db_path), persistence::MigrationRunner::latest_embedded_version());
     const std::string old_sha = file_sha256(old_seed.db_path);
 

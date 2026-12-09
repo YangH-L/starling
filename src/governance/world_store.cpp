@@ -9,15 +9,19 @@
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 
 #include <sqlite3.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -28,6 +32,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <system_error>
 #include <utility>
 
@@ -548,13 +553,12 @@ persistence::SqliteHandle open_read_only(const std::string& path,
                                   (raw != nullptr ? sqlite3_errmsg(raw) : "alloc"));
     }
     sqlite3_busy_timeout(raw, 5000);
+    persistence::register_sqlite_functions(raw);
     return handle;
 }
 
 std::string column_text(sqlite3_stmt* stmt, int idx) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, idx));
-    return txt != nullptr ? std::string(txt) : std::string{};
+    return persistence::detail::column_text_exact(stmt, idx);
 }
 
 std::int64_t single_int(sqlite3* dbh, const char* sql) {
@@ -602,8 +606,9 @@ void statement_activity_on(sqlite3* dbh, const std::string& tenant, WorldStats& 
 std::string world_time_on(sqlite3* dbh, const std::string& tenant) {
     if (table_exists(dbh, "source_unit_meta")) {
         persistence::Stmt query(dbh,
-            "SELECT MAX(observed_at) FROM source_unit_meta "
-            "WHERE tenant_id=?1 AND observed_at IS NOT NULL AND observed_at <> ''");
+            "SELECT observed_at FROM source_unit_meta "
+            "WHERE tenant_id=?1 AND observed_at IS NOT NULL AND observed_at <> '' "
+            "ORDER BY COALESCE(starling_ts_key(observed_at), observed_at) DESC LIMIT 1");
         query.bind(tenant);
         if (query.step_row()) {
             std::string stamp = column_text(query.raw(), 0);
@@ -611,7 +616,9 @@ std::string world_time_on(sqlite3* dbh, const std::string& tenant) {
         }
     }
     if (table_exists(dbh, "engrams")) {
-        persistence::Stmt query(dbh, "SELECT MAX(created_at) FROM engrams WHERE tenant_id=?1");
+        persistence::Stmt query(dbh,
+            "SELECT created_at FROM engrams WHERE tenant_id=?1 AND created_at IS NOT NULL AND created_at <> '' "
+            "ORDER BY COALESCE(starling_ts_key(created_at), created_at) DESC LIMIT 1");
         query.bind(tenant);
         if (query.step_row()) { return column_text(query.raw(), 0); }
     }
@@ -715,6 +722,16 @@ std::string digest_of_file(const fs::path& db_file, const std::string& tenant,
                            persistence::ReadOnlyFreeze freeze) {
     auto conn = persistence::Connection::open_read_only(db_file, freeze);
     return digest_or_empty(conn, tenant);
+}
+
+bool digest_matches_legacy_of_file(const fs::path& db_file, const std::string& tenant,
+                                   persistence::ReadOnlyFreeze freeze,
+                                   std::string_view expected_digest) {
+    auto conn = persistence::Connection::open_read_only(db_file, freeze);
+    for (const char* table : {"statements", "statement_vectors", "events"}) {
+        if (!table_exists(conn.raw(), table)) { return false; }
+    }
+    return memoryops::matches_compatible_legacy_digest(conn, tenant, expected_digest);
 }
 
 // 向量在库文件之外的后端（zvec）拍出来的快照、复制出来的世界缺向量，不是完整的世界（spec §12）。快照、回滚、
@@ -829,11 +846,22 @@ void set_auto_snapshot(RegistryDb& reg, const std::string& world, const AutoSnap
     (void)reg.update_world_settings(world, overrides);
 }
 
+bool stat_file_strict(const std::string& path, struct stat& st_out) {
+    if (::stat(path.c_str(), &st_out) == 0) {
+        return true;
+    }
+    const int saved = errno;
+    if (saved == ENOENT) {
+        return false;
+    }
+    throw WorldStoreError("snapshot_failed", path + ": " + std::strerror(saved));
+}
+
 // ---- 世界统计与快照（W2） --------------------------------------------------
 
 std::string snapshot_world_time(const std::string& db_path, const std::string& tenant) {
-    std::error_code err;
-    if (!fs::exists(db_path, err)) { return {}; }
+    struct stat file_stat{};
+    if (!stat_file_strict(db_path, file_stat)) { return {}; }
     try {
         const auto handle = open_read_only(db_path);
         return world_time_on(handle.get(), tenant);
@@ -851,17 +879,19 @@ WorldStats world_stats(const std::string& db_path, const std::string& tenant) {
 WorldStats world_stats(const std::string& db_path, const std::string& tenant,
                        persistence::ReadOnlyFreeze freeze) {
     WorldStats stats;
-    std::error_code err;
-    if (!fs::exists(db_path, err)) { return stats; }
-    const auto main_size = fs::file_size(db_path, err);
-    if (!err) { stats.db_bytes += static_cast<std::int64_t>(main_size); }
-    const auto wal_size = fs::file_size(db_path + "-wal", err);   // 不存在时按 0 计
-    if (!err) { stats.db_bytes += static_cast<std::int64_t>(wal_size); }
+    struct stat file_stat{};
+    if (!stat_file_strict(db_path, file_stat)) { return stats; }
+    stats.db_bytes += static_cast<std::int64_t>(file_stat.st_size);
+    struct stat wal_st{};
+    if (stat_file_strict(db_path + "-wal", wal_st)) {
+        stats.db_bytes += static_cast<std::int64_t>(wal_st.st_size);
+    }
     try {
         const auto handle = open_read_only(db_path, freeze);
         stats.live_bytes = live_bytes_of(handle.get());
         stats.statements = count_tenant_rows(handle.get(), "statements", tenant);
         stats.engrams = count_tenant_rows(handle.get(), "engrams", tenant);
+        stats.source_units = count_tenant_rows(handle.get(), "source_unit_meta", tenant);
         stats.world_time = world_time_on(handle.get(), tenant);
         statement_activity_on(handle.get(), tenant, stats);
     } catch (const WorldStoreError&) {
@@ -875,8 +905,8 @@ WorldStats world_stats(const std::string& db_path, const std::string& tenant,
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 std::string world_digest(const std::string& db_path, const std::string& tenant,
                          persistence::ReadOnlyFreeze freeze) {
-    std::error_code err;
-    if (!fs::exists(db_path, err)) { return {}; }
+    struct stat file_stat{};
+    if (!stat_file_strict(db_path, file_stat)) { return {}; }
     try {
         return digest_of_file(db_path, tenant, freeze);
     } catch (const WorldStoreError&) {
@@ -894,8 +924,8 @@ void verify_world_tenant(const std::string& db_path, const std::string& tenant) 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 void verify_world_tenant(const std::string& db_path, const std::string& tenant,
                          persistence::ReadOnlyFreeze freeze) {
-    std::error_code err;
-    if (!fs::exists(db_path, err)) { return; }   // 新世界：库留到首次激活才建
+    struct stat file_stat{};
+    if (!stat_file_strict(db_path, file_stat)) { return; }   // 新世界：库留到首次激活才建
     try {
         const auto handle = open_read_only(db_path, freeze);
         std::vector<std::string> tables;
@@ -961,7 +991,11 @@ SnapshotEntry take_snapshot(RegistryDb& reg, const std::string& world,
     // 库文件不存在（世界从未激活）：在打开连接前拒绝，否则 mode=ro 只会报含糊的
     // "unable to open database file"。
     std::error_code exists_err;
-    if (!fs::exists(entry.db_path, exists_err)) {
+    const bool db_exists_check = fs::exists(entry.db_path, exists_err);
+    if (exists_err) {
+        throw WorldStoreError("snapshot_failed", entry.db_path + ": " + exists_err.message());
+    }
+    if (!db_exists_check) {
         throw WorldStoreError("snapshot_failed",
                               "database file " + entry.db_path + " does not exist");
     }
@@ -1434,6 +1468,7 @@ void require_no_other_connection(const fs::path& db_file) {
                               "cannot open " + db_file.string() + " to check for other "
                               "connections: " + (raw != nullptr ? sqlite3_errmsg(raw) : "alloc"));
     }
+    persistence::register_sqlite_functions(raw);
     sqlite3_busy_timeout(raw, 0);
     for (const char* sql : {"PRAGMA locking_mode=EXCLUSIVE", "BEGIN EXCLUSIVE", "ROLLBACK"}) {
         // 这条连接没开扩展结果码，sqlite3_exec 回的就是主结果码（SQLITE_BUSY / SQLITE_LOCKED）。
@@ -1620,10 +1655,14 @@ RollbackResult rollback_world(const RegistryDb& reg, const std::string& world,
         //     空串，裁定 R10）；条目带 digest 时必须相等，不等说明快照文件登记之后被改过（spec §7.2）。旧条目（digest
         //     为空）不比较。
         const std::string restored = "restored " + db_file.string() + " from snapshot '" + snap.id + "'";
+        bool digest_verified = false;
         try {
             if (opts.after_replace_for_test) { opts.after_replace_for_test(); }
             // 换上之后的库已是登记的世界（引擎由调用方之后重开）：按记录选（裁定 R36）。
             result.digest = digest_of_file(db_file, entry.tenant, read_only_freeze_for(entry));
+            digest_verified = snap.digest.empty() || result.digest == snap.digest ||
+                              digest_matches_legacy_of_file(db_file, entry.tenant,
+                                                            read_only_freeze_for(entry), snap.digest);
         } catch (const WorldStoreError& replaced_err) {
             throw WorldStoreError::after_replace(replaced_err.code(), restored + ", but " +
                                                                        replaced_err.what());
@@ -1634,7 +1673,7 @@ RollbackResult rollback_world(const RegistryDb& reg, const std::string& world,
             throw WorldStoreError::after_replace("snapshot_failed",
                                                  restored + ", but cannot compute its digest");
         }
-        if (!snap.digest.empty() && result.digest != snap.digest) {
+        if (!digest_verified) {
             throw WorldStoreError::after_replace(
                 "restore_digest_mismatch",
                 restored + ", but its digest " + result.digest + " differs from the recorded " +
@@ -1743,7 +1782,11 @@ const SnapshotEntry* newest_snapshot(const std::vector<SnapshotEntry>& listed, c
 // 库里有没有这个会话的 unit（按租户）。库文件或表不存在算没有。
 bool session_known(const WorldRecord& entry, const std::string& session_id) {
     std::error_code err;
-    if (!fs::exists(entry.db_path, err)) { return false; }
+    const bool exists = fs::exists(entry.db_path, err);
+    if (err) {
+        throw WorldStoreError("snapshot_failed", entry.db_path + ": " + err.message());
+    }
+    if (!exists) { return false; }
     return with_read_only(entry.db_path, read_only_freeze_for(entry), [&](sqlite3* dbh) {
         if (!table_exists(dbh, "source_unit_meta")) { return false; }
         persistence::Stmt query(dbh, "SELECT 1 FROM source_unit_meta "
@@ -1756,7 +1799,11 @@ bool session_known(const WorldRecord& entry, const std::string& session_id) {
 // 当前的内容标记；库文件不存在时为空串（与「没有内容」相同）。
 std::string current_content_mark(const WorldRecord& entry) {
     std::error_code err;
-    if (!fs::exists(entry.db_path, err)) { return {}; }
+    const bool exists = fs::exists(entry.db_path, err);
+    if (err) {
+        throw WorldStoreError("snapshot_failed", entry.db_path + ": " + err.message());
+    }
+    if (!exists) { return {}; }
     return with_read_only(entry.db_path, read_only_freeze_for(entry),
                           [&](sqlite3* dbh) { return content_mark_on(dbh, entry.tenant); });
 }
@@ -1871,7 +1918,11 @@ SessionList list_sessions(const RegistryDb& reg, const std::string& world, std::
     }
     SessionList out;
     std::error_code err;
-    if (!fs::exists(entry.db_path, err)) { return out; }
+    const bool exists = fs::exists(entry.db_path, err);
+    if (err) {
+        throw WorldStoreError("snapshot_failed", entry.db_path + ": " + err.message());
+    }
+    if (!exists) { return out; }
     with_read_only(entry.db_path, read_only_freeze_for(entry), [&](sqlite3* dbh) {
         if (!table_exists(dbh, "source_unit_meta")) { return; }
         // 一个读事务（这是独立的只读连接，不是引擎连接）：总数、无时间计数与各行出自
@@ -2123,7 +2174,11 @@ ForkResult fork_world(RegistryDb& reg, const std::string& source, const std::str
         from = snap.path;
     } else {
         std::error_code exists_err;
-        if (!fs::exists(from, exists_err)) {
+        const bool db_exists = fs::exists(from, exists_err);
+        if (exists_err) {
+            throw WorldStoreError("snapshot_failed", from.string() + ": " + exists_err.message());
+        }
+        if (!db_exists) {
             throw WorldStoreError("snapshot_failed",
                                   "database file of '" + source + "' does not exist");
         }

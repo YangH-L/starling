@@ -271,5 +271,33 @@ TEST(StructuredMemoryClosure, ExtractionCommitAndStructuredRetrievalRoundTrip) {
     EXPECT_EQ(view.excluded_invalid_evidence, 0u);
 }
 
+TEST(StructuredMemoryClosure, SelectStructuredClaimsAcceptsNanosecondAndYear9999UtcWhileRejectingOffset) {
+    const auto database = persistence::SqliteAdapter::open(":memory:");
+    persistence::MigrationRunner(database->connection().raw()).migrate_to_latest();
+    const auto claim = make_stored_claim(*database, "s-hi", 0, "2026-06-01T02:00:00.123456789Z");
+
+    retrieval::StructuredClaimRequest request;
+    request.tenant_id = "default";
+    request.holder_id = "Nora";
+    request.subject_id = "Nora";
+    request.predicate = "trusts";
+    request.topic = "ferry operator";
+    request.limit = 1;
+
+    request.as_of_iso8601 = "2026-06-01T02:00:00+01:00";
+    const auto v_off = retrieval::select_structured_claims(
+        database->connection(), {claim.row}, request);
+    EXPECT_FALSE(v_off.sufficient);
+    EXPECT_EQ(v_off.insufficiency_reason, "invalid_as_of");
+
+    request.as_of_iso8601 = "2026-06-01T02:00:00.123456789Z";
+    const auto v1 = retrieval::select_structured_claims(database->connection(), {claim.row}, request);
+    ASSERT_EQ(v1.selected.size(), 1u);
+
+    request.as_of_iso8601 = "9999-12-31T23:59:59.5Z";
+    const auto v2 = retrieval::select_structured_claims(database->connection(), {claim.row}, request);
+    ASSERT_EQ(v2.selected.size(), 1u);
+}
+
 }  // namespace
 }  // namespace starling

@@ -245,5 +245,43 @@ TEST_F(FrontierFilterTest, FrontierMaskedCountReflectsExcluded) {
     }
 }
 
+TEST_F(FrontierFilterTest, EmbeddedNulInHolderIdRemainsIsolatedInBasicRetriever) {
+    const std::string clean_holder = "alice";
+    const std::string evil_holder("alice\0evil", 10);
+
+    insert_stmt_with_evidence(*adapter_, "s-clean", "t1", clean_holder, "bob", "knows", "clean-val", "[]");
+
+    // Bind evil_holder with explicit byte length so SQLite stores the embedded NUL intact.
+    sqlite3_stmt* raw = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(
+        adapter_->connection().raw(),
+        "INSERT INTO statements("
+        "id, tenant_id, holder_id, holder_perspective, subject_kind, subject_id, predicate,"
+        "object_kind, object_value, canonical_object_hash, canonical_object_hash_version,"
+        "modality, polarity, confidence, observed_at, salience, affect_json, activation,"
+        "last_accessed, provenance, evidence_json, source_spans_json, perceived_by_json,"
+        "consolidation_state, review_status, created_at, updated_at) VALUES ("
+        "'s-evil','t1',?,'first_person','cognizer','bob','knows','str','evil-val','hash-e','v1',"
+        "'believes','pos',0.9,'2026-04-15T00:00:00Z',0.5,'{}',0.5,'2026-04-15T00:00:00Z',"
+        "'user_input','[]','[]','[]','consolidated','approved','2026-04-15T00:00:00Z','2026-04-15T00:00:00Z')",
+        -1, &raw, nullptr));
+    persistence::StmtHandle h{raw};
+    ASSERT_EQ(SQLITE_OK, sqlite3_bind_text(raw, 1, evil_holder.data(), static_cast<int>(evil_holder.size()), SQLITE_TRANSIENT));
+    ASSERT_EQ(SQLITE_DONE, sqlite3_step(raw));
+
+    BasicRetriever r(*adapter_);
+    auto p_clean = base_params();
+    p_clean.holder_id = clean_holder;
+    const auto res_clean = r.run(p_clean);
+    ASSERT_EQ(res_clean.rows.size(), 1u);
+    EXPECT_EQ(res_clean.rows[0].id, "s-clean");
+
+    auto p_evil = base_params();
+    p_evil.holder_id = evil_holder;
+    const auto res_evil = r.run(p_evil);
+    ASSERT_EQ(res_evil.rows.size(), 1u);
+    EXPECT_EQ(res_evil.rows[0].id, "s-evil");
+}
+
 }  // namespace
 }  // namespace starling::retrieval

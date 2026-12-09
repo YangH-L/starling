@@ -5,6 +5,10 @@
 
 #include <sqlite3.h>
 
+#include <map>
+#include <utility>
+
+#include "starling/extractor/claim_contract.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
 
@@ -121,21 +125,73 @@ std::string EpisodicEventStore::latest_event_location(
     std::string_view tenant, std::string_view theme_id) {
     sqlite3* db = conn_.raw();
     const char* sql =
-        "SELECT e.location "
+        "SELECT e.location, e.event_time, s.observed_at, e.seq, s.id, "
+        "CASE WHEN json_valid(s.evidence_json) THEN "
+        "COALESCE(json_extract(s.evidence_json,'$[0].engram_ref'), "
+        "json_extract(s.evidence_json,'$[0].engram_id')) END "
         "FROM episodic_events e "
         "JOIN statements s ON s.id=e.statement_id AND s.tenant_id=e.tenant_id "
-        "WHERE e.tenant_id=? AND s.object_value=? AND s.modality='occurred' "
-        "ORDER BY e.seq DESC LIMIT 1";
+        "WHERE e.tenant_id=? AND s.object_value=? AND s.modality='occurred'";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)
         throw make_sqlite_error(db, "EpisodicEventStore::latest_event_location prepare");
     StmtHandle h(raw);
     bind_sv(h.get(), 1, tenant);
     bind_sv(h.get(), 2, theme_id);
-    const int rc = sqlite3_step(h.get());
-    if (rc == SQLITE_ROW) return col_text(h.get(), 0);
-    if (rc == SQLITE_DONE) return "";
-    throw make_sqlite_error(db, "EpisodicEventStore::latest_event_location step");
+    using TimeKey = std::pair<std::string, std::string>;
+    struct Location {
+        sqlite3_int64 sequence;
+        std::string value;
+        bool ambiguous = false;
+    };
+    std::optional<TimeKey> latest;
+    std::map<std::string, Location> by_source;
+    int step_result = SQLITE_OK;
+    while ((step_result = sqlite3_step(h.get())) == SQLITE_ROW) {
+        const auto occurred = col_text(h.get(), 1);
+        auto observed = col_text(h.get(), 2);
+        if (!extractor::claim_is_explicit_utc_time(observed)) {
+            observed.clear();
+        }
+        // The model can return a relative expression ("9am", "now", …).
+        // Do not let SQLite evaluate it against the current process clock.
+        const auto order_time = extractor::claim_is_explicit_utc_time(occurred) ? occurred : observed;
+        TimeKey key{order_time, observed};
+        if (latest && key < *latest) {
+            continue;
+        }
+        if (!latest || key > *latest) {
+            latest = std::move(key);
+            by_source.clear();
+        }
+        const auto ref = col_text(h.get(), 5);
+        const auto origin = ref.empty() ? "statement:" + col_text(h.get(), 4) : "engram:" + ref;
+        const auto seq = sqlite3_column_int64(h.get(), 3);
+        const auto value = col_text(h.get(), 0);
+        auto [entry, inserted] = by_source.try_emplace(origin, Location{seq, value});
+        if (!inserted) {
+            auto& prior = entry->second;
+            if (seq > prior.sequence) {
+                prior = Location{seq, value};
+            } else if (seq == prior.sequence && prior.value != value) {
+                prior.ambiguous = true;
+            }
+        }
+    }
+    if (step_result != SQLITE_DONE) {
+        throw make_sqlite_error(db, "EpisodicEventStore::latest_event_location step");
+    }
+    if (by_source.empty()) {
+        return {};
+    }
+    const auto& result = by_source.begin()->second.value;
+    for (const auto& [origin, location] : by_source) {
+        // A sequence number is local to a single extraction, not a clock.
+        if (location.ambiguous || location.value != result) {
+            return {};
+        }
+    }
+    return result;
 }
 
 }  // namespace starling::store

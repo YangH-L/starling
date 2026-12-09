@@ -44,6 +44,7 @@ struct RememberParams {
     std::string source_prefix;        // 幂等键前缀:"mem-" / "dash-"
     std::string created_at_iso8601;   // Python 侧 datetime→ISO(签名归一)
     std::vector<std::uint8_t> payload;
+    std::vector<std::string> audience; // 可空;非空时显式覆盖 perceived_by
 };
 
 struct RememberOutcome {
@@ -380,17 +381,21 @@ TickOutcome tick_all(persistence::SqliteAdapter& adapter,
                      RuntimeHealth health = RuntimeHealth::READY,
                      bool skip_embed = false);
 
-// 只跑嵌入阶段:反复调 worker.tick_one_batch 直到积压排空,累加各批的成功与失败数。
-// 与 tick_all 的区别:不碰承诺触发、共同基础、回放、投影、出箱,也不看健康门控
-// (调用方要的是"让新语句可被召回",不是周期维护)。
-// 停止条件:某一批嵌入 0 条即停。只剩失败行时,第一批全部失败后就返回,同一次调用
-// 不会反复重试它们(重试留给下次调用,受 WorkerConfig::max_retry 限制);一批里有成功
-// 有失败则继续下一批。嵌入失败只计数不抛(tick_one_batch 自己记失败行与重试次数);
-// SQLite 层错误照常向上抛。只统计语句分支的 embedded/failed,来源 lane 的计数不计入,
-// 也不影响停止判断。
+// 只跑嵌入阶段:反复调 worker.tick_one_batch 直到积压排空,累加各批的成功与失败数
+// (含语句分支与左脑来源分支)。与 tick_all 的区别:不碰承诺触发、共同基础、回放、投影、
+// 出箱,也不看健康门控(调用方要的是"让新语句与原文单元可被召回",不是周期维护)。
+// 停止条件:某一批 statements 与 source_units 均嵌入 0 条即停。只剩失败行时,第一批全部
+// 失败后就返回,同一次调用不会反复重试它们(重试留给下次调用,受 WorkerConfig::max_retry
+// 限制);一批里有成功有失败则继续下一批。嵌入失败只计数不抛(tick_one_batch 自己记失败行
+// 与重试次数);SQLite 层错误照常向上抛。保留 embedded/failed 为语句分支计数不变,增量
+// 提供 source_embedded/source_failed 为左脑来源分支计数。
 struct EmbedPendingOutcome {
     int embedded = 0;
     int failed = 0;
+    int source_embedded = 0;
+    int source_failed = 0;
+    int exhausted = 0;
+    int source_exhausted = 0;
 };
 
 EmbedPendingOutcome embed_pending(persistence::SqliteAdapter& adapter,

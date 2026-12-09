@@ -1,4 +1,5 @@
 #include "starling/persistence/connection.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 
 #include <array>
 #include <atomic>
@@ -58,6 +59,11 @@ Connection::ReadOnlyUri Connection::read_only_uri(const std::filesystem::path& d
     return ReadOnlyUri{.uri = "file:" + uri_escape_path(target.string()) +
                               (frozen_wal ? "?mode=ro&immutable=1" : "?mode=ro"),
                        .immutable = frozen_wal,};
+}
+
+Connection::Connection(SqliteHandle handle, bool immutable)
+    : handle_(std::move(handle)), immutable_(immutable) {
+    register_sqlite_functions(handle_.get());
 }
 
 Connection Connection::open_read_only(const std::filesystem::path& db_path, ReadOnlyFreeze freeze) {

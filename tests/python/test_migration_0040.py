@@ -119,11 +119,12 @@ def test_0040_adds_only_the_column_and_old_rows_read_blank(tmp_path):
 
     mem = _mem(db)                                        # 打开即迁移到最新
     mem.close()
-    assert _schema_version(db) == 40 == _core.latest_schema_version()
+    assert _schema_version(db) == 44 == _core.latest_schema_version()
     after_info, after_indexes = _table_shape(db)
-    # 只多了末尾一列:TEXT NOT NULL DEFAULT '',不在主键里;原有列、主键、索引都不变。
-    assert after_info[:-1] == before_info
-    assert after_info[-1] == ("incarnation", "TEXT", 1, "''", 0)
+    # 只在末尾追加 0040 incarnation 与 0041 audience_json:TEXT NOT NULL DEFAULT '',不在主键里;原有列、主键、索引都不变。
+    assert after_info[:-2] == before_info
+    assert after_info[-2] == ("incarnation", "TEXT", 1, "''", 0)
+    assert after_info[-1] == ("audience_json", "TEXT", 1, "''", 0)
     assert after_indexes == before_indexes
     # 不回填:旧行全是 '',其余列逐列原样。
     assert _rows(db, COLUMNS_39) == before_rows
@@ -170,8 +171,20 @@ def test_digest_is_unchanged_across_0040(tmp_path):
     failing.close()
 
     with sqlite3.connect(str(db)) as conn:
+        conn.execute("DROP TABLE IF EXISTS holder_read_cutoffs")
+        conn.execute("DROP TABLE IF EXISTS commitment_transitions")
+        conn.execute("DROP TABLE IF EXISTS source_unit_backfill_unresolved")
+        conn.execute("DROP TABLE IF EXISTS zvec_vectors")
+        conn.execute("ALTER TABLE statements DROP COLUMN audience_authoritative")
+        conn.execute("ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance")
+        conn.execute("ALTER TABLE commitment_triggers DROP COLUMN fired_at")
+        conn.execute("ALTER TABLE events DROP COLUMN audience_json")
         conn.execute("ALTER TABLE events DROP COLUMN incarnation")
-        conn.execute("DELETE FROM schema_migrations WHERE version = 40")
+        conn.execute("DROP INDEX idx_source_unit_meta_content_id")
+        conn.execute("ALTER TABLE source_unit_meta DROP COLUMN content_id")
+        conn.execute("DROP TABLE shared_source_events")
+        conn.execute("DELETE FROM migration_data_state WHERE name='backfill_source_content_ids_v1'")
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 40")
     conn.close()
     reference = tmp_path / "ref39.db"
     _library_at_39(reference)
@@ -182,10 +195,10 @@ def test_digest_is_unchanged_across_0040(tmp_path):
     before = _read_only_digest(db)
     rows_before = _rows(db, COLUMNS_39)
 
-    mem = _mem(db)                                        # 迁到 40
+    mem = _mem(db)                                        # 迁到最新 (44)
     after = mem.digest()
     mem.close()
-    assert _schema_version(db) == 40
+    assert _schema_version(db) == 44 == _core.latest_schema_version()
     assert _rows(db, COLUMNS_39) == rows_before
     assert after == before == _read_only_digest(db)
     assert before != hashlib.sha256(b'{"events":[],"statement_vectors":[],"statements":[]}').hexdigest()

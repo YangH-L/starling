@@ -63,6 +63,7 @@ struct RetrievalReceipt {
     std::int64_t source_no_time{};
     std::int64_t source_truncated{};      // 迭代回填到 k_max 仍未凑够
     std::int64_t frontier_visible_engrams{};
+    bool         has_future_visible_sources{false};
     bool         source_partial{};
     std::string  source_degraded_reason;
     std::int64_t source_audience_mismatch{};

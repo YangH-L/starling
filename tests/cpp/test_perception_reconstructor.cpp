@@ -594,3 +594,333 @@ TEST(PerceptionReconstructor, SessionReEnterOnlyReturnerWitnessesMove) {
             << "Avery must not have a perception row from the basement move (she was in waiting_room)";
     }
 }
+
+TEST(PerceptionReconstructor, SubsecondEventsInSameSecondPreserveChronologicalOrder) {
+    auto a = open_migrated();
+    const char* T = "t-subsec";
+    // Lexical order would rank ".5Z" BEFORE "Z"; chronological order puts whole-second first, ".5Z" second.
+    seed_event(*a, T, "sub-0", "Sally", "put",  "ball", "basket", R"(["Sally"])", 1, "2026-06-01T00:00:00Z");
+    seed_event(*a, T, "sub-1", "Sally", "move", "ball", "box",    R"(["Sally"])", 2, "2026-06-01T00:00:00.5Z");
+
+    PerceptionReconstructor recon(a->connection());
+    recon.reconstruct(T);
+
+    PerceptionStateStore ps(a->connection());
+    const char* AS_OF = "2026-06-02T00:00:00Z";
+    EXPECT_EQ(ps.latest_actual(T, "ball", "location", AS_OF), "box");
+    const auto sally = ps.last_known(T, "Sally", "ball", "location", AS_OF);
+    ASSERT_TRUE(sally.has_value());
+    EXPECT_EQ(sally->state_value, "box");
+}
+
+TEST(PerceptionReconstructor, EqualInstantEventsRespectSeqOrderAndTieBreakQueries) {
+    auto a = open_migrated();
+    const char* T = "t-eq-seq";
+    // Insert seq=20 BEFORE seq=10 with identical observed_at: reconstructor and store must pick seq=20 as latest.
+    seed_event(*a, T, "ev-20", "Sally", "move", "ball", "box",    R"(["Sally"])", 20, "2026-06-01T00:00:00Z");
+    seed_event(*a, T, "ev-10", "Sally", "put",  "ball", "basket", R"(["Sally"])", 10, "2026-06-01T00:00:00Z");
+
+    PerceptionReconstructor recon(a->connection());
+    recon.reconstruct(T);
+
+    PerceptionStateStore ps(a->connection());
+    const char* AS_OF = "2026-06-02T00:00:00Z";
+    EXPECT_EQ(ps.latest_actual(T, "ball", "location", AS_OF), "box");
+    const auto sally = ps.last_known(T, "Sally", "ball", "location", AS_OF);
+    ASSERT_TRUE(sally.has_value());
+    EXPECT_EQ(sally->state_value, "box");
+    const auto timeline = ps.perceived_for_theme(T, "Sally", "ball", AS_OF);
+    ASSERT_EQ(timeline.size(), 2u);
+    EXPECT_EQ(timeline[0].source_event_id, "ev-10");
+    EXPECT_EQ(timeline[1].source_event_id, "ev-20");
+}
+
+TEST(PerceptionReconstructor, StrictMultiRoomEnterAndCloseScopePresenceWitnessesToSameRoom) {
+    auto a = open_migrated();
+    const char* T = "t-strict-room-witness";
+    seed_event_engram(*a, T, "mr0", "Bo",  "enter", "kitchen", "", R"(["Bo"])",  1,
+                      "2026-06-01T00:00:01Z", "eng-mr0", "hmr0");
+    seed_event_engram(*a, T, "mr1", "Ann", "enter", "room",    "", R"(["Ann"])", 2,
+                      "2026-06-01T00:00:02Z", "eng-mr1", "hmr1");
+    seed_event_engram(*a, T, "mr2", "Ann", "close", "box", "shelf", R"(["Ann"])", 3,
+                      "2026-06-01T00:00:03Z", "eng-mr2", "hmr2");
+
+    PerceptionReconstructor recon(a->connection(), *a);
+    recon.reconstruct_strict(T, {});
+
+    starling::cognizer::KnowledgeFrontier frontier(*a);
+    const auto bo_vis = frontier.visible_engrams_at(T, "Bo", "2026-06-02T00:00:00Z");
+    EXPECT_TRUE(bo_vis.contains("eng-mr0"));
+    EXPECT_FALSE(bo_vis.contains("eng-mr1"))
+        << "Bo in kitchen must NOT receive a witness row when Ann enters room";
+    EXPECT_FALSE(bo_vis.contains("eng-mr2"))
+        << "Bo in kitchen must NOT receive a witness row when Ann closes box in room";
+
+    const auto ann_vis = frontier.visible_engrams_at(T, "Ann", "2026-06-02T00:00:00Z");
+    EXPECT_FALSE(ann_vis.contains("eng-mr0"));
+    EXPECT_TRUE(ann_vis.contains("eng-mr1"));
+    EXPECT_TRUE(ann_vis.contains("eng-mr2"));
+}
+
+TEST(PerceptionReconstructor, IgnoresRejectedOrForgottenRoomTransfersAndPrunesStaleWitnessesOnRerun) {
+    // 1. Round 9 Finding #8: Rejected AND forgotten room transfers are ignored by fresh reconstruct_strict!
+    {
+        auto a = open_migrated();
+        const char* T = "t-ign-rej-fgt";
+        // Bo enters room; rejected transfer sends Bo to kitchen; forgotten leave removes Bo;
+        // Ann enters room -> Bo is STILL in room and MUST witness Ann's entry!
+        seed_event_engram(*a, T, "rf0", "Bo",  "enter", "room",    "", R"(["Bo"])",  1,
+                          "2026-06-01T00:00:01Z", "eng-rf0", "hrf0");
+        seed_event_engram(*a, T, "rf1", "Bo",  "enter", "kitchen", "", R"(["Bo"])",  2,
+                          "2026-06-01T00:00:02Z", "eng-rf1", "hrf1");
+        seed_event_engram(*a, T, "rf2", "Bo",  "leave", "room",    "", R"(["Bo"])",  3,
+                          "2026-06-01T00:00:03Z", "eng-rf2", "hrf2");
+        seed_event_engram(*a, T, "rf3", "Ann", "enter", "room",    "", R"(["Ann"])", 4,
+                          "2026-06-01T00:00:04Z", "eng-rf3", "hrf3");
+        a->connection().exec(
+            "UPDATE statements SET review_status='rejected' WHERE id='rf1';"
+            "UPDATE statements SET consolidation_state='forgotten' WHERE id='rf2';");
+
+        PerceptionReconstructor recon(a->connection(), *a);
+        recon.reconstruct_strict(T, {});
+
+        starling::cognizer::KnowledgeFrontier frontier(*a);
+        const auto bo_vis = frontier.visible_engrams_at(T, "Bo", "2026-06-02T00:00:00Z");
+        EXPECT_TRUE(bo_vis.contains("eng-rf0"));
+        EXPECT_FALSE(bo_vis.contains("eng-rf1"));
+        EXPECT_FALSE(bo_vis.contains("eng-rf2"));
+        EXPECT_TRUE(bo_vis.contains("eng-rf3"))
+            << "Rejected/forgotten room transfers must not expel Bo from room";
+    }
+
+    // 2. Round 9 Finding #9 Part A: Explicit reconstruct_strict rerun deletes stale erroneous
+    //    witnesses on episodic-only engrams while never touching source-turn engrams!
+    {
+        auto a = open_migrated();
+        const char* T = "t-rerun-prune";
+        seed_event_engram(*a, T, "rp0", "Bo",  "enter", "kitchen", "", R"(["Bo"])",  1,
+                          "2026-06-01T00:00:01Z", "eng-rp0", "hrp0");
+        seed_event_engram(*a, T, "rp1", "Ann", "enter", "room",    "", R"(["Ann"])", 2,
+                          "2026-06-01T00:00:02Z", "eng-rp1", "hrp1");
+        // Seed a source-turn engram with an extra presence row to prove source-turn engrams are untouched.
+        a->connection().exec(
+            "INSERT INTO engrams(id,tenant_id,content_hash,source_kind,ingest_policy,ingest_mode,"
+            "privacy_class,retention_mode,refcount,payload_inline,created_at,adapter_name,source_item_id) VALUES"
+            "('eng-src-turn','t-rerun-prune','hash-src-turn','user_input','auto','whole_record',"
+            "'internal','audit_retain',1,X'7B7D','2026-06-01T00:00:00Z','source_turns','item-src-turn');"
+            "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) VALUES"
+            "('t-rerun-prune','Ann','eng-src-turn','2026-06-01T00:00:00Z');"
+            "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) VALUES"
+            "('p-rp-stale','t-rerun-prune','Bo','eng-rp1','2026-06-01T00:00:02Z','default','authoritative'),"
+            "('p-src-keep','t-rerun-prune','Carol','eng-src-turn','2026-06-01T00:00:00Z','default','authoritative');");
+
+        PerceptionReconstructor recon(a->connection(), *a);
+        recon.reconstruct_strict(T, {});
+
+        starling::cognizer::KnowledgeFrontier frontier(*a);
+        const auto bo_vis = frontier.visible_engrams_at(T, "Bo", "2026-06-02T00:00:00Z");
+        EXPECT_TRUE(bo_vis.contains("eng-rp0"));
+        EXPECT_FALSE(bo_vis.contains("eng-rp1"))
+            << "reconstruct_strict rerun must prune stale Bo witness row on episodic-only eng-rp1";
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Carol", "2026-06-02T00:00:00Z")
+                        .contains("eng-src-turn"));
+    }
+}
+
+TEST(PerceptionReconstructor, RejectedOrForgottenTransfersPruneStaleRowsAndPreserveCorroboratedGrants) {
+    auto count_sql = [](sqlite3* db, const char* sql) -> int {
+        sqlite3_stmt* s = nullptr;
+        if (sqlite3_prepare_v2(db, sql, -1, &s, nullptr) != SQLITE_OK) return -1;
+        int n = (sqlite3_step(s) == SQLITE_ROW) ? sqlite3_column_int(s, 0) : -1;
+        sqlite3_finalize(s);
+        return n;
+    };
+
+    // 1. Round 10 P2 #10: Approved transfer/event changed to rejected/forgotten + strict rerun
+    //    prunes stale witnesses AND stale perception_state cleanly (exact parity with fresh DB: 6 witnesses!).
+    {
+        auto seed_scene = [](starling::persistence::SqliteAdapter& a, const char* T) {
+            seed_event_engram(a, T, "tr0", "Bo",  "enter", "room",    "",        R"(["Bo"])",  1,
+                              "2026-06-01T00:00:01Z", "eng-tr0", "htr0");
+            seed_event_engram(a, T, "tr1", "Ann", "enter", "room",    "",        R"(["Ann"])", 2,
+                              "2026-06-01T00:00:02Z", "eng-tr1", "htr1");
+            seed_event_engram(a, T, "tr2", "Bo",  "enter", "kitchen", "",        R"(["Bo"])",  3,
+                              "2026-06-01T00:00:03Z", "eng-tr2", "htr2");
+            seed_event_engram(a, T, "tr3", "Bo",  "place", "cup",     "counter", R"(["Bo"])",  4,
+                              "2026-06-01T00:00:04Z", "eng-tr3", "htr3");
+            seed_event_engram(a, T, "tr4", "Ann", "place", "box",     "shelf",   R"(["Ann"])", 5,
+                              "2026-06-01T00:00:05Z", "eng-tr4", "htr4");
+            seed_event_engram(a, T, "tr5", "Cy",  "enter", "garden",  "",        R"(["Cy"])",  6,
+                              "2026-06-01T00:00:06Z", "eng-tr5", "htr5");
+        };
+
+        auto a_rerun = open_migrated();
+        const char* T = "t-reject-rerun";
+        seed_scene(*a_rerun, T);
+
+        // Initial strict run with all 6 events approved.
+        PerceptionReconstructor(a_rerun->connection(), *a_rerun).reconstruct_strict(T, {});
+        EXPECT_EQ(count_sql(a_rerun->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log"), 7);
+        EXPECT_EQ(count_sql(a_rerun->connection().raw(),
+                            "SELECT COUNT(*) FROM perception_state WHERE source_event_id='tr3'"), 1);
+
+        // Now mark tr2 rejected and tr3 forgotten, then rerun reconstruct_strict.
+        a_rerun->connection().exec(
+            "UPDATE statements SET review_status='rejected' WHERE id='tr2';"
+            "UPDATE statements SET consolidation_state='forgotten' WHERE id='tr3';");
+        PerceptionReconstructor(a_rerun->connection(), *a_rerun).reconstruct_strict(T, {});
+
+        // Fresh baseline DB with tr2 already rejected and tr3 already forgotten.
+        auto a_fresh = open_migrated();
+        seed_scene(*a_fresh, T);
+        a_fresh->connection().exec(
+            "UPDATE statements SET review_status='rejected' WHERE id='tr2';"
+            "UPDATE statements SET consolidation_state='forgotten' WHERE id='tr3';");
+        PerceptionReconstructor(a_fresh->connection(), *a_fresh).reconstruct_strict(T, {});
+
+        EXPECT_EQ(count_sql(a_fresh->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log"), 6);
+        EXPECT_EQ(count_sql(a_rerun->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log"), 6);
+        EXPECT_EQ(count_sql(a_rerun->connection().raw(),
+                            "SELECT COUNT(*) FROM perception_state WHERE source_event_id='tr3'"), 0);
+        EXPECT_EQ(count_sql(a_rerun->connection().raw(),
+                            "SELECT COUNT(*) FROM perception_state"),
+                  count_sql(a_fresh->connection().raw(),
+                            "SELECT COUNT(*) FROM perception_state"));
+
+        starling::cognizer::KnowledgeFrontier frontier(*a_rerun);
+        const auto bo_vis = frontier.visible_engrams_at(T, "Bo", "2026-06-02T00:00:00Z");
+        EXPECT_FALSE(bo_vis.contains("eng-tr2"));
+        EXPECT_FALSE(bo_vis.contains("eng-tr3"));
+        EXPECT_TRUE(bo_vis.contains("eng-tr4"));
+
+        PerceptionStateStore ps(a_rerun->connection());
+        const auto bo_cup = ps.last_known(T, "Bo", "cup", "observed_location", "2026-06-02T00:00:00Z");
+        EXPECT_FALSE(bo_cup.has_value());
+        const auto bo_box = ps.last_known(T, "Bo", "box", "observed_location", "2026-06-02T00:00:00Z");
+        ASSERT_TRUE(bo_box.has_value());
+        EXPECT_EQ(bo_box->state_value, "shelf");
+    }
+
+    // 2. Round 10 P2 #11: Non-episodic authoritative statement naming Cy on an episodic engram
+    //    protects Cy's cognizer_presence_log row during reconstruct_strict pruning!
+    {
+        auto a = open_migrated();
+        const char* T = "t-corrob-keep";
+        seed_event_engram(*a, T, "ck0", "Ann", "enter", "room", "",      R"(["Ann"])", 1,
+                          "2026-06-01T00:00:01Z", "eng-ck0", "hck0");
+        seed_event_engram(*a, T, "ck1", "Ann", "place", "box",  "shelf", R"(["Ann"])", 2,
+                          "2026-06-01T00:00:02Z", "eng-ck1", "hck1");
+        a->connection().exec(
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+            "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+            "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+            "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+            "('st-cy-auth','t-corrob-keep','Cy','first_person','cognizer','Ann','noted','str','box on shelf',"
+            "'hcy-auth','v1','knows','POS',0.9,'2026-06-01T00:00:02Z',0.5,'{}',0.0,'2026-06-01T00:00:02Z',"
+            "'user_input','[{\"engram_ref\":\"eng-ck1\"}]','[\"Cy\"]',1,'consolidated','approved',0,"
+            "'2026-06-01T00:00:02Z','2026-06-01T00:00:02Z');"
+            "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) VALUES"
+            "('p-cy-corrob','t-corrob-keep','Cy','eng-ck1','2026-06-01T00:00:02Z','default','authoritative'),"
+            "('p-bo-stale','t-corrob-keep','Bo','eng-ck1','2026-06-01T00:00:02Z','default','authoritative');");
+
+        PerceptionReconstructor(a->connection(), *a).reconstruct_strict(T, {});
+
+        starling::cognizer::KnowledgeFrontier frontier(*a);
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Cy", "2026-06-02T00:00:00Z").contains("eng-ck1"))
+            << "Separately corroborated non-episodic grant for Cy must survive strict pruning";
+        EXPECT_FALSE(frontier.visible_engrams_at(T, "Bo", "2026-06-02T00:00:00Z").contains("eng-ck1"))
+            << "Uncorroborated stale witness Bo must still be pruned";
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log WHERE cognizer_id='Cy' AND engram_id='eng-ck1'"),
+                  1);
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log WHERE cognizer_id='Bo' AND engram_id='eng-ck1'"),
+                  0);
+    }
+
+    // 3. Round 11 P2 #10: When an approved transfer is later rejected and only a LATER
+    //    independent non-episodic statement (D7) corroborates Bo on an earlier placement (D5),
+    //    reconstruct_strict retimes Bo's presence row from D5 to D7 so D5/D6 visibility is false.
+    {
+        auto a = open_migrated();
+        const char* T = "t-corrob-retime";
+        seed_event_engram(*a, T, "rt1", "Bo",  "enter", "kitchen", "",      R"(["Bo"])",  1,
+                          "2026-06-01T00:00:00Z", "eng-rt1", "hrt1");
+        seed_event_engram(*a, T, "rt2", "Ann", "enter", "room",    "",      R"(["Ann"])", 2,
+                          "2026-06-02T00:00:00Z", "eng-rt2", "hrt2");
+        seed_event_engram(*a, T, "rt3", "Bo",  "enter", "room",    "",      R"(["Bo"])",  3,
+                          "2026-06-03T00:00:00Z", "eng-rt3", "hrt3");
+        seed_event_engram(*a, T, "rt4", "Ann", "place", "box",     "shelf", R"(["Ann"])", 4,
+                          "2026-06-05T00:00:00Z", "eng-rt4", "hrt4");
+        PerceptionReconstructor(a->connection(), *a).reconstruct_strict(T, {});
+
+        a->connection().exec(
+            "INSERT INTO statements("
+            "id,tenant_id,holder_id,holder_perspective,subject_kind,subject_id,predicate,object_kind,object_value,"
+            "canonical_object_hash,canonical_object_hash_version,modality,polarity,confidence,observed_at,salience,"
+            "affect_json,activation,last_accessed,provenance,evidence_json,perceived_by_json,audience_authoritative,"
+            "consolidation_state,review_status,nesting_depth,created_at,updated_at) VALUES"
+            "('st-bo-d7','t-corrob-retime','Bo','first_person','cognizer','Ann','noted','str','box on shelf',"
+            "'hbo-d7','v1','knows','POS',0.9,'2026-06-07T00:00:00Z',0.5,'{}',0.0,'2026-06-07T00:00:00Z',"
+            "'user_input','[{\"engram_ref\":\"eng-rt4\"}]','[\"Bo\"]',1,'consolidated','approved',0,"
+            "'2026-06-07T00:00:00Z','2026-06-07T00:00:00Z');");
+        starling::cognizer::KnowledgeFrontier frontier(*a);
+        frontier.record_presence_from_statement(T, {"Bo"}, "eng-rt4", "2026-06-07T00:00:00Z", a->connection());
+
+        a->connection().exec("UPDATE statements SET review_status='rejected' WHERE id='rt3';");
+        PerceptionReconstructor(a->connection(), *a).reconstruct_strict(T, {});
+
+        EXPECT_FALSE(frontier.visible_engrams_at(T, "Bo", "2026-06-05T12:00:00Z").contains("eng-rt4"));
+        EXPECT_FALSE(frontier.visible_engrams_at(T, "Bo", "2026-06-06T12:00:00Z").contains("eng-rt4"));
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Bo", "2026-06-07T12:00:00Z").contains("eng-rt4"));
+
+        // 4. Round 12 P2 #8: Adding a second D9 presence row must NOT prevent retiming
+        //    stale D5 to D7 when the transfer is rejected (retains both D7 and D9).
+        a->connection().exec(
+            "UPDATE cognizer_presence_log SET observed_at='2026-06-05T00:00:00Z' "
+            "WHERE tenant_id='t-corrob-retime' AND cognizer_id='Bo' AND engram_id='eng-rt4';"
+            "INSERT INTO cognizer_presence_log("
+            "id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) VALUES("
+            "'p-bo-d9','t-corrob-retime','Bo','eng-rt4','2026-06-09T00:00:00Z','default','authoritative');");
+        PerceptionReconstructor(a->connection(), *a).reconstruct_strict(T, {});
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log "
+                            "WHERE cognizer_id='Bo' AND engram_id='eng-rt4'"),
+                  2);
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log "
+                            "WHERE cognizer_id='Bo' AND engram_id='eng-rt4' "
+                            "  AND observed_at='2026-06-07T00:00:00Z'"),
+                  1);
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log "
+                            "WHERE cognizer_id='Bo' AND engram_id='eng-rt4' "
+                            "  AND observed_at='2026-06-09T00:00:00Z'"),
+                  1);
+        EXPECT_FALSE(frontier.visible_engrams_at(T, "Bo", "2026-06-05T12:00:00Z").contains("eng-rt4"));
+        EXPECT_FALSE(frontier.visible_engrams_at(T, "Bo", "2026-06-06T12:00:00Z").contains("eng-rt4"));
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Bo", "2026-06-07T12:00:00Z").contains("eng-rt4"));
+
+        // 5. Round 12 P2 #9: Reapproving the rejected transfer and reconstructing again
+        //    pulls Bo's earliest witness time back from D7 to D5 while preserving the D9 row.
+        a->connection().exec("UPDATE statements SET review_status='approved' WHERE id='rt3';");
+        PerceptionReconstructor(a->connection(), *a).reconstruct_strict(T, {});
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log "
+                            "WHERE cognizer_id='Bo' AND engram_id='eng-rt4' "
+                            "  AND observed_at='2026-06-05T00:00:00Z'"),
+                  1);
+        EXPECT_EQ(count_sql(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log "
+                            "WHERE cognizer_id='Bo' AND engram_id='eng-rt4' "
+                            "  AND observed_at='2026-06-09T00:00:00Z'"),
+                  1);
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Bo", "2026-06-05T12:00:00Z").contains("eng-rt4"));
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Bo", "2026-06-06T12:00:00Z").contains("eng-rt4"));
+        EXPECT_TRUE(frontier.visible_engrams_at(T, "Bo", "2026-06-07T12:00:00Z").contains("eng-rt4"));
+    }
+}

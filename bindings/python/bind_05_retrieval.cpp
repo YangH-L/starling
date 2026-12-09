@@ -78,9 +78,21 @@ void bind_05_retrieval(pybind11::module_& m) {
     m.def("compact_source_answer_prompt", &starling::retrieval::compact_source_answer_prompt,
           py::arg("question"), py::arg("source_block"));
 
+    py::class_<starling::retrieval::SourceTurnRetainStats>(m, "SourceTurnRetainStats")
+        .def_readonly("documents",        &starling::retrieval::SourceTurnRetainStats::documents)
+        .def_readonly("turns",            &starling::retrieval::SourceTurnRetainStats::turns)
+        .def_readonly("audience_rows",    &starling::retrieval::SourceTurnRetainStats::audience_rows)
+        .def_readonly("engram_refs",      &starling::retrieval::SourceTurnRetainStats::engram_refs)
+        .def_readonly("unit_content_ids", &starling::retrieval::SourceTurnRetainStats::unit_content_ids);
+    m.def("retain_source_turns_stats", &starling::retrieval::retain_source_turns_stats,
+          py::arg("adapter"), py::arg("tenant_id"), py::arg("allowed_holders"),
+          py::arg("turns_json"), py::arg("created_at"), py::arg("preserve_invalid_time")=false,
+          py::arg("allow_observer_only")=false, py::arg("required_holder")=std::string(),
+          py::call_guard<py::gil_scoped_release>());
     m.def("retain_source_turns", &starling::retrieval::retain_source_turns,
           py::arg("adapter"), py::arg("tenant_id"), py::arg("allowed_holders"),
           py::arg("turns_json"), py::arg("created_at"), py::arg("preserve_invalid_time")=false,
+          py::arg("allow_observer_only")=false, py::arg("required_holder")=std::string(),
           py::call_guard<py::gil_scoped_release>());
     m.def("observer_holders", &starling::retrieval::observer_holders,
           py::arg("adapter"), py::arg("tenant_id"),
@@ -216,8 +228,9 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readonly("source_degraded_reason",    &starling::retrieval::RetrievalReceipt::source_degraded_reason)
         .def_readonly("source_audience_mismatch",  &starling::retrieval::RetrievalReceipt::source_audience_mismatch)
         .def_readonly("frontier_visible_engrams",  &starling::retrieval::RetrievalReceipt::frontier_visible_engrams)
-        .def_readonly("review_requested_ids", &starling::retrieval::RetrievalReceipt::review_requested_ids)
-        .def_readonly("common_ground_degenerate", &starling::retrieval::RetrievalReceipt::common_ground_degenerate)
+        .def_readonly("has_future_visible_sources", &starling::retrieval::RetrievalReceipt::has_future_visible_sources)
+        .def_readonly("review_requested_ids",      &starling::retrieval::RetrievalReceipt::review_requested_ids)
+        .def_readonly("common_ground_degenerate",  &starling::retrieval::RetrievalReceipt::common_ground_degenerate)
         .def_readonly("sufficiency_status",    &starling::retrieval::RetrievalReceipt::sufficiency_status)
         // P3.a1 planner 字段(纯增量;P1 路径默认空)。
         .def_readonly("querier",               &starling::retrieval::RetrievalReceipt::querier)
@@ -387,26 +400,32 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readonly("chunk_byte_budget", &starling::retrieval::SourceLaneDeps::chunk_byte_budget)
         .def_readonly("k_source",          &starling::retrieval::SourceLaneDeps::k_source);
 
+    py::register_exception<starling::retrieval::RecallDegradedError>(
+        m, "RecallDegradedError", PyExc_RuntimeError);
+
     py::class_<starling::retrieval::PlannerQuery>(m, "PlannerQuery")
         .def(py::init<>())
-        .def_readwrite("tenant_id",     &starling::retrieval::PlannerQuery::tenant_id)
-        .def_readwrite("querier",       &starling::retrieval::PlannerQuery::querier)
-        .def_readwrite("perspective",   &starling::retrieval::PlannerQuery::perspective)
-        .def_readwrite("intent",        &starling::retrieval::PlannerQuery::intent)
-        .def_readwrite("text",          &starling::retrieval::PlannerQuery::text)
-        .def_readwrite("subject_id",    &starling::retrieval::PlannerQuery::subject_id)
-        .def_readwrite("predicate",     &starling::retrieval::PlannerQuery::predicate)
-        .def_readwrite("target",        &starling::retrieval::PlannerQuery::target)
-        .def_readwrite("as_of_iso8601", &starling::retrieval::PlannerQuery::as_of_iso8601)
+        .def_readwrite("tenant_id",            &starling::retrieval::PlannerQuery::tenant_id)
+        .def_readwrite("querier",              &starling::retrieval::PlannerQuery::querier)
+        .def_readwrite("perspective",          &starling::retrieval::PlannerQuery::perspective)
+        .def_readwrite("intent",               &starling::retrieval::PlannerQuery::intent)
+        .def_readwrite("text",                 &starling::retrieval::PlannerQuery::text)
+        .def_readwrite("subject_id",           &starling::retrieval::PlannerQuery::subject_id)
+        .def_readwrite("predicate",            &starling::retrieval::PlannerQuery::predicate)
+        .def_readwrite("target",               &starling::retrieval::PlannerQuery::target)
+        .def_readwrite("as_of_iso8601",        &starling::retrieval::PlannerQuery::as_of_iso8601)
         .def_readwrite("bound_statements_by_as_of", &starling::retrieval::PlannerQuery::bound_statements_by_as_of)
-        .def_readwrite("k",             &starling::retrieval::PlannerQuery::k)
-        .def_readwrite("trace_id",      &starling::retrieval::PlannerQuery::trace_id)
-        .def_readwrite("query_id",      &starling::retrieval::PlannerQuery::query_id)
-        .def_readwrite("runtime_health",&starling::retrieval::PlannerQuery::runtime_health)
-        .def_readwrite("temporal_evidence",&starling::retrieval::PlannerQuery::temporal_evidence)
-        .def_readwrite("source_lane",   &starling::retrieval::PlannerQuery::source_lane)
-        .def_readwrite("global_holder_filter",
-                       &starling::retrieval::PlannerQuery::global_holder_filter);
+        .def_readwrite("k",                    &starling::retrieval::PlannerQuery::k)
+        .def_readwrite("trace_id",             &starling::retrieval::PlannerQuery::trace_id)
+        .def_readwrite("query_id",             &starling::retrieval::PlannerQuery::query_id)
+        .def_readwrite("runtime_health",       &starling::retrieval::PlannerQuery::runtime_health)
+        .def_readwrite("temporal_evidence",    &starling::retrieval::PlannerQuery::temporal_evidence)
+        .def_readwrite("source_lane",          &starling::retrieval::PlannerQuery::source_lane)
+        .def_readwrite("global_holder_filter", &starling::retrieval::PlannerQuery::global_holder_filter)
+        .def_readwrite("include_volatile",     &starling::retrieval::PlannerQuery::include_volatile)
+        .def_readwrite("filter_source_by_tau", &starling::retrieval::PlannerQuery::filter_source_by_tau)
+        .def_readwrite("strict_semantic",      &starling::retrieval::PlannerQuery::strict_semantic)
+        .def_readwrite("use_holder_cutoff",    &starling::retrieval::PlannerQuery::use_holder_cutoff);
 
     py::class_<starling::retrieval::PlannerEntryOut>(m, "PlannerEntry")
         .def_readonly("row",   &starling::retrieval::PlannerEntryOut::row)
@@ -427,8 +446,9 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readonly("text",       &starling::retrieval::SourceEntryOut::text)
         .def_readonly("provenance", &starling::retrieval::SourceEntryOut::provenance)
         .def_readonly("score",      &starling::retrieval::SourceEntryOut::score)
-        .def_readonly("rrf_score",  &starling::retrieval::SourceEntryOut::rrf_score)
-        .def_readonly("rrf_rank",   &starling::retrieval::SourceEntryOut::rrf_rank);
+        .def_readonly("rrf_score",   &starling::retrieval::SourceEntryOut::rrf_score)
+        .def_readonly("rrf_rank",    &starling::retrieval::SourceEntryOut::rrf_rank)
+        .def_readonly("content_id",  &starling::retrieval::SourceEntryOut::content_id);
 
     py::class_<starling::retrieval::PlannerResult>(m, "PlannerResult")
         .def_readonly("entries",      &starling::retrieval::PlannerResult::entries)

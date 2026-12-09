@@ -3,6 +3,7 @@
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/stmt.hpp"
 
+#include <cstdint>
 #include <stdexcept>
 
 namespace starling::persistence {
@@ -49,6 +50,24 @@ Connection& SqliteAdapter::connection() {
         throw std::logic_error("adapter closed");
     }
     return conn_;
+}
+
+std::int64_t SqliteAdapter::clear_statement_vectors(std::string_view tenant_id) {
+    if (read_only_) {
+        throw ReadOnlyWriteRejected("clear_statement_vectors: adapter is read-only",
+                                    SQLITE_READONLY);
+    }
+    if (!write_admitted()) {
+        throw std::runtime_error("write_rejected: runtime write gate denied write");
+    }
+    Connection& conn = connection();
+    TransactionGuard guard(conn);
+    Stmt del(conn.raw(), "DELETE FROM statement_vectors WHERE tenant_id = ?1");
+    del.bind(tenant_id);
+    del.step_done();
+    const auto deleted = static_cast<std::int64_t>(sqlite3_changes64(conn.raw()));
+    guard.commit();
+    return deleted;
 }
 
 void SqliteAdapter::close() {
