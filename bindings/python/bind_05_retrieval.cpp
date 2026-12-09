@@ -371,6 +371,8 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readonly("source_audience_mismatch",  &starling::retrieval::RetrievalReceipt::source_audience_mismatch)
         .def_readonly("frontier_visible_engrams",  &starling::retrieval::RetrievalReceipt::frontier_visible_engrams)
         .def_readonly("has_future_visible_sources", &starling::retrieval::RetrievalReceipt::has_future_visible_sources)
+        .def_readonly("review_requested_ids",      &starling::retrieval::RetrievalReceipt::review_requested_ids)
+        .def_readonly("common_ground_degenerate",  &starling::retrieval::RetrievalReceipt::common_ground_degenerate)
         .def_readonly("sufficiency_status",    &starling::retrieval::RetrievalReceipt::sufficiency_status)
         // P3.a1 planner 字段(纯增量;P1 路径默认空)。
         .def_readonly("querier",               &starling::retrieval::RetrievalReceipt::querier)
@@ -554,6 +556,7 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readwrite("predicate",            &starling::retrieval::PlannerQuery::predicate)
         .def_readwrite("target",               &starling::retrieval::PlannerQuery::target)
         .def_readwrite("as_of_iso8601",        &starling::retrieval::PlannerQuery::as_of_iso8601)
+        .def_readwrite("bound_statements_by_as_of", &starling::retrieval::PlannerQuery::bound_statements_by_as_of)
         .def_readwrite("k",                    &starling::retrieval::PlannerQuery::k)
         .def_readwrite("trace_id",             &starling::retrieval::PlannerQuery::trace_id)
         .def_readwrite("query_id",             &starling::retrieval::PlannerQuery::query_id)

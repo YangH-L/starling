@@ -614,6 +614,10 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     if (!norm_as_of.has_value()) {
         throw std::invalid_argument("RetrievalPlanner: invalid as_of_iso8601 timestamp");
     }
+    if (!q.bound_statements_by_as_of) {
+        throw std::invalid_argument(
+            "RetrievalPlanner: bound_statements_by_as_of cannot be disabled");
+    }
     if(q.temporal_evidence && q.temporal_evidence->tenant_id!=q.tenant_id) {
         throw std::invalid_argument("RetrievalPlanner: temporal evidence tenant must match query tenant");
 }
@@ -649,11 +653,18 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     PackContext pctx;
     pctx.querier = q.querier;
     const std::string cg_other = q.target.empty() ? perspective : q.target;
-    for (const auto& e : tom::common_ground::query(adapter_, q.querier, cg_other,
-                                                   q.tenant_id, effective_as_of,
-                                                   q.include_volatile)) {
-        if (e.status == "grounded") pctx.common_ids.insert(e.statement_id);
-        if (e.status == "recanted") pctx.recanted_ids.insert(e.statement_id);
+    rc.common_ground_degenerate = cg_other == q.querier;
+    if (!rc.common_ground_degenerate) {
+        for (const auto& entry : tom::common_ground::query(adapter_, q.querier, cg_other,
+                                                           q.tenant_id, effective_as_of,
+                                                           q.include_volatile)) {
+            if (entry.status == "grounded") {
+                pctx.common_ids.insert(entry.statement_id);
+            }
+            if (entry.status == "recanted") {
+                pctx.recanted_ids.insert(entry.statement_id);
+            }
+        }
     }
 
     // ── 3. plan(提前生成 scope_plan.steps 供 mask 判定跨主体步骤;
@@ -1440,6 +1451,9 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         entries.push_back(PackEntry{.label = label,
                                     .statement_id = cand.row.id,
                                     .line = render_line(cand.row, label),});
+        if (cand.row.review_status == "review_requested") {
+            rc.review_requested_ids.push_back(cand.row.id);
+        }
         record_claim_link(conn, rc, cand.row);
         out.entries.push_back(PlannerEntryOut{.row = std::move(cand.row),
                                               .score = breakdown.at(i).final_score,

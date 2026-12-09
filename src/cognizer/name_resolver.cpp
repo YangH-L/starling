@@ -2,7 +2,7 @@
 
 #include "starling/cognizer/cognizer.hpp"  // CognizerRegistration, Cognizer, AliasCollision, CognizerKind
 
-#include <cctype>
+#include "starling/ascii.hpp"
 #include <exception>
 #include <string>
 
@@ -12,9 +12,10 @@ std::string fold_internal_spaces(std::string_view s) {
     std::string o;
     o.reserve(s.size());
     for (char ch : s) {
-        const unsigned char c = static_cast<unsigned char>(ch);
-        if (std::isspace(c)) continue;                      // drop all whitespace
-        o.push_back(static_cast<char>(std::tolower(c)));    // ASCII lower; non-ASCII passes
+        if (ascii::space(ch)) {
+            continue;  // drop all whitespace
+        }
+        o.push_back(ascii::lower(ch));    // ASCII lower; non-ASCII passes
     }
     return o;
 }

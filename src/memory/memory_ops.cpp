@@ -439,6 +439,7 @@ ConversePrepared converse_prepare(persistence::SqliteAdapter& adapter,
     retrieval::PlannerQuery query;
     query.tenant_id     = params.tenant_id;
     query.querier       = params.holder_id;
+    query.target        = params.interlocutor;
     query.intent        = retrieval::QueryIntent::FACT_LOOKUP;
     query.text          = params.message;
     query.as_of_iso8601 = params.created_at_iso8601;

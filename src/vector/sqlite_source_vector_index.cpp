@@ -5,6 +5,7 @@
 #include "starling/persistence/sqlite_handles.hpp"
 
 #include <sqlite3.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <utility>
@@ -108,8 +109,11 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
 
     // 过滤顺序刻意与排序无关：可见集、租户、状态、维度、模型、时间全部在 SQL 里，
     // 出库的每一行都已是合格候选。
-    const std::string visible_placeholders =
-        placeholders(scope.visible_engrams.size(), 6);
+    const bool use_json = scope.visible_engrams.size() > 500 ||
+        std::cmp_greater(scope.visible_engrams.size() + 5,
+                         sqlite3_limit(conn.raw(), SQLITE_LIMIT_VARIABLE_NUMBER, -1));
+    const std::string visible_placeholders = use_json
+        ? "SELECT value FROM json_each(?6)" : placeholders(scope.visible_engrams.size(), 6);
     const std::string sql =
         "SELECT m.engram_ref, m.clause_id, m.speaker, m.session_id, m.observed_at,"
         "       v.index_vector"
@@ -146,14 +150,19 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
     bind_sv(handle.get(), 3, scope.as_of);
     sqlite3_bind_int(handle.get(), 4, scope.include_unknown_time ? 1 : 0);
     bind_sv(handle.get(), 5, scope.model);
-    int index = 6;
-    for (const auto& engram : scope.visible_engrams) {
-        bind_sv(handle.get(), index, engram);
-        ++index;
+    if (use_json) {
+        bind_sv(handle.get(), 6, nlohmann::json(scope.visible_engrams).dump());
+    } else {
+        int index = 6;
+        for (const auto& engram : scope.visible_engrams) {
+            bind_sv(handle.get(), index, engram);
+            ++index;
+        }
     }
 
     std::vector<SourceVectorHit> hits;
-    while (sqlite3_step(handle.get()) == SQLITE_ROW) {
+    int step_result = SQLITE_OK;
+    while ((step_result = sqlite3_step(handle.get())) == SQLITE_ROW) {
         const void* blob = sqlite3_column_blob(handle.get(), 5);
         const int blob_bytes = sqlite3_column_bytes(handle.get(), 5);
         if (blob == nullptr || blob_bytes <= 0) {
@@ -175,6 +184,8 @@ std::vector<SourceVectorHit> SqliteSourceVectorIndex::search(
         hit.score = cosine(query, vec);
         hits.push_back(std::move(hit));
     }
+
+    if (step_result != SQLITE_DONE) { throw make_sqlite_error(conn.raw(), "source search step"); }
 
     std::ranges::sort(hits, [](const SourceVectorHit& lhs, const SourceVectorHit& rhs) {
         return lhs.score > rhs.score;

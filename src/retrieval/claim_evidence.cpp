@@ -1,4 +1,5 @@
 #include "starling/retrieval/claim_evidence.hpp"
+#include "starling/ascii.hpp"
 #include "starling/crypto/sha256.hpp"
 #include "starling/evidence/engram.hpp"
 #include "starling/extractor/claim_contract.hpp"
@@ -254,9 +255,7 @@ void record_claim_link(persistence::Connection& conn, RetrievalReceipt& receipt,
 }
     std::string excerpt(bytes, static_cast<std::size_t>(size));
     if (excerpt.size() > static_cast<std::size_t>(excerpt_limit)) {
-        auto limit = static_cast<std::size_t>(excerpt_limit);
-        while (limit > 0 && (static_cast<unsigned char>(excerpt[limit]) & 0xc0) == 0x80) { --limit;
-}
+        const auto limit = ascii::utf8_prefix_size(excerpt, static_cast<std::size_t>(excerpt_limit));
         excerpt.resize(limit);
     }
     link["source_excerpt"] = excerpt;
