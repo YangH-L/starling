@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import json
 import os
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import timezone
 from pathlib import Path
 from typing import Optional
 
@@ -353,6 +355,109 @@ class Memory:
             "abstention_reason": r.receipt.abstention_reason,
             "receipt": r.receipt,
         }
+
+    @_guarded
+    def observe(self, question: str, *, allowed_holders: list[str], now,
+                k: int = 10, max_context_bytes: int = 12_000,
+                cover_sessions: bool = False, evidence_queries: tuple[str, ...] = (),
+                evidence_selector=None, source_history=(),
+                social_representation: bool = False, social_options=()) -> dict:
+        """Build an observer context from explicitly authorized holders.
+
+        An optional evidence_selector receives source candidates and returns their
+        evidence_id values in priority order. source_history supplies original
+        dialogue for adjacency; it is filtered by holder and observation time.
+        With social_representation, the selector instead returns selected_ids
+        and frames as specified by social_selection_prompt. The returned
+        social_frames can be passed to social_answer_prompt with the source block.
+        Visible social_options enable participant-specific native source searches.
+        """
+        from starling.evidence_coverage import (
+            coverage_query, merge_evidence_queries, needs_synthesis, select_context,
+        )
+        from starling._memory_core import parse_now
+
+        query = _core.ObserverQuery()
+        query.tenant_id = self._core.tenant
+        query.allowed_holders = allowed_holders
+        query.question = question
+        query.as_of_iso8601 = parse_now(now).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        query.k = k
+        query.max_context_bytes = max_context_bytes
+        retriever = _core.ObserverRetriever(self._rt.adapter, self._core.semantic)
+        baseline = json.loads(retriever.run(query))
+        if social_representation and evidence_selector is None:
+            raise ValueError("social_representation requires an evidence_selector")
+        if evidence_selector is not None:
+            from starling.evidence_combination import candidate_pool, pack_evidence
+
+            if not source_history:
+                raise ValueError("source_history is required with evidence_selector")
+            visible_history = [turn for turn in source_history
+                               if turn["speaker"] in allowed_holders]
+            query.mode = "sources"
+            query.k = 12
+            query.max_context_bytes = max_context_bytes * 4
+            groups = []
+            for evidence_query in (question, *evidence_queries[:3]):
+                query.question = evidence_query
+                groups.append(json.loads(retriever.run(query)))
+            speaker_groups = []
+            if social_representation:
+                from starling.social_evidence import option_holders
+
+                query.k = 4
+                target_holders = option_holders(social_options, allowed_holders)
+                for evidence_query in (question, *evidence_queries[:3]):
+                    query.question = evidence_query
+                    for holder in target_holders:
+                        query.allowed_holders = [holder]
+                        speaker_groups.append(json.loads(retriever.run(query)))
+            candidates = candidate_pool(baseline, groups, visible_history,
+                                        as_of=query.as_of_iso8601, speaker_groups=speaker_groups)
+            selection = evidence_selector(candidates)
+            if social_representation:
+                from starling.social_evidence import pack_social_evidence
+
+                block, refs, frames = pack_social_evidence(
+                    candidates, selection, max_items=k, max_bytes=max_context_bytes)
+                baseline["social_frames"] = frames
+            else:
+                block, refs = pack_evidence(candidates, selection,
+                                           max_items=k, max_bytes=max_context_bytes)
+        elif evidence_queries:
+            query.mode = "sources"
+            query.k = min(k, 5)
+            query.max_context_bytes = max_context_bytes
+            groups = []
+            for evidence_query in evidence_queries[:3]:
+                query.question = evidence_query
+                groups.append(json.loads(retriever.run(query)))
+            block, refs = merge_evidence_queries(
+                baseline, groups, max_items=k, max_bytes=max_context_bytes)
+        elif cover_sessions and needs_synthesis(question) and baseline["source_refs"]:
+            query.mode = "sources"
+            query.question = coverage_query(question)
+            query.k *= 4
+            query.max_context_bytes *= 4
+            pool = json.loads(retriever.run(query))
+            block, refs = select_context(
+                question, baseline, pool, max_items=k, max_bytes=max_context_bytes)
+        else:
+            return baseline
+        if block != baseline["block"]:
+            statement_count = sum(not line.startswith("[SOURCE] ") for line in block.splitlines())
+            labels = ["SOURCE"] * len(refs) + [
+                label for label in baseline["labels"] if label != "SOURCE"][:statement_count]
+            baseline = dict(
+                baseline, block=block, source_refs=refs, source_count=len(refs),
+                context_bytes=len(block.encode("utf-8")), labels=labels,
+                statement_count=statement_count, statement_ids=baseline["statement_ids"][:statement_count],
+                abstained=not labels,
+            )
+            baseline["source_diagnostics"] = dict(
+                baseline["source_diagnostics"], selected=len(refs), selected_sources=len(refs))
+        return baseline
 
     @_guarded
     def latest_event_location(self, theme: str) -> str:

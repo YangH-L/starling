@@ -10,6 +10,7 @@
 #include "starling/retrieval/source_retriever.hpp"
 #include "starling/retrieval/source_selection.hpp"
 #include "starling/retrieval/evidence_answer.hpp"
+#include "starling/retrieval/evidence_combination.hpp"
 #include "starling/retrieval/structured_claim_retriever.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/store/sqlite_meta_store.hpp"
@@ -77,6 +78,147 @@ void bind_05_retrieval(pybind11::module_& m) {
           py::arg("question"), py::arg("source_block"));
     m.def("compact_source_answer_prompt", &starling::retrieval::compact_source_answer_prompt,
           py::arg("question"), py::arg("source_block"));
+
+    m.def("evidence_candidate_pool",
+          [](const std::string& baseline_json, const std::string& groups_json,
+             const std::string& history_json, const std::string& as_of,
+             int limit, const std::string& speaker_groups_json) {
+              return starling::retrieval::evidence_candidate_pool(
+                  starling::retrieval::CandidatePoolRequest{
+                      .baseline_json = baseline_json,
+                      .groups_json = groups_json,
+                      .history_json = history_json,
+                      .as_of = as_of,
+                      .limit = limit,
+                      .speaker_groups_json = speaker_groups_json,
+                  });
+          },
+          py::arg("baseline_json"), py::arg("groups_json"), py::arg("history_json"),
+          py::arg("as_of"), py::arg("limit") = 48, py::arg("speaker_groups_json") = "[]");
+    m.def("evidence_selection_prompt",
+          [](const std::string& question, const std::string& options_json,
+             const std::string& candidates_json) {
+              return starling::retrieval::evidence_selection_prompt(
+                  starling::retrieval::SelectionPromptRequest{
+                      .question = question,
+                      .options_json = options_json,
+                      .candidates_json = candidates_json,
+                  });
+          },
+          py::arg("question"), py::arg("options_json"), py::arg("candidates_json"));
+    m.def("pack_evidence",
+          [](const std::string& candidates_json, const std::string& selected_ids_json,
+             int max_items, int max_bytes) {
+              return starling::retrieval::pack_evidence(
+                  starling::retrieval::PackEvidenceRequest{
+                      .candidates_json = candidates_json,
+                      .selected_ids_json = selected_ids_json,
+                      .max_items = max_items,
+                      .max_bytes = max_bytes,
+                  });
+          },
+          py::arg("candidates_json"), py::arg("selected_ids_json"),
+          py::arg("max_items") = 10, py::arg("max_bytes") = 12000);
+    m.def("evidence_combination_prompt",
+          [](const std::string& question, const std::string& options_json,
+             const std::string& block, const std::string& as_of,
+             const std::string& instruction) {
+              return starling::retrieval::evidence_combination_prompt(
+                  starling::retrieval::CombinationPromptRequest{
+                      .question = question,
+                      .options_json = options_json,
+                      .block = block,
+                      .as_of = as_of,
+                      .instruction = instruction,
+                  });
+          },
+          py::arg("question"), py::arg("options_json"), py::arg("block"),
+          py::arg("as_of"), py::arg("instruction") = "");
+    m.def("evidence_needs_synthesis", &starling::retrieval::evidence_needs_synthesis,
+          py::arg("question"));
+    m.def("evidence_coverage_query", &starling::retrieval::evidence_coverage_query,
+          py::arg("question"));
+    m.def("evidence_candidate_priority",
+          [](const std::string& question, const std::string& ref_json, const std::string& line) {
+              return starling::retrieval::evidence_candidate_priority(
+                  starling::retrieval::CandidatePriorityRequest{
+                      .question = question,
+                      .ref_json = ref_json,
+                      .line = line,
+                  });
+          },
+          py::arg("question"), py::arg("ref_json"), py::arg("line"));
+    m.def("select_evidence_context",
+          [](const std::string& question, const std::string& baseline_json,
+             const std::string& candidates_json, int max_items, int max_bytes) {
+              return starling::retrieval::select_evidence_context(
+                  starling::retrieval::SelectContextRequest{
+                      .question = question,
+                      .baseline_json = baseline_json,
+                      .candidates_json = candidates_json,
+                      .max_items = max_items,
+                      .max_bytes = max_bytes,
+                  });
+          },
+          py::arg("question"), py::arg("baseline_json"), py::arg("candidates_json"),
+          py::arg("max_items") = 10, py::arg("max_bytes") = 12000);
+    m.def("merge_evidence_queries",
+          [](const std::string& baseline_json, const std::string& groups_json,
+             int max_items, int max_bytes) {
+              return starling::retrieval::merge_evidence_queries(
+                  starling::retrieval::MergeEvidenceRequest{
+                      .baseline_json = baseline_json,
+                      .groups_json = groups_json,
+                      .max_items = max_items,
+                      .max_bytes = max_bytes,
+                  });
+          },
+          py::arg("baseline_json"), py::arg("groups_json"),
+          py::arg("max_items") = 10, py::arg("max_bytes") = 12000);
+    m.def("evidence_answer_guidance", &starling::retrieval::evidence_answer_guidance,
+          py::arg("question"));
+    m.def("social_option_holders", &starling::retrieval::social_option_holders,
+          py::arg("options_json"), py::arg("allowed_holders"));
+    m.def("social_selection_prompt",
+          [](const std::string& question, const std::string& options_json,
+             const std::string& candidates_json) {
+              return starling::retrieval::social_selection_prompt(
+                  starling::retrieval::SelectionPromptRequest{
+                      .question = question,
+                      .options_json = options_json,
+                      .candidates_json = candidates_json,
+                  });
+          },
+          py::arg("question"), py::arg("options_json"), py::arg("candidates_json"));
+    m.def("pack_social_evidence",
+          [](const std::string& candidates_json, const std::string& selection_json,
+             int max_items, int max_bytes) {
+              return starling::retrieval::pack_social_evidence(
+                  starling::retrieval::PackSocialEvidenceRequest{
+                      .candidates_json = candidates_json,
+                      .selection_json = selection_json,
+                      .max_items = max_items,
+                      .max_bytes = max_bytes,
+                  });
+          },
+          py::arg("candidates_json"), py::arg("selection_json"),
+          py::arg("max_items") = 10, py::arg("max_bytes") = 12000);
+    m.def("social_answer_prompt",
+          [](const std::string& question, const std::string& options_json,
+             const std::string& block, const std::string& as_of,
+             const std::string& instruction, const std::string& frames_json) {
+              return starling::retrieval::social_answer_prompt(
+                  starling::retrieval::SocialAnswerPromptRequest{
+                      .question = question,
+                      .options_json = options_json,
+                      .block = block,
+                      .as_of = as_of,
+                      .instruction = instruction,
+                      .frames_json = frames_json,
+                  });
+          },
+          py::arg("question"), py::arg("options_json"), py::arg("block"),
+          py::arg("as_of"), py::arg("instruction") = "", py::arg("frames_json") = "[]");
 
     py::class_<starling::retrieval::SourceTurnRetainStats>(m, "SourceTurnRetainStats")
         .def_readonly("documents",        &starling::retrieval::SourceTurnRetainStats::documents)

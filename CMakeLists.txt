@@ -120,6 +120,7 @@ target_sources(starling_core PRIVATE
     src/retrieval/source_retriever.cpp
     src/retrieval/source_selection.cpp
     src/retrieval/evidence_answer.cpp
+    src/retrieval/evidence_combination.cpp
     src/cognizer/uuid5.cpp
     src/cognizer/alias_normalizer.cpp
     src/cognizer/name_resolver.cpp

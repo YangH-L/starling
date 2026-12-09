@@ -176,6 +176,7 @@ add_executable(starling_tests
     test_embedding_worker_source_kind.cpp
     test_planner_source_lane.cpp
     test_evidence_answer.cpp
+    test_evidence_combination.cpp
     test_tom_second_order.cpp
     test_second_order_multi.cpp
     test_store_foundation.cpp
