@@ -157,6 +157,7 @@ CREATE TABLE IF NOT EXISTS worlds (
     settings_json TEXT NOT NULL DEFAULT '{}',
     holders INTEGER NOT NULL DEFAULT 0,
     statements INTEGER NOT NULL DEFAULT 0,
+    source_units INTEGER NOT NULL DEFAULT 0,
     last_write_at TEXT NOT NULL DEFAULT '',
     stats_at TEXT NOT NULL DEFAULT ''
 );

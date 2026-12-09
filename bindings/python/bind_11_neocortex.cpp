@@ -153,10 +153,13 @@ void bind_11_neocortex(pybind11::module_& m) {
              py::arg("tenant_id"), py::arg("cg_ref"), py::arg("now_iso"))
         .def("read",
              [](starling::neocortex::CommonGroundContainer& self,
-                const std::string& tenant_id, const std::string& cg_ref) {
-                 return self.read(self.connection(), tenant_id, cg_ref);
+                const std::string& tenant_id, const std::string& cg_ref,
+                const std::string& as_of_iso8601, bool include_volatile) {
+                 return self.read(self.connection(), tenant_id, cg_ref,
+                                  as_of_iso8601, include_volatile);
              },
-             py::arg("tenant_id"), py::arg("cg_ref"));
+             py::arg("tenant_id"), py::arg("cg_ref"),
+             py::arg("as_of_iso8601") = "", py::arg("include_volatile") = true);
 
     // P2.j: CommonGroundSubscriber tick（供 Memory.tick / 测试确定性 flush 滞后事件）
     m.def("_common_ground_tick",

@@ -40,7 +40,8 @@ public:
         const starling::extractor::ExtractedStatement& stmt,
         std::string_view                                evidence_engram_id,
         std::string_view                                extraction_span_key,
-        std::optional<std::string>                      causation_parent_event_id);
+        std::optional<std::string>                      causation_parent_event_id,
+        bool                                            audience_authoritative = true);
 
 private:
     starling::persistence::Connection& conn_;

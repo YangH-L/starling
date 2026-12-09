@@ -43,8 +43,15 @@ KnowsResult does_X_know(
             "   AND polarity = 'pos'"
             "   AND consolidation_state IN ('consolidated','archived')"
             "   AND review_status NOT IN ('rejected','pending_review')"
-            "   AND (valid_from IS NULL OR valid_from <= ?7)"
-            "   AND (valid_to   IS NULL OR valid_to   >  ?7)"
+            "   AND starling_ts_key(?7) IS NOT NULL"
+            "   AND (observed_at IS NULL OR observed_at = '' OR (starling_ts_key(observed_at) IS NOT NULL AND starling_ts_key(observed_at) <= starling_ts_key(?7)))"
+            "   AND (valid_from IS NULL OR valid_from = '' OR (starling_ts_key(valid_from) IS NOT NULL AND starling_ts_key(valid_from) <= starling_ts_key(?7)))"
+            "   AND (valid_to   IS NULL OR valid_to   = '' OR (starling_ts_key(valid_to)   IS NOT NULL AND starling_ts_key(valid_to)   >  starling_ts_key(?7)))"
+            "   AND (perceived_by_json IS NULL OR perceived_by_json = ''"
+            "        OR (json_valid(perceived_by_json) AND json_type(perceived_by_json) = 'array'"
+            "            AND (json_array_length(perceived_by_json) = 0"
+            "                 OR EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb"
+            "                            WHERE _pb.value = ?2))))"
             " LIMIT 1";
 
         sqlite3_stmt* raw = nullptr;

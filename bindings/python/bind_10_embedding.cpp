@@ -169,7 +169,8 @@ void bind_10_embedding(pybind11::module_& m) {
         .def_readwrite("k",                  &starling::retrieval::SemanticRetrieverParams::k)
         .def_readwrite("trace_id",           &starling::retrieval::SemanticRetrieverParams::trace_id)
         .def_readwrite("query_id",           &starling::retrieval::SemanticRetrieverParams::query_id)
-        .def_readwrite("include_volatile",   &starling::retrieval::SemanticRetrieverParams::include_volatile);
+        .def_readwrite("include_volatile",   &starling::retrieval::SemanticRetrieverParams::include_volatile)
+        .def_readwrite("as_of_iso8601",      &starling::retrieval::SemanticRetrieverParams::as_of_iso8601);
 
     py::class_<starling::retrieval::SemanticScored>(m, "SemanticScored")
         .def_readonly("row",   &starling::retrieval::SemanticScored::row)

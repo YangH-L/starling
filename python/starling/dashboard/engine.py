@@ -48,6 +48,7 @@ from starling import runtime as _runtime
 from starling._memory_core import LLMNotConfigured, MemoryCore
 from starling.dashboard.config import provider_endpoint
 from starling.dashboard.ingest_filter import chunk_dialogue, clean_turns, clean_turns_ts
+from starling.dashboard.queries import open_ro
 
 
 @dataclass(frozen=True)
@@ -302,6 +303,13 @@ _EMBEDDING_REFUSALS = ("endpoint_changed", "endpoint_key_missing")
 # NORM-gist 阈值里绑定层要整数的几项（ReplayScheduler.run_sleep / run_idle 的签名）。世界设置把阈值
 # 存成 double（C++ map<string,double>），所以 4.0 要还原成 4 才能传进去。
 _INT_GIST_KEYS = ("min_holders", "min_replay_count", "entity_gist_enabled")
+_ROW_FIELDS = tuple(name for name, attr in vars(_core.StatementRow).items()
+                    if isinstance(attr, property))
+
+
+def _statement_row_dict(row) -> dict:
+    """Serialize a C++ `_core.StatementRow` to a JSON-ready dict."""
+    return {name: getattr(row, name) for name in _ROW_FIELDS}
 
 
 class DashboardEngine:
@@ -866,8 +874,9 @@ class DashboardEngine:
         # fd 峰值 255 坐实此因。同仓库 queries.open_ro 与本文件 _reembed 都是 close 的,
         # 唯独此处漏了。
         try:
-            # 只读 dashboard.db 算 backlog(未 embed 的 statement 数)+ embedded 数
-            with closing(sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True)) as ro:
+            # 经 queries.open_ro(C++ _core.ReadOnlyConnection) 只读世界库算 backlog + embedded，
+            # 绝不用 Python 内置 sqlite3 直连 C++ 持有的 WAL 库（避免双 libsqlite3 触发 WAL -shm SIGBUS）。
+            with open_ro(self._db_path) as ro:
                 backlog = ro.execute(
                     "SELECT COUNT(*) FROM statements s LEFT JOIN statement_vectors v "
                     "ON v.stmt_id=s.id AND v.tenant_id=s.tenant_id "
@@ -919,21 +928,13 @@ class DashboardEngine:
         if self.read_only:
             # 只读世界（spec §6.3）：库只读打开，向量一行不删；换上的嵌入只用于查询。
             return "re-embed skipped: the world is opened read-only; vectors NOT cleared"
-        if not self._rt.adapter.write_admitted():
-            # 前台写门 follow-up(P3.c write-gate):这个 config-save 重嵌是绕过 C++ 核心的
-            # 裸 sqlite 写(DELETE statement_vectors + tick_one_batch),核心门管不到 → host-side
-            # gate,复用 PR #45 的 adapter 钩子。DRAINING/UNREADY 时跳过(不 DELETE),返回
-            # warning(贴合本方法 str|None 契约,config-save 展示)。
-            return ("re-embed skipped: runtime is draining; vectors NOT cleared "
-                    "(writes are rejected during shutdown)")
-        conn = sqlite3.connect(self._db_path)
-        try:
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("DELETE FROM statement_vectors WHERE tenant_id = ?",
-                         (self._core.tenant,))
-            conn.commit()
-        finally:
-            conn.close()
+        with self._lock:
+            if not self._rt.adapter.write_admitted():
+                # 前台写门(P3.c write-gate):DRAINING/UNREADY 时跳过(不 DELETE),返回 warning。
+                return ("re-embed skipped: runtime is draining; vectors NOT cleared "
+                        "(writes are rejected during shutdown)")
+            # 经 C++ SqliteAdapter 单写者连接清向量（不再用 Python sqlite3 另开连接，避免双 libsqlite3 竞态）。
+            self._rt.adapter.clear_statement_vectors(self._core.tenant)
         try:
             self._core.worker.tick_one_batch(_now_iso())
         except Exception as exc:
@@ -1032,7 +1033,8 @@ class DashboardEngine:
         return len(json.loads(out).get("engram_refs") or ())
 
     def remember(self, text: str, *, holder=None, interlocutor=None, now=None,
-                 provider: str | None = None, clear_generation: int | None = None) -> dict:
+                 provider: str | None = None, clear_generation: int | None = None,
+                 audience=None) -> dict:
         """三相落锁(方案2 + option B 收尾):belief+gf+episodic extraction 段全在
         锁外,prepare/commit 持锁。episodic LLM 已出锁(commit 内 episodic 只做纯
         DB persist)。provider 解析为局部 adapter 传入 extract/commit(避拆锁后全局
@@ -1051,8 +1053,9 @@ class DashboardEngine:
                 raise _LLMNotConfigured(
                     "remember requires an llm adapter (bind the extraction role "
                     "or pass a configured provider)")
+            extra = {} if audience is None else {"audience": audience}
             bundle = self._core.remember_prepare(
-                text, holder=holder, interlocutor=interlocutor, now=now)
+                text, holder=holder, interlocutor=interlocutor, now=now, **extra)
         extracted = self._core.remember_extract(bundle, llm=extraction)  # ② 锁外 LLM
         with self._lock:                                    # ③ persist + episodic + 写
             out = self._core.remember_commit(bundle, extracted, llm=extraction)
@@ -1148,7 +1151,7 @@ class DashboardEngine:
     # ── 客户端门面（第 4 期 Task 4.5，裁定 R76）：按句柄的 holder 调 MemoryCore；状态机、规范化都在 C++ ─────────────
 
     def remember_event(self, key: str, text: str, *, holder: str, interlocutor=None,
-                       epoch: str = "2026-01-01T00:00:00Z") -> dict:
+                       epoch: str = "2026-01-01T00:00:00Z", audience=None) -> dict:
         """按 key 写一次，事件与语句记在 holder 名下（C++ memoryops::remember_event 的三段，修复轮 1 F1）。同看板的 remember：
         ① begin（读行、认领、占位、补齐、写 engram）与 ③ finish（commit 与收据）持引擎锁，② 抽取（纯 LLM，几十秒起）在锁外，
         同一世界的读、tick 不排在它后面。抽取适配器在 ① 锁内取好（_prepare_role：核对继承来的地址），作为局部变量带到锁外，
@@ -1160,7 +1163,8 @@ class DashboardEngine:
                 raise LLMNotConfigured(
                     "remember_event requires an llm adapter (bind the extraction role)")
             begun = self._core.remember_event_begin(key, text, holder=holder,
-                                                    interlocutor=interlocutor, epoch=epoch)
+                                                    interlocutor=interlocutor, epoch=epoch,
+                                                    audience=audience)
         if begun.done is not None:                          # committed 重入：不抽取、不写
             return begun.done
         extracted = self._core.remember_event_extract(begun, extraction)   # ② 锁外 LLM（不必抽取时 C++ 直接返回）
@@ -1168,6 +1172,35 @@ class DashboardEngine:
             out = self._core.remember_event_finish(begun, extracted, extraction)
         self._notify_commit()
         return out
+
+    def retain_source_turns(self, key: str, turns, allowed_holders, *,
+                            created_at=None, epoch: str = "2026-01-01T00:00:00Z",
+                            allow_observer_only: bool = False,
+                            required_holder: str | None = None,
+                            advance_holder_cutoff: bool = False,
+                            legacy_v1_replay_only: bool = False) -> dict:
+        """原子幂等写入左脑原文话轮（无需抽取 LLM）。只读引擎 world_read_only。"""
+        self._require_writable()
+        with self._lock:
+            out = self._core.retain_source_turns(
+                key, turns, allowed_holders,
+                created_at=created_at, epoch=epoch,
+                allow_observer_only=allow_observer_only,
+                holder=required_holder,
+                advance_holder_cutoff=advance_holder_cutoff,
+                legacy_v1_replay_only=legacy_v1_replay_only)
+        if out.get("outcome") == "accepted":
+            self._notify_commit()
+        return out
+
+    def resolve_source_units(self, content_ids, *, holder: str, as_of=None,
+                             use_holder_cutoff: bool = False) -> dict:
+        """按 64-hex content_id 或唯一 12-hex 前缀查 holder 可见原文单元。"""
+        with self._lock, self._read_only_rejections():
+            units = self._core.resolve_source_units(
+                content_ids, holder=holder, as_of=as_of,
+                use_holder_cutoff=use_holder_cutoff)
+            return {"units": units}
 
     def abandon_event(self, key: str, *, holder: str) -> None:
         """把 holder 名下 key 的 pending 事件改成 abandoned（C++ memoryops::abandon_event）。只读引擎 world_read_only。"""
@@ -1199,7 +1232,7 @@ class DashboardEngine:
         with self._lock:
             self._require_embedding_unchanged()
             out = self._core.embed_pending(now)
-        if out.get("embedded"):
+        if (out.get("embedded", 0) + out.get("source_embedded", 0)) > 0:
             self._notify_commit()
         return out
 
@@ -1313,15 +1346,27 @@ class DashboardEngine:
         with self._lock:
             return self._core.request_reconsolidation(stmt_id, request_id=request_id, now=now)
 
-    def plan_query(self, text: str, *, intent: str, perspective=None,
-                   target=None, k: int = 10) -> dict:
+    def plan_query(self, query: str, *, holder: str | None = None,
+                   intent: str = "FACT_LOOKUP", perspective=None,
+                   target=None, subject=None, predicate=None,
+                   k: int = 10, as_of=None, include_volatile: bool = True,
+                   strict: bool = True, filter_source_by_tau: bool = True,
+                   use_holder_cutoff: bool = False) -> dict:
         """P3.a1 检索规划(9 意图 + 8 标签 + 拒答);JSON-able 摘要给路由层。"""
         with self._lock, self._read_only_rejections():
             self._require_embedding_unchanged()   # 规划里的语义召回要嵌入查询词
-            r = self._core.plan_query(text, intent=intent,
-                                      perspective=perspective, target=target, k=k)
+            r = self._core.plan_query(
+                query, intent=intent, perspective=perspective,
+                target=target, subject=subject, predicate=predicate,
+                k=k, now=as_of, querier=holder,
+                include_volatile=include_volatile,
+                filter_source_by_tau=filter_source_by_tau,
+                strict_semantic=strict,
+                use_holder_cutoff=use_holder_cutoff)
             rc = r.receipt
             cc = rc.candidate_counts
+            cids = (self._core.content_ids([e.row.id for e in r.entries])
+                    if r.entries else {})
             # Existing 6 keys stay byte-identical (the interact page depends on
             # them — regression-pinned). Everything below is purely additive:
             # the attribution/receipt fields that were previously dropped. Only
@@ -1334,9 +1379,16 @@ class DashboardEngine:
             # kind="statement"；lane 关闭时 results 与原结构等价。
             out = {
                 "results": [{"kind": "statement",
+                             "statement_id": e.row.id,
+                             "content_id": cids.get(e.row.id, "missing"),
                              "subject": e.row.subject_id,
+                             "subject_id": e.row.subject_id,
                              "predicate": e.row.predicate,
                              "object": e.row.object_value,
+                             "object_value": e.row.object_value,
+                             "polarity": e.row.polarity,
+                             "modality": e.row.modality,
+                             "confidence": e.row.confidence,
                              "score": e.score, "label": e.label.name}
                             for e in r.entries],
                 "context_pack": r.context_pack,
@@ -1348,6 +1400,7 @@ class DashboardEngine:
                 # 左脑原文条目：扁平结构与 results 一致，用 kind 区分。
                 # lane 关闭时恒为空列表。
                 "source_results": [{"kind": "source",
+                                    "content_id": s.content_id,
                                     "engram_ref": s.engram_ref,
                                     "clause_id": s.clause_id,
                                     "speaker": s.speaker,
@@ -1382,7 +1435,9 @@ class DashboardEngine:
                 "source_rejected": getattr(rc, "source_rejected", 0),
                 "source_no_time": getattr(rc, "source_no_time", 0),
                 "source_truncated": getattr(rc, "source_truncated", 0),
+                "source_degraded_reason": getattr(rc, "source_degraded_reason", ""),
                 "frontier_visible_engrams": getattr(rc, "frontier_visible_engrams", 0),
+                "has_future_visible_sources": bool(getattr(rc, "has_future_visible_sources", False)),
                 "evidence_erased_count": rc.evidence_erased_count,
                 "projection_lag_events": rc.projection_lag_events,
                 "degraded_paths": [{"path": d.path, "reason": d.reason,
@@ -1782,16 +1837,81 @@ class DashboardEngine:
                                                             ("tick", tick_alive)) if alive)
         return not (ingest_alive or tick_alive)
 
-    def working_set(self, interlocutor, *, goal=None, token_budget=2000, holder=None) -> dict:
+    def working_set(self, interlocutor: str, *, goal: str | None = None,
+                    token_budget: int = 2000, recall_k: int = 5,
+                    holder: str | None = None,
+                    include_volatile: bool = True,
+                    strict_holder_scope: bool = True,
+                    as_of=None,
+                    use_holder_cutoff: bool = False) -> dict:
         """Like Memory.render_working_set but returns a JSON-able dict (API shape)."""
         with self._lock, self._read_only_rejections():
             self._require_embedding_unchanged()   # relevant_memories 走语义召回
-            cb = self._core.build_working_set(interlocutor, goal=goal,
-                                              token_budget=token_budget, holder=holder)
+            cb = self._core.build_working_set(
+                interlocutor, goal=goal, token_budget=token_budget,
+                recall_k=recall_k, holder=holder,
+                include_volatile=include_volatile,
+                strict_holder_scope=strict_holder_scope,
+                as_of=as_of,
+                use_holder_cutoff=use_holder_cutoff)
             return {"render": cb.render(),
-                    "blocks": [{"label": b.label, "content": b.content,
-                                "tokens": b.token_estimate} for b in cb.blocks],
-                    "truncated": cb.truncated}
+                    "blocks": [{"label": b.label, "title": b.title,
+                                "content": b.content, "tokens": b.token_estimate}
+                               for b in cb.blocks],
+                    "truncated": list(cb.truncated)}
+
+    def nested_beliefs(self, about: str, *, holder: str, as_of=None,
+                       max_unwrap: int = 4, include_volatile: bool = True,
+                       use_holder_cutoff: bool = False) -> list[dict]:
+        """二阶 / 多阶心智嵌套信念，按 holder 隔离返回 JSON-ready 列表。"""
+        with self._lock, self._read_only_rejections():
+            items = self._core.nested_beliefs(
+                about, holder=holder, as_of=as_of,
+                max_unwrap=max_unwrap, include_volatile=include_volatile,
+                use_holder_cutoff=use_holder_cutoff)
+            cids = (self._core.content_ids([item.outer.id for item in items])
+                    if items else {})
+            return [
+                {
+                    "content_id": cids.get(item.outer.id, "missing"),
+                    "outer": _statement_row_dict(item.outer),
+                    "inner": _statement_row_dict(item.inner),
+                    "chain": [
+                        {
+                            "level": lvl.level,
+                            "holder_id": lvl.holder_id,
+                            "subject_id": lvl.subject_id,
+                            "predicate": lvl.predicate,
+                            "object_kind": lvl.object_kind,
+                            "object_value": lvl.object_value,
+                            "id": lvl.id,
+                        }
+                        for lvl in item.chain
+                    ],
+                }
+                for item in items
+            ]
+
+    def commitments(self, *, holder: str, about: str = "", as_of=None,
+                    include_volatile: bool = True,
+                    use_holder_cutoff: bool = False) -> list[dict]:
+        """视角受限的活跃承诺查询（C++ who_committed_visible），返回 JSON-ready 列表。"""
+        with self._lock, self._read_only_rejections():
+            items = self._core.commitments(
+                holder=holder, about=about, as_of=as_of,
+                include_volatile=include_volatile,
+                use_holder_cutoff=use_holder_cutoff)
+            cids = (self._core.content_ids([item.stmt.id for item in items])
+                    if items else {})
+            return [
+                {
+                    "content_id": cids.get(item.stmt.id, "missing"),
+                    "stmt": _statement_row_dict(item.stmt),
+                    "state": item.state,
+                    "deadline": item.deadline,
+                }
+                for item in items
+            ]
 
     def health(self):
         """Current RuntimeHealth (read-only; forwards to the live supervisor)."""

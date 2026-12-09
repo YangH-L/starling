@@ -3,19 +3,30 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "starling/crypto/sha256.hpp"
+#include "starling/extractor/claim_contract.hpp"
+#include "starling/extractor/extractor.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/retrieval/source_retriever.hpp"
+#include "starling/schema/canonicalize.hpp"
 
 namespace starling::memoryops {
 
@@ -126,17 +137,13 @@ Json cell_to_json(sqlite3_stmt* stmt, int col) {
                                   : std::string();
         }
         default: {
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-            const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, col));
-            return text != nullptr ? std::string(text) : std::string();
+            return persistence::detail::column_text_exact(stmt, col);
         }
     }
 }
 
 std::string column_text(sqlite3_stmt* stmt, int col) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, col));
-    return text != nullptr ? std::string(text) : std::string();
+    return persistence::detail::column_text_exact(stmt, col);
 }
 
 // engram UUID → "engram:<content_hash>",本租户没这个 engram 时 → kMissingRef。
@@ -236,12 +243,46 @@ struct StatementNorm {
     Json lifecycle = Json::object();
 };
 
+StatementNorm read_one_statement_row(sqlite3_stmt* raw, EngramRefs& refs) {
+    StatementNorm row;
+    const int columns = sqlite3_column_count(raw);
+    for (int col = 0; col < columns; ++col) {
+        const char* raw_name = sqlite3_column_name(raw, col);
+        const std::string_view name = raw_name != nullptr ? raw_name : "";
+        if (name == "id") {
+            row.id = column_text(raw, col);
+        }
+        if (in_set(excluded_columns(), name)) {
+            continue;
+        }
+        if (name == "audience_authoritative" &&
+            sqlite3_column_type(raw, col) == SQLITE_INTEGER &&
+            sqlite3_column_int64(raw, col) == 0) {
+            continue;
+        }
+        if (in_set(reference_columns(), name)) {
+            set_field(row.refs, std::string(name), cell_to_json(raw, col));
+            continue;
+        }
+        if (in_set(lifecycle_columns(), name)) {
+            set_field(row.lifecycle, std::string(name),
+                      normalize_cell(raw, col, name, refs));
+            continue;
+        }
+        set_field(row.content, std::string(name),
+                  normalize_cell(raw, col, name, refs));
+    }
+    return row;
+}
+
 // 本租户的语句行规范化。ids 为空 optional 表示全表;给了就只读这些 id(召回命中补
-// content_id 的批量路径走这条,不必规范化整库)。
+// content_id 的批量路径走这条,不必规范化整库)。statement-valued object_value 及其
+// canonical_object_hash 均归一化到内层语句的稳定 content_id。
 std::vector<StatementNorm> read_statements(persistence::Connection& conn,
                                            std::string_view tenant,
                                            EngramRefs& refs,
-                                           const std::optional<std::vector<std::string>>& ids) {
+                                           const std::optional<std::vector<std::string>>& ids,
+                                           bool normalize_statement_objects = true) {
     std::vector<StatementNorm> out;
     // SELECT * 的结果列名就是 PRAGMA table_info 的列名(表声明的那些列,声明顺序),
     // 所以新加的列自动进摘要,无需在这里登记。
@@ -261,32 +302,77 @@ std::vector<StatementNorm> read_statements(persistence::Connection& conn,
             persistence::detail::bind_sv(stmt.raw(), ++idx, stmt_id);
         }
     }
+    std::unordered_map<std::string, StatementNorm> by_id;
+    std::vector<std::string> ordered_ids;
+    std::vector<std::string> pending_targets;
     while (stmt.step_row()) {
-        StatementNorm row;
-        const int columns = sqlite3_column_count(stmt.raw());
-        for (int col = 0; col < columns; ++col) {
-            const char* raw_name = sqlite3_column_name(stmt.raw(), col);
-            const std::string_view name = raw_name != nullptr ? raw_name : "";
-            if (name == "id") {
-                row.id = column_text(stmt.raw(), col);
-            }
-            if (in_set(excluded_columns(), name)) {
-                continue;
-            }
-            if (in_set(reference_columns(), name)) {
-                set_field(row.refs, std::string(name), cell_to_json(stmt.raw(), col));
-                continue;
-            }
-            if (in_set(lifecycle_columns(), name)) {
-                set_field(row.lifecycle, std::string(name),
-                          normalize_cell(stmt.raw(), col, name, refs));
-                continue;
-            }
-            set_field(row.content, std::string(name),
-                      normalize_cell(stmt.raw(), col, name, refs));
+        StatementNorm row = read_one_statement_row(stmt.raw(), refs);
+        if (row.content.value("object_kind", std::string()) == "statement" &&
+            row.content.contains("object_value") && row.content["object_value"].is_string()) {
+            pending_targets.push_back(row.content["object_value"].get<std::string>());
         }
-        row.content_id = crypto::sha256_hex(row.content.dump());
-        out.push_back(std::move(row));
+        ordered_ids.push_back(row.id);
+        by_id.emplace(row.id, std::move(row));
+    }
+
+    if (ids.has_value()) {
+        for (std::size_t cursor = 0; cursor < pending_targets.size(); ++cursor) {
+            const std::string target_id = pending_targets[cursor];
+            if (target_id.empty() || by_id.contains(target_id)) {
+                continue;
+            }
+            persistence::Stmt sub(conn.raw(),
+                                  "SELECT * FROM statements WHERE tenant_id=?1 AND id=?2 LIMIT 1");
+            persistence::detail::bind_sv(sub.raw(), 1, tenant);
+            persistence::detail::bind_sv(sub.raw(), 2, target_id);
+            if (!sub.step_row()) {
+                continue;
+            }
+            StatementNorm sub_row = read_one_statement_row(sub.raw(), refs);
+            if (sub_row.content.value("object_kind", std::string()) == "statement" &&
+                sub_row.content.contains("object_value") &&
+                sub_row.content["object_value"].is_string()) {
+                pending_targets.push_back(sub_row.content["object_value"].get<std::string>());
+            }
+            by_id.emplace(sub_row.id, std::move(sub_row));
+        }
+    }
+
+    std::unordered_set<std::string> finalized;
+    std::unordered_set<std::string> visiting;
+    std::function<std::string(const std::string&)> resolve = [&](const std::string& sid) -> std::string {
+        auto found = by_id.find(sid);
+        if (found == by_id.end()) {
+            return std::string(kMissingRef);
+        }
+        if (finalized.contains(sid)) {
+            return found->second.content_id;
+        }
+        if (!visiting.insert(sid).second) {
+            return std::string(kMissingRef);
+        }
+        auto& content = found->second.content;
+        if (normalize_statement_objects &&
+            content.value("object_kind", std::string()) == "statement" &&
+            content.contains("object_value") && content["object_value"].is_string()) {
+            const std::string target_id = content["object_value"].get<std::string>();
+            const std::string mapped_cid = resolve(target_id);
+            set_field(content, "object_value", mapped_cid);
+            set_field(content, "canonical_object_hash",
+                      schema::canonicalize_object(schema::CanonicalInput{mapped_cid}).sha256_hex);
+        }
+        found->second.content_id = crypto::sha256_hex(content.dump());
+        finalized.insert(sid);
+        visiting.erase(sid);
+        return found->second.content_id;
+    };
+
+    out.reserve(ordered_ids.size());
+    for (const auto& sid : ordered_ids) {
+        (void)resolve(sid);
+    }
+    for (const auto& sid : ordered_ids) {
+        out.push_back(std::move(by_id.at(sid)));
     }
     return out;
 }
@@ -320,34 +406,279 @@ Json map_statement_ref_array(const Json& value,
     return parsed;
 }
 
-// 排序键 (内容 id, 规范化串) → 行对象。两者都相同的两行本身可互换,所以这个序完全
-// 确定,不留任何由插入顺序(rowid)决定的并列。
-using SortedRows = std::vector<std::tuple<std::string, std::string, Json>>;
+// 排序键 (最多 3 个主排序键, 规范化串) → 行对象。所有键都相同的两行本身可互换,
+// 所以这个序完全确定,不留任何由插入顺序(rowid)决定的并列。
+struct SortEntry {
+    std::array<std::string, 3> keys;
+    std::string dumped;
+    Json row;
+};
+using SortedRows = std::vector<SortEntry>;
 
 Json finish(SortedRows& rows) {
-    std::ranges::sort(rows, [](const auto& lhs, const auto& rhs) {
-        return std::tie(std::get<0>(lhs), std::get<1>(lhs))
-               < std::tie(std::get<0>(rhs), std::get<1>(rhs));
+    std::ranges::sort(rows, [](const SortEntry& lhs, const SortEntry& rhs) {
+        return std::tie(lhs.keys, lhs.dumped) < std::tie(rhs.keys, rhs.dumped);
     });
     Json out = Json::array();
     for (auto& entry : rows) {
-        out.push_back(std::move(std::get<2>(entry)));
+        out.push_back(std::move(entry.row));
     }
     return out;
 }
 
-void append(SortedRows& rows, std::string key, Json row) {
+void append(SortedRows& rows, std::array<std::string, 3> keys, Json row) {
     std::string dumped = row.dump();
-    rows.emplace_back(std::move(key), std::move(dumped), std::move(row));
+    rows.push_back(SortEntry{.keys = std::move(keys),
+                             .dumped = std::move(dumped),
+                             .row = std::move(row)});
 }
 
-}  // namespace
+void append(SortedRows& rows, std::string key, Json row) {
+    append(rows, std::array<std::string, 3>{std::move(key), {}, {}}, std::move(row));
+}
 
-std::string digest(persistence::Connection& conn, std::string_view tenant) {
+bool table_exists(sqlite3* dbh, std::string_view name) {
+    persistence::Stmt query(
+        dbh, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1");
+    query.bind(name);
+    return query.step_row();
+}
+
+bool has_tenant_rows(persistence::Connection& conn, std::string_view table,
+                     std::string_view tenant) {
+    if (!table_exists(conn.raw(), table)) {
+        return false;
+    }
+    const std::string sql =
+        "SELECT EXISTS(SELECT 1 FROM " + std::string(table) + " WHERE tenant_id=?1)";
+    persistence::Stmt query(conn.raw(), sql.c_str());
+    query.bind(tenant);
+    return query.step_row() && sqlite3_column_int(query.raw(), 0) != 0;
+}
+
+Json map_engram_ref_array(const Json& value, EngramRefs& refs) {
+    if (!value.is_string()) {
+        return value;
+    }
+    Json parsed = Json::parse(value.get_ref<const std::string&>(), nullptr,
+                              /*allow_exceptions=*/false);
+    if (!parsed.is_array()) {
+        return value;
+    }
+    for (auto& item : parsed) {
+        if (item.is_string()) {
+            item = refs.ref_for(item.get_ref<const std::string&>());
+        }
+    }
+    return parsed;
+}
+
+enum class LeftBrainSort : std::uint8_t {
+    kEventKey,
+    kEngramClause,
+    kPresence,
+    kHolderCutoff,
+};
+
+enum class DigestMode : std::uint8_t {
+    kCanonical,
+    kLegacyV40ThreeKey,
+    kLegacyV41RawContentId,
+    kLegacyV42Original9c701693,
+    kLegacyV42OmitContentId,
+};
+
+Json read_left_brain_rows(persistence::Connection& conn, std::string_view tenant,
+                          std::string_view table, const char* sql,
+                          LeftBrainSort sort_mode, EngramRefs& refs,
+                          DigestMode mode = DigestMode::kCanonical) {
+    SortedRows rows;
+    if (!table_exists(conn.raw(), table)) {
+        return finish(rows);
+    }
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> clause_text_cache;
+    persistence::Stmt stmt(conn.raw(), sql);
+    stmt.bind(tenant);
+    while (stmt.step_row()) {
+        Json entry = Json::object();
+        std::string event_key;
+        std::string raw_engram_ref;
+        std::string engram_ref_hash;
+        std::string clause_id;
+        std::string speaker;
+        std::string session_id;
+        std::string audience_json = "[]";
+        std::int64_t turn_index = -1;
+        std::string provenance = "source_time";
+        std::string stored_content_id;
+        std::string cognizer_id;
+        std::string observed_at;
+        std::string holder_id;
+        const int columns = sqlite3_column_count(stmt.raw());
+        for (int col = 0; col < columns; ++col) {
+            const char* raw_name = sqlite3_column_name(stmt.raw(), col);
+            const std::string_view name = raw_name != nullptr ? raw_name : "";
+            if (name == "event_key") {
+                event_key = column_text(stmt.raw(), col);
+            } else if (name == "engram_ref") {
+                raw_engram_ref = column_text(stmt.raw(), col);
+            } else if (name == "clause_id") {
+                clause_id = column_text(stmt.raw(), col);
+            } else if (name == "speaker") {
+                speaker = column_text(stmt.raw(), col);
+            } else if (name == "session_id") {
+                session_id = column_text(stmt.raw(), col);
+            } else if (name == "audience_json" &&
+                       sqlite3_column_type(stmt.raw(), col) != SQLITE_NULL) {
+                audience_json = column_text(stmt.raw(), col);
+            } else if (name == "turn_index" &&
+                       sqlite3_column_type(stmt.raw(), col) == SQLITE_INTEGER) {
+                turn_index = sqlite3_column_int64(stmt.raw(), col);
+            } else if (name == "provenance" &&
+                       sqlite3_column_type(stmt.raw(), col) != SQLITE_NULL) {
+                provenance = column_text(stmt.raw(), col);
+            } else if (name == "content_id") {
+                stored_content_id = column_text(stmt.raw(), col);
+            } else if (name == "cognizer_id") {
+                cognizer_id = column_text(stmt.raw(), col);
+            } else if (name == "observed_at") {
+                observed_at = column_text(stmt.raw(), col);
+            } else if (name == "holder_id") {
+                holder_id = column_text(stmt.raw(), col);
+            }
+            if (in_set(excluded_columns(), name)) {
+                continue;
+            }
+            Json value = cell_to_json(stmt.raw(), col);
+            if (table == "shared_source_events") {
+                if (name == "resolved_audience_json" && value.is_string() &&
+                    (value.get_ref<const std::string&>().empty() ||
+                     value.get_ref<const std::string&>() == "[]")) {
+                    continue;
+                }
+                if (name == "receipt_version" && value.is_number_integer() &&
+                    value.get<std::int64_t>() == 1) {
+                    continue;
+                }
+                if (name == "request_sha256" && value.is_string() &&
+                    value.get_ref<const std::string&>().empty()) {
+                    continue;
+                }
+            }
+            if (mode != DigestMode::kLegacyV42Original9c701693 &&
+                table == "cognizer_presence_log" && name == "witness_provenance" &&
+                value.is_string() &&
+                (value.get_ref<const std::string&>() == "legacy" ||
+                 value.get_ref<const std::string&>() == "authoritative")) {
+                continue;
+            }
+            if (mode == DigestMode::kLegacyV42OmitContentId &&
+                table == "source_unit_meta" && name == "content_id") {
+                continue;
+            }
+            if ((name == "engram_ref" || name == "engram_id") && value.is_string()) {
+                engram_ref_hash = refs.ref_for(value.get_ref<const std::string&>());
+                value = engram_ref_hash;
+            } else if (sort_mode == LeftBrainSort::kEventKey &&
+                       name == "engram_refs_json") {
+                value = map_engram_ref_array(value, refs);
+            }
+            set_field(entry, std::string(name), std::move(value));
+        }
+        if (mode == DigestMode::kCanonical &&
+            table == "source_unit_meta" && stored_content_id.empty()) {
+            std::string computed_cid;
+            if (!raw_engram_ref.empty() && !clause_id.empty()) {
+                auto cache_it = clause_text_cache.find(raw_engram_ref);
+                if (cache_it == clause_text_cache.end()) {
+                    std::unordered_map<std::string, std::string> decoded;
+                    persistence::Stmt payload_stmt(
+                        conn.raw(),
+                        "SELECT payload_inline FROM engrams WHERE tenant_id=?1 AND id=?2 LIMIT 1");
+                    payload_stmt.bind(tenant, raw_engram_ref);
+                    if (payload_stmt.step_row()) {
+                        const void* bytes = sqlite3_column_blob(payload_stmt.raw(), 0);
+                        const int nbytes = sqlite3_column_bytes(payload_stmt.raw(), 0);
+                        if (bytes != nullptr && nbytes > 0) {
+                            const std::string payload(
+                                static_cast<const char*>(bytes),
+                                static_cast<std::size_t>(nbytes));
+                            try {
+                                const auto parsed =
+                                    Json::parse(extractor::claim_source_units(payload));
+                                if (parsed.is_array()) {
+                                    for (const auto& unit : parsed) {
+                                        if (!unit.is_object()) {
+                                            continue;
+                                        }
+                                        const std::string cid_key =
+                                            unit.value("clause_id", std::string());
+                                        if (cid_key.empty()) {
+                                            continue;
+                                        }
+                                        std::string txt = unit.value("utterance", std::string());
+                                        if (txt.empty()) {
+                                            txt = unit.value("text", std::string());
+                                        }
+                                        decoded.emplace(cid_key, std::move(txt));
+                                    }
+                                }
+                            } catch (const std::exception&) {
+                                decoded.clear();
+                            }
+                        }
+                    }
+                    cache_it = clause_text_cache.emplace(raw_engram_ref, std::move(decoded)).first;
+                }
+                if (const auto txt_it = cache_it->second.find(clause_id);
+                    txt_it != cache_it->second.end()) {
+                    std::vector<std::string> raw_aud;
+                    const auto parsed_aud =
+                        Json::parse(audience_json, nullptr, /*allow_exceptions=*/false);
+                    if (parsed_aud.is_array()) {
+                        for (const auto& item : parsed_aud) {
+                            if (item.is_string()) {
+                                raw_aud.push_back(item.get<std::string>());
+                            }
+                        }
+                    }
+                    const auto sorted_aud = extractor::canonicalize_audience(raw_aud);
+                    computed_cid = retrieval::legacy_raw_source_unit_content_id(
+                        session_id, turn_index, speaker, txt_it->second, sorted_aud,
+                        observed_at, provenance);
+                }
+            }
+            set_field(entry, "content_id", std::move(computed_cid));
+        }
+        std::array<std::string, 3> keys;
+        switch (sort_mode) {
+            case LeftBrainSort::kEventKey:
+                keys = {std::move(event_key), {}, {}};
+                break;
+            case LeftBrainSort::kEngramClause:
+                keys = {std::move(engram_ref_hash), std::move(clause_id), {}};
+                break;
+            case LeftBrainSort::kPresence:
+                keys = {std::move(cognizer_id), std::move(engram_ref_hash),
+                        std::move(observed_at)};
+                break;
+            case LeftBrainSort::kHolderCutoff:
+                keys = {std::move(holder_id), {}, {}};
+                break;
+        }
+        append(rows, std::move(keys), std::move(entry));
+    }
+    return finish(rows);
+}
+
+std::string digest_with_mode(persistence::Connection& conn,
+                             std::string_view tenant,
+                             DigestMode mode) {
     EngramRefs refs(conn, tenant);
 
     // ① 语句行:先全部算出内容 id,引用列才有东西可指。
-    auto statements = read_statements(conn, tenant, refs, std::nullopt);
+    const bool normalize_stmt_objects = (mode != DigestMode::kLegacyV40ThreeKey);
+    auto statements = read_statements(conn, tenant, refs, std::nullopt, normalize_stmt_objects);
     std::map<std::string, std::string> content_by_id;
     for (const auto& row : statements) {
         content_by_id.emplace(row.id, row.content_id);
@@ -423,6 +754,10 @@ std::string digest(persistence::Connection& conn, std::string_view tenant) {
                     continue;
                 }
                 Json value = cell_to_json(stmt.raw(), col);
+                if (name == "audience_json" && value.is_string() &&
+                    value.get_ref<const std::string&>().empty()) {
+                    continue;
+                }
                 if (name == "engram_ref" && value.is_string()) {
                     value = refs.ref_for(value.get<std::string>());
                 } else if (name == "statement_ids_json" && value.is_string()) {
@@ -444,13 +779,129 @@ std::string digest(persistence::Connection& conn, std::string_view tenant) {
         }
     }
 
-    const Json library = {
+    // ⑤ 兼容门控: 仅当 shared_source_events、source_unit_meta 与 holder_read_cutoffs 均为空时
+    // 维持 3 键格式, 保证全部 per_holder / 历史世界摘要逐字节零变化(不以 cognizer_presence_log 门控)。
+    if (mode == DigestMode::kLegacyV40ThreeKey) {
+        const Json library = {
+            {"events", finish(event_rows)},
+            {"statements", finish(statement_rows)},
+            {"statement_vectors", finish(vector_rows)},
+        };
+        return crypto::sha256_hex(library.dump());
+    }
+    const bool include_cutoffs =
+        (mode != DigestMode::kLegacyV41RawContentId &&
+         mode != DigestMode::kLegacyV42Original9c701693);
+    const bool has_shared_events = has_tenant_rows(conn, "shared_source_events", tenant);
+    const bool has_source_units = has_tenant_rows(conn, "source_unit_meta", tenant);
+    const bool has_cutoffs = include_cutoffs && has_tenant_rows(conn, "holder_read_cutoffs", tenant);
+    if (!has_shared_events && !has_source_units && !has_cutoffs) {
+        const Json library = {
+            {"events", finish(event_rows)},
+            {"statements", finish(statement_rows)},
+            {"statement_vectors", finish(vector_rows)},
+        };
+        return crypto::sha256_hex(library.dump());
+    }
+
+    Json library = {
         {"events", finish(event_rows)},
+        {"shared_source_events",
+         read_left_brain_rows(conn, tenant, "shared_source_events",
+                              "SELECT * FROM shared_source_events WHERE tenant_id=?1",
+                              LeftBrainSort::kEventKey, refs, mode)},
+        {"source_presence",
+         table_exists(conn.raw(), "source_unit_meta")
+             ? read_left_brain_rows(
+                   conn, tenant, "cognizer_presence_log",
+                   "SELECT * FROM cognizer_presence_log "
+                   "WHERE tenant_id=?1 "
+                   "AND engram_id IN (SELECT DISTINCT engram_ref FROM source_unit_meta "
+                   "WHERE tenant_id=?1)",
+                   LeftBrainSort::kPresence, refs, mode)
+             : Json::array()},
+        {"source_units",
+         read_left_brain_rows(conn, tenant, "source_unit_meta",
+                              "SELECT * FROM source_unit_meta WHERE tenant_id=?1",
+                              LeftBrainSort::kEngramClause, refs, mode)},
+        {"source_vectors",
+         read_left_brain_rows(conn, tenant, "source_unit_vectors",
+                              "SELECT * FROM source_unit_vectors WHERE tenant_id=?1",
+                              LeftBrainSort::kEngramClause, refs, mode)},
         {"statements", finish(statement_rows)},
         {"statement_vectors", finish(vector_rows)},
     };
+    if (has_cutoffs) {
+        set_field(library, "holder_read_cutoffs",
+                  read_left_brain_rows(conn, tenant, "holder_read_cutoffs",
+                                       "SELECT * FROM holder_read_cutoffs WHERE tenant_id=?1",
+                                       LeftBrainSort::kHolderCutoff, refs, mode));
+    }
     return crypto::sha256_hex(library.dump());
 }
+
+}  // namespace
+
+std::string digest(persistence::Connection& conn, std::string_view tenant) {
+    return digest_with_mode(conn, tenant, DigestMode::kCanonical);
+}
+
+bool matches_compatible_legacy_digest(persistence::Connection& conn,
+                                      std::string_view tenant,
+                                      std::string_view expected_digest) {
+    if (expected_digest.empty() || !table_exists(conn.raw(), "schema_migrations")) {
+        return false;
+    }
+    int max_version = 0;
+    {
+        persistence::Stmt version_stmt(
+            conn.raw(), "SELECT COALESCE(MAX(version), 0) FROM schema_migrations");
+        if (version_stmt.step_row()) {
+            max_version = sqlite3_column_int(version_stmt.raw(), 0);
+        }
+    }
+    if (max_version >= 43) {
+        return false;
+    }
+    if (max_version <= 40) {
+        return digest_with_mode(conn, tenant, DigestMode::kLegacyV40ThreeKey) == expected_digest;
+    }
+    if (max_version == 41) {
+        return digest_with_mode(conn, tenant, DigestMode::kLegacyV41RawContentId) == expected_digest;
+    }
+    // max_version == 42
+    std::string v42_checksum;
+    {
+        persistence::Stmt checksum_stmt(
+            conn.raw(),
+            "SELECT COALESCE(checksum, '') FROM schema_migrations WHERE version=42 LIMIT 1");
+        if (checksum_stmt.step_row()) {
+            v42_checksum = column_text(checksum_stmt.raw(), 0);
+        }
+    }
+    constexpr std::string_view kRound3V42OriginalChecksum =
+        "6b035b09c195c03964ffb89f0916ed5ea6628ea816835a575b34bd1e7813bdc4";
+    constexpr std::string_view kRound4V42Checksum =
+        "753aa066328c309a3179eae4e8dcfe47cb4883e05d15533e2008612e6c34de4b";
+    if (v42_checksum == kRound3V42OriginalChecksum) {
+        return digest_with_mode(conn, tenant, DigestMode::kLegacyV42Original9c701693) ==
+               expected_digest;
+    }
+    if (v42_checksum == kRound4V42Checksum) {
+        return digest_with_mode(conn, tenant, DigestMode::kLegacyV42OmitContentId) ==
+               expected_digest;
+    }
+    return false;
+}
+
+namespace detail {
+
+std::string legacy_v42_original_digest_for_test(persistence::Connection& conn,
+                                                std::string_view tenant) {
+    return digest_with_mode(conn, tenant, DigestMode::kLegacyV42Original9c701693);
+}
+
+}  // namespace detail
 
 std::map<std::string, std::string> content_ids(persistence::Connection& conn,
                                                std::string_view tenant,

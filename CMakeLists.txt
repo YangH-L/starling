@@ -70,6 +70,7 @@ target_sources(starling_core PRIVATE
     src/schema/enums.cpp
     src/persistence/migration_runner.cpp
     src/persistence/connection.cpp
+    src/persistence/timestamp_util.cpp
     src/bus/bus_event.cpp
     src/bus/outbox_writer.cpp
     src/bus/consumer_state.cpp

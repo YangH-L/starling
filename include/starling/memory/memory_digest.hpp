@@ -47,10 +47,24 @@ inline constexpr std::string_view kMissingRef = "missing";
 // sha256(R"({"events":[],"statement_vectors":[],"statements":[]})")。
 [[nodiscard]] std::string digest(persistence::Connection& conn, std::string_view tenant);
 
+// 兼容校验:当回滚的快照由旧版 schema(<= v42)登记且历史摘要格式与当前规范摘要不同时,
+// 仅按该快照实际 schema_migrations 版本对应的历史摘要算法校验 expected_digest;
+// schema >= 43 不启用任何历史回退,篡改文件必不匹配。
+[[nodiscard]] bool matches_compatible_legacy_digest(persistence::Connection& conn,
+                                                    std::string_view tenant,
+                                                    std::string_view expected_digest);
+
 // 语句 UUID → 内容 id(64 位小写十六进制)。本租户没有这个 id 时映射成
 // kMissingRef,调用方不必先自己查在不在。入参顺序不影响结果;重复 id 只出现一次。
 [[nodiscard]] std::map<std::string, std::string> content_ids(
     persistence::Connection& conn, std::string_view tenant,
     const std::vector<std::string>& stmt_ids);
+
+namespace detail {
+// Test-only helper returning the exact 9c701693 v42 digest (with witness_provenance
+// included in source_presence, raw source_unit_meta.content_id, and no holder_read_cutoffs).
+[[nodiscard]] std::string legacy_v42_original_digest_for_test(
+    persistence::Connection& conn, std::string_view tenant);
+}  // namespace detail
 
 }  // namespace starling::memoryops

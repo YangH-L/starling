@@ -491,7 +491,9 @@ int ReplayScheduler::sweep_volatile_ttl(persistence::Connection& conn,
     // gating / forget) is governed by Phase 4, not this ingestion-side TTL.
     const char* sel_sql =
         "SELECT id, holder_id, tenant_id FROM statements "
-        "WHERE consolidation_state='volatile' AND created_at < ? "
+        "WHERE consolidation_state='volatile' "
+        "  AND starling_ts_key(created_at) IS NOT NULL "
+        "  AND starling_ts_key(created_at) < starling_ts_key(?) "
         "  AND provenance != 'consolidation_abstract'";
     sqlite3_stmt* sel_raw = nullptr;
     if (sqlite3_prepare_v2(db, sel_sql, -1, &sel_raw, nullptr) != SQLITE_OK)

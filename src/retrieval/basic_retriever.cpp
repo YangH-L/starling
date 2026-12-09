@@ -1,8 +1,11 @@
 #include "starling/retrieval/basic_retriever.hpp"
 #include "starling/retrieval/claim_evidence.hpp"
+#include "starling/cognizer/knowledge_frontier.hpp"
+#include <nlohmann/json.hpp>
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
@@ -14,6 +17,7 @@
 #include "starling/final_query_assertion.hpp"
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 
 namespace starling::retrieval {
 
@@ -76,8 +80,17 @@ constexpr const char* kSelectSqlBase =
     "   AND predicate = ?4 "
     "   AND consolidation_state IN ('consolidated','archived') "
     "   AND review_status NOT IN ('rejected','pending_review') "
-    "   AND (valid_from IS NULL OR valid_from <= ?5) "
-    "   AND (valid_to   IS NULL OR valid_to   >  ?5) ";
+    "   AND starling_ts_key(?5) IS NOT NULL "
+    "   AND (observed_at IS NULL OR observed_at = '' "
+    "        OR (starling_ts_key(observed_at) IS NOT NULL AND starling_ts_key(observed_at) <= starling_ts_key(?5))) "
+    "   AND (valid_from IS NULL OR valid_from = '' "
+    "        OR (starling_ts_key(valid_from) IS NOT NULL AND starling_ts_key(valid_from) <= starling_ts_key(?5))) "
+    "   AND (valid_to   IS NULL OR valid_to = '' "
+    "        OR (starling_ts_key(valid_to) IS NOT NULL AND starling_ts_key(valid_to) > starling_ts_key(?5))) "
+    "   AND (perceived_by_json IS NULL OR perceived_by_json = '' "
+    "        OR (json_valid(perceived_by_json) AND json_type(perceived_by_json) = 'array' "
+    "            AND (json_array_length(perceived_by_json) = 0 "
+    "                 OR EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb WHERE _pb.value = ?2)))) ";
 
 constexpr const char* kPerspectivePredicate =
     "   AND holder_perspective = ?6 ";
@@ -94,22 +107,53 @@ constexpr const char* kFrontierExistsPredicate =
     "           FROM ( "
     "             SELECT engram_id FROM cognizer_presence_log "
     "              WHERE tenant_id=?1 AND cognizer_id=?2 "
-    "                AND observed_at <= ?5 "
+    "                AND starling_ts_key(observed_at) IS NOT NULL "
+    "                AND starling_ts_key(observed_at) <= starling_ts_key(?5) "
     "             UNION "
     "             SELECT source_engram_id FROM cognizer_frontier_facts "
     "              WHERE tenant_id=?1 AND cognizer_id=?2 "
     "                AND fact_kind IN ('explicit_told','accessible_source','membership') "
-    "                AND asserted_at <= ?5 "
+    "                AND starling_ts_key(asserted_at) IS NOT NULL "
+    "                AND starling_ts_key(asserted_at) <= starling_ts_key(?5) "
     "                AND source_engram_id IS NOT NULL "
     "             EXCEPT "
     "             SELECT source_engram_id FROM cognizer_frontier_facts "
     "              WHERE tenant_id=?1 AND cognizer_id=?2 "
     "                AND fact_kind = 'explicit_not_told' "
-    "                AND asserted_at <= ?5 "
+    "                AND starling_ts_key(asserted_at) IS NOT NULL "
+    "                AND starling_ts_key(asserted_at) <= starling_ts_key(?5) "
     "                AND source_engram_id IS NOT NULL "
     "           ) AS visible "
     "          WHERE statements.evidence_json LIKE '%' || visible.engram_id || '%' "
     "       ) ";
+
+// Checks whether evidence_json references at least one engram in `visible`.
+bool basic_evidence_visible(std::string_view evidence_json,
+                            const std::unordered_set<std::string>& visible) {
+    if (evidence_json.empty() || visible.empty()) {
+        return false;
+    }
+    const auto refs = nlohmann::json::parse(evidence_json, nullptr, /*allow_exceptions=*/false);
+    if (!refs.is_array()) {
+        return false;
+    }
+    return std::ranges::any_of(refs, [&](const nlohmann::json& item) {
+        if (!item.is_object()) {
+            return false;
+        }
+        if (const auto ref_it = item.find("engram_ref");
+            ref_it != item.end() && ref_it->is_string() &&
+            visible.contains(ref_it->get_ref<const std::string&>())) {
+            return true;
+        }
+        if (const auto id_it = item.find("engram_id");
+            id_it != item.end() && id_it->is_string() &&
+            visible.contains(id_it->get_ref<const std::string&>())) {
+            return true;
+        }
+        return false;
+    });
+}
 
 // Returns true iff `evidence_json` references at least one engram whose
 // engrams.erased_at is non-NULL for the same tenant. Pulled out so the
@@ -247,14 +291,13 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
                 + sqlite3_errmsg(db));
         }
         starling::persistence::StmtHandle cnt_h{cnt_raw};
-        sqlite3_bind_text(cnt_raw, 1, params.tenant_id.c_str(),     -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(cnt_raw, 2, params.holder_id.c_str(),     -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(cnt_raw, 3, params.subject_id.c_str(),    -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(cnt_raw, 4, params.predicate.c_str(),     -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(cnt_raw, 5, params.as_of_iso8601.c_str(), -1, SQLITE_TRANSIENT);
+        starling::persistence::detail::bind_sv(cnt_raw, 1, params.tenant_id);
+        starling::persistence::detail::bind_sv(cnt_raw, 2, params.holder_id);
+        starling::persistence::detail::bind_sv(cnt_raw, 3, params.subject_id);
+        starling::persistence::detail::bind_sv(cnt_raw, 4, params.predicate);
+        starling::persistence::detail::bind_sv(cnt_raw, 5, params.as_of_iso8601);
         if (!params.holder_perspective.empty()) {
-            sqlite3_bind_text(cnt_raw, 6, params.holder_perspective.c_str(),
-                              -1, SQLITE_TRANSIENT);
+            starling::persistence::detail::bind_sv(cnt_raw, 6, params.holder_perspective);
         }
         const int crc = sqlite3_step(cnt_raw);
         if (crc == SQLITE_ROW) {
@@ -274,19 +317,17 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
     }
     starling::persistence::StmtHandle stmt{raw};
 
-    sqlite3_bind_text(raw, 1, params.tenant_id.c_str(),     -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(raw, 2, params.holder_id.c_str(),     -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(raw, 3, params.subject_id.c_str(),    -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(raw, 4, params.predicate.c_str(),     -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(raw, 5, params.as_of_iso8601.c_str(), -1, SQLITE_TRANSIENT);
+    starling::persistence::detail::bind_sv(raw, 1, params.tenant_id);
+    starling::persistence::detail::bind_sv(raw, 2, params.holder_id);
+    starling::persistence::detail::bind_sv(raw, 3, params.subject_id);
+    starling::persistence::detail::bind_sv(raw, 4, params.predicate);
+    starling::persistence::detail::bind_sv(raw, 5, params.as_of_iso8601);
     if (!params.holder_perspective.empty()) {
-        sqlite3_bind_text(raw, 6, params.holder_perspective.c_str(),
-                          -1, SQLITE_TRANSIENT);
+        starling::persistence::detail::bind_sv(raw, 6, params.holder_perspective);
     }
 
     auto col_text = [raw](int i) {
-        const unsigned char* t = sqlite3_column_text(raw, i);
-        return t ? std::string(reinterpret_cast<const char*>(t)) : std::string();
+        return starling::persistence::detail::column_text_exact(raw, i);
     };
 
     // NOTE: dropped_by_state / dropped_by_review / dropped_by_time_anchor
@@ -294,6 +335,12 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
     // before we materialize them — we never see the drops at the row level.
     // Future versions may move these filters to a wider SELECT + post-filter
     // if per-reason counts become observability-required.
+    std::optional<std::unordered_set<std::string>> strict_tenant_visible;
+    if (params.apply_frontier_filter) {
+        strict_tenant_visible = cognizer::KnowledgeFrontier(adapter_).visible_engrams_at(
+            params.tenant_id, params.holder_id, params.as_of_iso8601);
+    }
+
     while (true) {
         const int rc = sqlite3_step(raw);
         if (rc == SQLITE_DONE) break;
@@ -329,6 +376,12 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
         row.source_spans_json       = col_text(21);
         row.provenance              = col_text(22);
         row.nesting_depth           = sqlite3_column_int(raw, 23);
+
+        if (strict_tenant_visible.has_value() &&
+            !basic_evidence_visible(row.evidence_json, *strict_tenant_visible)) {
+            result.receipt.candidate_counts.fetched -= 1;
+            continue;
+        }
 
         if (any_evidence_erased(conn, row.tenant_id, row.evidence_json)) {
             result.receipt.candidate_counts.dropped_by_evidence_erasure += 1;
@@ -387,12 +440,13 @@ BasicRetrieveResult BasicRetriever::run(const BasicRetrieverParams& params) {
             ev.event_type   = "statement.recalled";
             ev.primary_id   = row.id;
             ev.aggregate_id = row.id;
-            ev.payload_json =
-                std::string("{\"statement_id\":\"") + row.id
-              + "\",\"querier\":\""    + params.holder_id
-              + "\",\"perspective\":\"" + params.holder_id
-              + "\",\"intent\":\"FACT_LOOKUP\""
-              + ",\"query_id\":\""     + params.query_id + "\"}";
+            ev.payload_json = nlohmann::json{
+                {"statement_id", row.id},
+                {"querier", params.holder_id},
+                {"perspective", params.holder_id},
+                {"intent", "FACT_LOOKUP"},
+                {"query_id", params.query_id},
+            }.dump();
             ev.version    = "v1";
             ev.idempotency_key = starling::bus::compute_idempotency_key(
                 "statement.recalled",

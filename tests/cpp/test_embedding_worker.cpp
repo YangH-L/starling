@@ -7,10 +7,13 @@
 
 #include "starling/embedding/embedding_worker.hpp"
 #include "starling/embedding/embedding_adapter.hpp"
+#include "starling/memory/memory_events.hpp"
+#include "starling/vector/source_vector_index.hpp"
 #include "starling/vector/vector_index.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
 #include <memory>
@@ -333,4 +336,134 @@ TEST(EmbeddingWorker, WrongResultCountFallsBackToPerRow) {
     auto st = w.tick_one_batch(conn, "2026-05-30T10:00:00Z");
     EXPECT_EQ(st.embedded, 2);        // fail-closed → per-row fallback embeds all
     EXPECT_GE(emb.embed_calls, 2);    // fallback used embed()
+}
+
+namespace {
+
+void seed_source_turns(SqliteAdapter& adapter, const std::vector<std::string>& texts) {
+    nlohmann::json turns = nlohmann::json::array();
+    for (std::size_t idx = 0; idx < texts.size(); ++idx) {
+        turns.push_back({
+            {"speaker", "alice"},
+            {"text", texts[idx]},
+            {"session_id", "scene-worker"},
+            {"turn_index", static_cast<std::int64_t>(idx)},
+            {"audience", {"alice"}},
+            {"turn_id", nullptr},
+            {"observed_at", "2026-05-30T09:00:00Z"},
+            {"provenance", "source_time"},
+        });
+    }
+    const auto out = starling::memoryops::retain_shared_source_event(
+        adapter, "default", "ev-w-" + std::to_string(texts.size()), {"alice"},
+        turns.dump(), "", "2026-05-30T09:00:00Z");
+    ASSERT_EQ(out.outcome, "accepted");
+}
+
+}  // namespace
+
+TEST(EmbeddingWorker, SourceUnitsFastPathCallsEmbedBatchOnce) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    seed_source_turns(*adapter, {"alpha line", "beta line", "gamma line"});
+
+    ScriptedAdapter emb;
+    SqliteBlobVectorIndex stmt_idx;
+    starling::vector::SqliteSourceVectorIndex source_idx;
+    EmbeddingWorker w(*adapter, emb, stmt_idx, {}, &source_idx);
+
+    const auto st = w.tick_one_batch(conn, "2026-05-30T10:00:00Z");
+    EXPECT_EQ(st.embedded, 0);
+    EXPECT_EQ(st.source_embedded, 3);
+    EXPECT_EQ(st.source_failed, 0);
+    EXPECT_EQ(emb.embed_batch_calls, 1);
+    EXPECT_EQ(emb.embed_calls, 0);
+    EXPECT_EQ(count(conn.raw(), "SELECT COUNT(*) FROM source_unit_vectors WHERE status='embedded'"), 3);
+}
+
+TEST(EmbeddingWorker, SourceUnitsTransientBatchFailureMarksAllThenRecovers) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    seed_source_turns(*adapter, {"s0", "s1", "s2"});
+
+    ScriptedAdapter emb;
+    emb.batch_mode = ScriptedAdapter::BatchMode::ThrowTransient;
+    SqliteBlobVectorIndex stmt_idx;
+    starling::vector::SqliteSourceVectorIndex source_idx;
+    EmbeddingWorker w(*adapter, emb, stmt_idx, {}, &source_idx);
+
+    const auto st1 = w.tick_one_batch(conn, "2026-05-30T10:00:00Z");
+    EXPECT_EQ(st1.source_failed, 3);
+    EXPECT_EQ(st1.source_embedded, 0);
+    EXPECT_EQ(emb.embed_calls, 0);
+    EXPECT_EQ(count(conn.raw(), "SELECT COUNT(*) FROM source_unit_vectors WHERE status='failed'"), 3);
+
+    emb.batch_mode = ScriptedAdapter::BatchMode::Succeed;
+    const auto st2 = w.tick_one_batch(conn, "2026-05-30T10:01:00Z");
+    EXPECT_EQ(st2.source_embedded, 3);
+    EXPECT_EQ(st2.source_failed, 0);
+    EXPECT_EQ(count(conn.raw(), "SELECT COUNT(*) FROM source_unit_vectors WHERE status='embedded'"), 3);
+}
+
+TEST(EmbeddingWorker, SourceUnitsPermanentBatchFailureIsolatesPoisonUnit) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    seed_source_turns(*adapter, {"good-0", "poison-1", "good-2"});
+
+    ScriptedAdapter emb;
+    emb.batch_mode = ScriptedAdapter::BatchMode::ThrowPermanent;
+    emb.poison = "poison-1";
+    SqliteBlobVectorIndex stmt_idx;
+    starling::vector::SqliteSourceVectorIndex source_idx;
+    EmbeddingWorker w(*adapter, emb, stmt_idx, {}, &source_idx);
+
+    const auto st = w.tick_one_batch(conn, "2026-05-30T10:00:00Z");
+    EXPECT_EQ(st.source_embedded, 2);
+    EXPECT_EQ(st.source_failed, 1);
+    EXPECT_EQ(count(conn.raw(),
+                    "SELECT COUNT(*) FROM source_unit_vectors WHERE clause_id='c1' AND status='failed'"),
+              1);
+    EXPECT_EQ(count(conn.raw(), "SELECT COUNT(*) FROM source_unit_vectors WHERE status='embedded'"), 2);
+}
+
+TEST(EmbeddingWorker, SourceUnitsWrongResultCountFallsBackToPerRow) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    seed_source_turns(*adapter, {"u0", "u1"});
+
+    ScriptedAdapter emb;
+    emb.batch_mode = ScriptedAdapter::BatchMode::WrongCount;
+    SqliteBlobVectorIndex stmt_idx;
+    starling::vector::SqliteSourceVectorIndex source_idx;
+    EmbeddingWorker w(*adapter, emb, stmt_idx, {}, &source_idx);
+
+    const auto st = w.tick_one_batch(conn, "2026-05-30T10:00:00Z");
+    EXPECT_EQ(st.source_embedded, 2);
+    EXPECT_EQ(st.source_failed, 0);
+    EXPECT_GE(emb.embed_calls, 2);
+}
+
+TEST(EmbeddingWorker, SourceUnitsMissingPayloadMarksFailedWithoutPollutingBatch) {
+    auto adapter = SqliteAdapter::open(":memory:");
+    Connection& conn = adapter->connection();
+    seed_source_turns(*adapter, {"valid-0", "valid-1"});
+    // Seed a dangling source_unit_vectors row whose clause_id does not exist in payload_inline.
+    conn.exec(
+        "INSERT INTO source_unit_vectors(tenant_id,engram_ref,clause_id,status) "
+        "SELECT tenant_id, engram_ref, 'c999', 'pending' FROM source_unit_meta LIMIT 1");
+
+    ScriptedAdapter emb;
+    SqliteBlobVectorIndex stmt_idx;
+    starling::vector::SqliteSourceVectorIndex source_idx;
+    EmbeddingWorker w(*adapter, emb, stmt_idx, {}, &source_idx);
+
+    const auto st = w.tick_one_batch(conn, "2026-05-30T10:00:00Z");
+    EXPECT_EQ(st.source_embedded, 2);
+    EXPECT_EQ(st.source_failed, 1);
+    EXPECT_EQ(emb.embed_batch_calls, 1);
+    EXPECT_EQ(emb.embed_calls, 0);
+    EXPECT_EQ(count(conn.raw(),
+                    "SELECT COUNT(*) FROM source_unit_vectors WHERE clause_id='c999' AND status='failed'"),
+              1);
+    EXPECT_EQ(count(conn.raw(), "SELECT COUNT(*) FROM source_unit_vectors WHERE status='embedded'"), 2);
 }

@@ -170,13 +170,26 @@ TEST(CommonGroundContainer, RebuildIncrementsVersion) {
 namespace {
 void seed_cg_pair(sqlite3* db, const std::string& id, const std::string& sid,
                   const std::string& parties_json) {
-    seed_stmt(db, sid);
+    const std::string stmt_sql =
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,"
+        "subject_kind,subject_id,predicate,object_kind,object_value,"
+        "canonical_object_hash,canonical_object_hash_version,modality,polarity,"
+        "confidence,observed_at,salience,affect_json,activation,last_accessed,"
+        "provenance,perceived_by_json,audience_authoritative,created_at,updated_at) VALUES('" +
+        sid + "','default','alice','first_person','cognizer','bob','knows','str','x','h-" +
+        sid + "','v1','believes','pos',0.9,'2026-05-27T09:00:00Z',0.5,'{}',0.0,"
+        "'2026-05-27T09:00:00Z','user_input','" + parties_json +
+        "',1,'2026-05-27T09:00:00Z','2026-05-27T09:00:00Z')";
+    char* err = nullptr;
+    ASSERT_EQ(sqlite3_exec(db, stmt_sql.c_str(), nullptr, nullptr, &err), SQLITE_OK)
+        << (err ? err : "");
     std::string s =
         "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,"
         "created_at,updated_at) VALUES('" +
         id + "','default','" + sid + "','grounded','" + parties_json + "'," +
         "'2026-06-12T09:00:00Z','2026-06-12T09:00:00Z')";
-    sqlite3_exec(db, s.c_str(), nullptr, nullptr, nullptr);
+    ASSERT_EQ(sqlite3_exec(db, s.c_str(), nullptr, nullptr, &err), SQLITE_OK)
+        << (err ? err : "");
 }
 }  // namespace
 

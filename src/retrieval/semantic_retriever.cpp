@@ -45,6 +45,14 @@ SemanticResult SemanticRetriever::vector_recall(persistence::Connection& conn,
     // include_volatile 只放宽巩固状态(volatile 是巩固状态,不是隐私状态);
     // 上面的 holder/perspective 与 review 守卫照旧,不受它影响。
     scope.include_volatile = params.include_volatile;
+    scope.exclude_tom_inferred = params.exclude_tom_inferred;
+    scope.exclude_statement_objects = params.exclude_statement_objects;
+    if (!params.as_of_iso8601.empty()) {
+        scope.as_of_iso8601 = params.as_of_iso8601;
+    }
+    if (!params.viewer_id.empty()) {
+        scope.viewer_id = params.viewer_id;
+    }
 
     // Step 3: top-k search (visibility/privacy predicate pushed into search).
     auto scored = index_.search_topk(conn, q, params.k, scope);
@@ -61,6 +69,7 @@ SemanticResult SemanticRetriever::vector_recall(persistence::Connection& conn,
             ? std::vector<std::string>{"volatile", "consolidated", "archived"}
             : std::vector<std::string>{};   // 空 = MetaStore 默认 {consolidated,archived}
     SemanticResult result;
+    result.raw_hits = static_cast<int>(scored.size());
     result.degraded = false;
     result.receipt.trace_id = params.trace_id;
     result.receipt.query_id = params.query_id;
@@ -69,6 +78,7 @@ SemanticResult SemanticRetriever::vector_recall(persistence::Connection& conn,
         f.tenant_id = params.tenant_id;
         f.id_in = {s.stmt_id};
         f.consolidation_states = states;
+        f.as_of_iso8601 = params.as_of_iso8601;
         const auto rows = meta.query_statements(f);
         if (rows.empty()) continue;
         ++result.receipt.candidate_counts.fetched;

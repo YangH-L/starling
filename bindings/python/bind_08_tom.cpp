@@ -304,12 +304,14 @@ void bind_08_tom(pybind11::module_& m) {
     m.def("what_does_X_think_Y_believes",
         [](starling::persistence::SqliteAdapter& adapter,
            const std::string& x, const std::string& y,
-           const std::string& tenant, const std::string& as_of, int max_unwrap) {
+           const std::string& tenant, const std::string& as_of, int max_unwrap,
+           bool include_volatile, bool use_holder_cutoff) {
             std::vector<starling::tom::mentalizing::NestedBelief> out;
             {   // recursive SQL — release the GIL around the query.
                 py::gil_scoped_release release;
                 out = starling::tom::mentalizing::what_does_X_think_Y_believes(
-                    adapter, x, y, tenant, as_of, max_unwrap);
+                    adapter, x, y, tenant, as_of, max_unwrap, include_volatile,
+                    use_holder_cutoff);
             }
             return out;
         },
@@ -317,6 +319,8 @@ void bind_08_tom(pybind11::module_& m) {
         py::arg("tenant"), py::arg("as_of"),
         py::arg("max_unwrap") =
             starling::tom::nesting_depth_writer::kDefaultMaxNestingDepth,
+        py::arg("include_volatile") = false,
+        py::arg("use_holder_cutoff") = false,
         "Second-order: nested beliefs X holds about Y. .inner is the immediate "
         "inner; .chain unwraps the full N-deep chain to the depth-0 leaf.");
 
@@ -350,10 +354,33 @@ void bind_08_tom(pybind11::module_& m) {
         py::arg("adapter"), py::arg("about"), py::arg("tenant"), py::arg("as_of"),
         "Open commitments whose object mentions `about`.");
 
+    m.def("who_committed_visible",
+        [](starling::persistence::SqliteAdapter& adapter,
+           starling::cognizer::KnowledgeFrontier& frontier,
+           const std::string& holder, const std::string& about,
+           const std::string& tenant, const std::string& as_of,
+           bool include_volatile, bool use_holder_cutoff) {
+            std::vector<starling::tom::mentalizing::CommitmentFact> out;
+            {
+                py::gil_scoped_release release;
+                out = starling::tom::mentalizing::who_committed_visible(
+                    adapter, frontier, holder, about, tenant, as_of,
+                    include_volatile, use_holder_cutoff);
+            }
+            return out;
+        },
+        py::arg("adapter"), py::arg("frontier"), py::arg("holder"),
+        py::arg("about"), py::arg("tenant"), py::arg("as_of"),
+        py::arg("include_volatile") = true,
+        py::arg("use_holder_cutoff") = false,
+        "Open commitments visible from holder's frontier perspective.");
+
     py::class_<starling::tom::second_order::Outcome>(m, "SecondOrderOutcome")
-        .def_readonly("persisted", &starling::tom::second_order::Outcome::persisted)
-        .def_readonly("stmt_id",   &starling::tom::second_order::Outcome::stmt_id)
-        .def_readonly("reason",    &starling::tom::second_order::Outcome::reason);
+        .def_readonly("persisted",       &starling::tom::second_order::Outcome::persisted)
+        .def_readonly("stmt_id",         &starling::tom::second_order::Outcome::stmt_id)
+        .def_readonly("reason",          &starling::tom::second_order::Outcome::reason)
+        .def_readonly("persisted_count", &starling::tom::second_order::Outcome::persisted_count)
+        .def_readonly("stmt_ids",        &starling::tom::second_order::Outcome::stmt_ids);
 
     m.def("persist_meta_belief",
         [](starling::persistence::SqliteAdapter& adapter,

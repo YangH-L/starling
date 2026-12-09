@@ -23,13 +23,16 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace starling::tom::second_order {
 
 struct Outcome {
     bool persisted = false;
-    std::string stmt_id;     // persisted=true 时为新行 id
+    std::string stmt_id;     // persisted=true 时为(首条)新行 id
     std::string reason;      // 未持久化的原因(skip_* / gated_*)
+    int persisted_count = 0; // 本次持久化的二阶信念数(多观察者时 >=1)
+    std::vector<std::string> stmt_ids;
 };
 
 // 自动路径:source_stmt_id 为刚写入的语句;内部自查 self、自做全部跳过判定。
@@ -37,7 +40,8 @@ struct Outcome {
 // frontier 记账)。
 Outcome maybe_persist_second_order(persistence::Connection& conn,
                                    std::string_view tenant_id,
-                                   std::string_view source_stmt_id);
+                                   std::string_view source_stmt_id,
+                                   bool audience_authoritative = true);
 
 // 显式路径:把 holder=partner 的 depth>=1 行 nested_stmt_id 再包一层为
 // self 的 depth=2 信念。估计器 gate:estimate(partner) < 2 → gated_order。

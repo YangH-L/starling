@@ -285,6 +285,29 @@ TEST(RegistryDb, StatsAndSnapshotsRoundTrip) {
     EXPECT_EQ(code_of([&] { reg.drop_snapshot("w", first.id); }), "snapshot_not_found");
 }
 
+// M5：worlds.source_units 缓存列往返；既有 registry.db 缺此列时打开即就地补列且幂等。
+TEST(RegistryDb, SourceUnitsColumnRoundTripsAndOldRegistryGainsIt) {
+    const TempDir tmp;
+    {
+        auto reg = open_db(tmp);
+        reg.create("w", "", {}, "{}", kNow);
+        reg.update_stats("w", 2, 10, "2026-11-03T01:00:00Z", "2026-11-03T02:00:00Z", 17);
+        EXPECT_EQ(reg.get("w").source_units, 17);
+        const auto listed = reg.list(WorldQuery{});
+        ASSERT_EQ(listed.worlds.size(), 2U);
+        EXPECT_EQ(listed.worlds.front().source_units, 17);
+    }
+    sql_exec(tmp.path() / "registry.db", "ALTER TABLE worlds DROP COLUMN source_units;");
+    for (int round = 0; round < 2; ++round) {
+        auto reg = open_db(tmp);
+        EXPECT_EQ(reg.get("w").source_units, -1);
+        EXPECT_EQ(reg.get("w").statements, 10);
+    }
+    auto reg = open_db(tmp);
+    reg.update_stats("w", 2, 10, "2026-11-03T01:00:00Z", "2026-11-03T03:00:00Z", 23);
+    EXPECT_EQ(reg.get("w").source_units, 23);
+}
+
 // 快照条目的 digest 列往返；第 3 期之前建的注册表（snapshots 没有 digest 列，schema_version 仍是 1）
 // 打开时就地加列，旧条目读出空串，重复打开不出错。
 TEST(RegistryDb, SnapshotDigestColumnRoundTripsAndOldRegistryGainsIt) {
@@ -685,4 +708,30 @@ TEST(WorldSettingsCompose, CreateWithAnExplicitEndpointNeverInheritsAProviderNam
         if (page.worlds.empty() || offset + 500 >= page.total) { break; }
     }
     EXPECT_EQ(seen, created + 1);                                         // 建成的世界加默认世界
+}
+
+TEST(RegistryDb, PreSentinelUpgradedRegistryInvalidatesFalseZeroSourceUnitsOnce) {
+    const TempDir tmp;
+    {
+        auto reg = open_db(tmp);
+        (void)reg.create_world("populated-closed", "", {}, "", kNow);
+    }
+    const fs::path reg_file = tmp.path() / "registry.db";
+    // Simulate a registry opened by pre-sentinel build: column source_units=0 while populated,
+    // and meta lacks 'source_units_sentinel_v1'. Also seed a genuinely refreshed world=0 and a second -1.
+    sql_exec(reg_file,
+             "UPDATE worlds SET source_units = 0 WHERE name = 'populated-closed';"
+             "DELETE FROM meta WHERE key = 'source_units_sentinel_v1';");
+
+    {
+        auto reg = open_db(tmp);
+        EXPECT_EQ(reg.get("populated-closed").source_units, -1);
+        EXPECT_EQ(reg.get("default").source_units, -1);
+        // Once sentinel is marked, updating back to a verified 0 persists across subsequent opens.
+        reg.update_stats("populated-closed", 1, 2, kNow, kNow, 0);
+    }
+    {
+        auto reg2 = open_db(tmp);
+        EXPECT_EQ(reg2.get("populated-closed").source_units, 0);
+    }
 }

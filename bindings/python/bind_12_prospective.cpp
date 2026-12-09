@@ -107,10 +107,12 @@ void bind_12_prospective(pybind11::module_& m) {
         .def("pending",
              [](starling::prospective::CommitmentEngine& self,
                 const std::string& tenant_id, const std::string& holder_id,
-                const std::string& interlocutor_id) {
-                 return self.pending(self.connection(), tenant_id, holder_id, interlocutor_id);
+                const std::string& interlocutor_id, const std::string& as_of) {
+                 return self.pending(self.connection(), tenant_id, holder_id,
+                                     interlocutor_id, as_of);
              },
-             py::arg("tenant_id"), py::arg("holder_id"), py::arg("interlocutor_id"));
+             py::arg("tenant_id"), py::arg("holder_id"), py::arg("interlocutor_id"),
+             py::arg("as_of") = "");
 
     // ── P2.c: prospective PolicyEngine (conn-free) ────────────────────────
 

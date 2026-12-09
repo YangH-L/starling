@@ -54,6 +54,14 @@ ContextPackLabel classify_with_provenance(const StatementRow& row,
 // 便捷版:provenance 视为 "user_input"。
 ContextPackLabel classify(const StatementRow& row, const PackContext& ctx);
 
+// Formats polarity-aware statement text (`NOT (...)` / `UNKNOWN (...)`) consistently.
+std::string format_polarity_scope(std::string_view proposition,
+                                    std::string_view polarity);
+std::string format_statement_proposition(std::string_view subject_id,
+                                         std::string_view predicate,
+                                         std::string_view object_value,
+                                         std::string_view polarity);
+
 // "[LABEL] subject predicate object (conf 0.93, holder Alice)"
 std::string render_line(const StatementRow& row, ContextPackLabel label);
 // 整包渲染;abstention_reason 非空时输出单行 "[ABSTAIN] 无可靠记忆(reason)"。

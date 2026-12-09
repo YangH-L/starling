@@ -54,57 +54,77 @@ ContextPackLabel classify(const StatementRow& row, const PackContext& ctx) {
     return classify_with_provenance(row, ctx, "user_input");
 }
 
+std::string format_polarity_scope(std::string_view proposition,
+                                    std::string_view polarity) {
+    if (polarity == "neg" || polarity == "NEG") {
+        return std::string("NOT (") + std::string(proposition) + ")";
+    }
+    if (polarity == "unknown" || polarity == "UNKNOWN") {
+        return std::string("UNKNOWN (") + std::string(proposition) + ")";
+    }
+    return std::string(proposition);
+}
+
+std::string format_statement_proposition(std::string_view subject_id,
+                                         std::string_view predicate,
+                                         std::string_view object_value,
+                                         std::string_view polarity) {
+    std::string prop;
+    prop.reserve(subject_id.size() + predicate.size() + object_value.size() + 2);
+    prop.append(subject_id);
+    prop.push_back(' ');
+    prop.append(predicate);
+    prop.push_back(' ');
+    prop.append(object_value);
+    return format_polarity_scope(prop, polarity);
+}
+
 std::string render_line(const StatementRow& row, ContextPackLabel label) {
-    std::ostringstream os;
-    os << "[" << to_string(label) << "] ";
-    const bool scoped_polarity = row.polarity == "neg" || row.polarity == "unknown";
-    if (row.polarity == "neg") { os << "NOT (";
-    } else if (row.polarity == "unknown") { os << "UNKNOWN (";
+    std::ostringstream out;
+    out << "[" << to_string(label) << "] "
+        << format_statement_proposition(row.subject_id, row.predicate, row.object_value, row.polarity);
+    out.setf(std::ios::fixed);
+    out.precision(2);
+    out << " (conf " << row.confidence;
+    if (!row.holder_id.empty()) { out << ", holder " << row.holder_id;
 }
-    os << row.subject_id << " " << row.predicate << " " << row.object_value;
-    if (scoped_polarity) { os << ")";
-}
-    os.setf(std::ios::fixed); os.precision(2);
-    os << " (conf " << row.confidence;
-    if (!row.holder_id.empty()) { os << ", holder " << row.holder_id;
-}
-    os << ")";
+    out << ")";
     if (!row.semantic_claim_json.empty()) {
         const auto claim = parse_claim_evidence(row);
         if (claim.is_object()) {
             // JSON serialization escapes control characters, keeping each claim
             // in one context line. No raw source text is fetched or rendered.
-            os << " {scope " << claim.value("assertion_scope", "UNKNOWN");
-            os << ", scope_markers " << claim.value("scope_markers", nlohmann::json::array()).dump();
-            os << ", actor " << claim.value("actor", nlohmann::json()).dump();
+            out << " {scope " << claim.value("assertion_scope", "UNKNOWN");
+            out << ", scope_markers " << claim.value("scope_markers", nlohmann::json::array()).dump();
+            out << ", actor " << claim.value("actor", nlohmann::json()).dump();
             if (claim.contains("topic") && claim["topic"].is_string()) {
-                os << ", topic " << claim["topic"].dump();
+                out << ", topic " << claim["topic"].dump();
 }
             if (claim.contains("source_turn") && claim["source_turn"].is_object()) {
-                os << ", source_turn " << claim["source_turn"].dump();
+                out << ", source_turn " << claim["source_turn"].dump();
 }
             if (claim.contains("attributed_to") && !claim["attributed_to"].is_null()) {
-                os << ", attributed_to " << claim["attributed_to"].dump();
+                out << ", attributed_to " << claim["attributed_to"].dump();
 }
             const bool fallback = !claim.contains("event_time") || claim["event_time"].is_null();
-            os << ", event_time " << (fallback ? "UNKNOWN" : claim["event_time"].dump());
-            os << ", source_time " << claim.value("source_time", nlohmann::json()).dump();
-            os << ", time_basis " << (fallback ? "source_time_fallback" : "event_time");
+            out << ", event_time " << (fallback ? "UNKNOWN" : claim["event_time"].dump());
+            out << ", source_time " << claim.value("source_time", nlohmann::json()).dump();
+            out << ", time_basis " << (fallback ? "source_time_fallback" : "event_time");
             if (claim.contains("predicate_catalog_version") &&
                 claim["predicate_catalog_version"].is_string()) {
-                os << ", predicate_catalog_version " << claim["predicate_catalog_version"].dump();
+                out << ", predicate_catalog_version " << claim["predicate_catalog_version"].dump();
 }
             if (claim.contains("semantic_family") && claim["semantic_family"].is_string()) {
-                os << ", semantic_family " << claim["semantic_family"].dump();
+                out << ", semantic_family " << claim["semantic_family"].dump();
 }
             if (claim.contains("time_text") && claim["time_text"].is_string() && !claim["time_text"].get_ref<const std::string&>().empty()) {
-                os << ", time_text " << claim["time_text"].dump();
+                out << ", time_text " << claim["time_text"].dump();
 }
-            os << ", clause " << claim.value("clause_id", nlohmann::json()).dump();
-            os << ", evidence " << claim.value("source_span", nlohmann::json()).dump() << "}";
+            out << ", clause " << claim.value("clause_id", nlohmann::json()).dump();
+            out << ", evidence " << claim.value("source_span", nlohmann::json()).dump() << "}";
         }
     }
-    return os.str();
+    return out.str();
 }
 
 std::string render_pack(const std::vector<PackEntry>& entries,

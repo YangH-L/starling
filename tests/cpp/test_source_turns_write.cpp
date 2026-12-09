@@ -164,4 +164,55 @@ TEST(SourceTurnsWrite, UnitMetaCarriesSceneTimeAndAudience) {
     sqlite3_finalize(stmt);
 }
 
+TEST(SourceTurnsWrite, DelimiterInHolderIdNeverMergesAudiences) {
+    auto db = adapter();
+    // Printable separator characters inside holder IDs (e.g., '|') must never collide
+    // or merge distinct audience tuples stored as structured vector keys.
+    const std::string h_ab = "a|b";
+    const std::string h_bc = "b|c";
+    const auto payload = Json::array({
+        turn(h_ab.c_str(), "first audience text", "s1", 0, {h_ab, "c"}),
+        turn("a", "second audience text", "s1", 1, {"a", h_bc}),
+    });
+    const auto out = Json::parse(retain_source_turns(
+        *db, tenant, {h_ab, "c", "a", h_bc}, payload.dump(), at));
+    EXPECT_EQ(out["documents"], 2);
+    ASSERT_EQ(out["engram_refs"].size(), 2u);
+    EXPECT_NE(out["engram_refs"][0], out["engram_refs"][1]);
+
+    cognizer::KnowledgeFrontier frontier(*db);
+    // std::map orders {"s1", {"a", "b|c"}} (engram_refs[0]) before {"s1", {"a|b", "c"}} (engram_refs[1]).
+    const auto vis_a = frontier.visible_engrams_at(tenant, "a", at);
+    EXPECT_EQ(vis_a.size(), 1u);
+    EXPECT_TRUE(vis_a.contains(out["engram_refs"][0].get<std::string>()));
+    EXPECT_FALSE(vis_a.contains(out["engram_refs"][1].get<std::string>()));
+
+    const auto vis_c = frontier.visible_engrams_at(tenant, "c", at);
+    EXPECT_EQ(vis_c.size(), 1u);
+    EXPECT_TRUE(vis_c.contains(out["engram_refs"][1].get<std::string>()));
+    EXPECT_FALSE(vis_c.contains(out["engram_refs"][0].get<std::string>()));
+
+    // Disallowed control-byte delimiters (e.g. '\x1f', '\x01') must be rejected in
+    // speaker, audience, and session_id on both v3 and v4 (allow_observer_only=true).
+    const std::string ctrl_holder = std::string("a") + '\x1f' + "b";
+    const auto ctrl_payload = Json::array({
+        turn(ctrl_holder.c_str(), "bad control byte", "s1", 0, {ctrl_holder, "c"}),
+    });
+    EXPECT_THROW((void)retain_source_turns(
+        *db, tenant, {ctrl_holder, "c"}, ctrl_payload.dump(), at),
+        std::runtime_error);
+    const auto v4_ctrl_speaker = Json::array({
+        turn(std::string("a\x01" "b").c_str(), "bad v4 speaker control byte", "s1", 0, {"alice", "bob"}),
+    });
+    EXPECT_THROW((void)retain_source_turns(
+        *db, tenant, {"alice", "bob"}, v4_ctrl_speaker.dump(), at, "", /*allow_observer_only=*/true),
+        std::runtime_error);
+    const auto v4_ctrl_session = Json::array({
+        turn("", "bad v4 session control byte", "sess\x01id", 0, {"alice", "bob"}),
+    });
+    EXPECT_THROW((void)retain_source_turns(
+        *db, tenant, {"alice", "bob"}, v4_ctrl_session.dump(), at, "", /*allow_observer_only=*/true),
+        std::runtime_error);
+}
+
 }  // namespace starling::retrieval

@@ -134,7 +134,36 @@ def test_signatures_match_the_spec():
                                          ("strict", KW, True), ("include_volatile", KW, True)]
     assert _sig(RemoteMemory.remember_event) == [("key", POS, None), ("text", POS, None),
                                                  ("interlocutor", KW, None),
-                                                 ("epoch", KW, "2026-01-01T00:00:00Z")]
+                                                 ("epoch", KW, "2026-01-01T00:00:00Z"),
+                                                 ("audience", KW, None)]
+    assert _sig(RemoteMemory.retain_source_turns) == [
+        ("key", POS, None), ("turns", POS, None), ("allowed_holders", POS, None),
+        ("created_at", KW, None), ("epoch", KW, "2026-01-01T00:00:00Z"),
+        ("allow_observer_only", KW, False), ("advance_holder_cutoff", KW, False),
+        ("legacy_v1_replay_only", KW, False),
+    ]
+    assert _sig(RemoteMemory.resolve_source_units) == [
+        ("content_ids", POS, None), ("as_of", KW, None), ("use_holder_cutoff", KW, False),
+    ]
+    assert _sig(RemoteMemory.plan_query) == [
+        ("query", POS, None), ("intent", KW, "FACT_LOOKUP"), ("perspective", KW, None),
+        ("target", KW, None), ("subject", KW, None), ("predicate", KW, None),
+        ("k", KW, 10), ("as_of", KW, None), ("include_volatile", KW, True), ("strict", KW, True),
+        ("use_holder_cutoff", KW, False),
+    ]
+    assert _sig(RemoteMemory.working_set) == [
+        ("interlocutor", POS, None), ("goal", KW, None), ("token_budget", KW, 2000),
+        ("recall_k", KW, 5), ("as_of", KW, None), ("include_volatile", KW, True),
+        ("use_holder_cutoff", KW, False),
+    ]
+    assert _sig(RemoteMemory.nested_beliefs) == [
+        ("about", POS, None), ("as_of", KW, None), ("max_unwrap", KW, 4),
+        ("include_volatile", KW, True), ("use_holder_cutoff", KW, False),
+    ]
+    assert _sig(RemoteMemory.commitments) == [
+        ("about", POS, ""), ("as_of", KW, None), ("include_volatile", KW, True),
+        ("use_holder_cutoff", KW, False),
+    ]
     assert _sig(RemoteMemory.abandon_event) == [("key", POS, None)]
     assert _sig(RemoteMemory.content_ids) == [("statement_ids", POS, None)]   # 与 Memory.content_ids 同名（A9）
     for name in ("digest", "pending_events", "next_seq"):
@@ -214,6 +243,9 @@ def test_open_and_call_shapes(svc):
 def test_admin_shapes(svc):
     service, client = svc
     service.call_results["/admin/restore"] = {"digest": "r" * 64}
+    service.call_results["/admin/list_snapshots"] = {
+        "snapshots": [{"snapshot_id": "snap", "digest": "r" * 64, "note": "n"}]
+    }
     service.call_results["/admin/digest"] = {"digest": "d" * 64}
     service.call_results["/admin/pending_events"] = {"events": []}
     service.call_results["/admin/list_worlds"] = {"worlds": [], "total": 0, "page": 2, "page_size": 5}
@@ -223,6 +255,8 @@ def test_admin_shapes(svc):
     client.fork("w1", "r1", reclaimable=True)
     assert service.bodies("/admin/fork")[-1]["reclaimable"] is True
     client.snapshot("w1", note="n")
+    assert client.list_snapshots("w1") == [{"snapshot_id": "snap", "digest": "r" * 64, "note": "n"}]
+    assert service.bodies("/admin/list_snapshots")[-1] == {"world": "w1"}
     assert client.restore("w1", "snap") == "r" * 64
     assert client.digest("w1") == "d" * 64 and client.pending_events("w1") == []
     assert client.list_worlds(labels={"kind": "x"}, page=2, page_size=5, with_digest=True)["page"] == 2
@@ -504,3 +538,95 @@ def test_content_ids_takes_statement_ids_like_memory(svc):
     service.call_results["content_ids"] = {"s1": "c" * 64}
     assert mem.content_ids(statement_ids=["s1"]) == {"s1": "c" * 64}
     assert service.bodies("/call")[-1]["args"] == {"ids": ["s1"]}
+
+
+def test_working_set_forwards_nanosecond_as_of_cutoff(svc):
+    """P2 #3 + coordination: RemoteMemory.working_set forwards high-precision as_of over /call."""
+    service, client = svc
+    mem = client.open("w1", holder="bob")
+    service.call_results["working_set"] = {"render": "## About you", "blocks": [], "truncated": []}
+    res = mem.working_set("alice", goal="status", as_of="2026-06-01T02:00:00.123456789Z")
+    assert res.render == "## About you"
+    sent = service.bodies("/call")[-1]["args"]
+    assert sent["interlocutor"] == "alice"
+    assert sent["as_of"] == "2026-06-01T02:00:00.123456789Z"
+
+
+def test_0042_holder_cutoff_and_resolved_audience_wire_args(svc):
+    """Contract 0042: RemoteMemory forwards advance_holder_cutoff/use_holder_cutoff and parses resolved_audience."""
+    service, client = svc
+    mem = client.open("w1", holder="bob")
+
+    service.call_results["retain_source_turns"] = {
+        "outcome": "accepted",
+        "engram_refs": ["e1"],
+        "unit_content_ids": ["a" * 64],
+        "resolved_audience": ["alice", "bob"],
+        "documents": 1,
+        "turns": 1,
+        "audience_rows": 2,
+        "seq": 1,
+        "created_at": "2026-06-20T00:00:00Z",
+    }
+    ret = mem.retain_source_turns(
+        "k1",
+        [{"speaker": "alice", "text": "hi", "session_id": "s1", "turn_index": 0, "audience": ["group:crew"]}],
+        ["alice", "bob"],
+        advance_holder_cutoff=True,
+    )
+    assert ret.resolved_audience == ("alice", "bob")
+    assert service.bodies("/call")[-1]["args"]["advance_holder_cutoff"] is True
+    assert "legacy_v1_replay_only" not in service.bodies("/call")[-1]["args"]
+
+    mem.retain_source_turns(
+        "k1",
+        [{"speaker": "alice", "text": "hi", "session_id": "s1", "turn_index": 0, "audience": ["group:crew"]}],
+        ["alice", "bob"],
+        legacy_v1_replay_only=True,
+    )
+    assert service.bodies("/call")[-1]["args"]["legacy_v1_replay_only"] is True
+    assert "advance_holder_cutoff" not in service.bodies("/call")[-1]["args"]
+
+    service.call_results["resolve_source_units"] = {"units": {}}
+    assert mem.resolve_source_units(["a" * 64], use_holder_cutoff=True) == {}
+    assert service.bodies("/call")[-1]["args"]["use_holder_cutoff"] is True
+
+    service.call_results["resolve_source_units"] = {"units": None}
+    assert mem.resolve_source_units(["a" * 64]) == {}
+
+    service.call_results["plan_query"] = {"entries": [], "source_entries": [], "receipt": {}, "context_pack": "", "abstained": True}
+    mem.plan_query("q", use_holder_cutoff=True)
+    assert service.bodies("/call")[-1]["args"]["use_holder_cutoff"] is True
+
+    service.call_results["working_set"] = {"render": "", "blocks": [], "truncated": []}
+    mem.working_set("alice", use_holder_cutoff=True)
+    assert service.bodies("/call")[-1]["args"]["use_holder_cutoff"] is True
+
+    service.call_results["nested_beliefs"] = []
+    mem.nested_beliefs("alice", use_holder_cutoff=True)
+    assert service.bodies("/call")[-1]["args"]["use_holder_cutoff"] is True
+
+    service.call_results["commitments"] = []
+    mem.commitments(use_holder_cutoff=True)
+    assert service.bodies("/call")[-1]["args"]["use_holder_cutoff"] is True
+
+    # P3 #1: SharedSourceResult preserves 8-arg positional construction alongside 9-arg.
+    from starling_client.types import SharedSourceResult
+    legacy_res = SharedSourceResult("accepted", ("e1",), ("c1",), 1, 1, 2, 1, "2026-06-20T00:00:00Z")
+    assert legacy_res.resolved_audience == ()
+    full_res = SharedSourceResult("accepted", ("e1",), ("c1",), 1, 1, 2, 1, "2026-06-20T00:00:00Z", ("alice",))
+    assert full_res.resolved_audience == ("alice",)
+
+    # P3 #3: Non-bool cutoff flags ("false") raise TypeError client-side.
+    for fn in (
+        lambda: mem.retain_source_turns("k1", [], ["bob"], advance_holder_cutoff="false"),
+        lambda: mem.retain_source_turns("k1", [], ["bob"], legacy_v1_replay_only="false"),
+        lambda: mem.resolve_source_units(["a" * 64], use_holder_cutoff="false"),
+        lambda: mem.plan_query("q", use_holder_cutoff="false"),
+        lambda: mem.working_set("alice", use_holder_cutoff="false"),
+        lambda: mem.nested_beliefs("alice", use_holder_cutoff="false"),
+        lambda: mem.commitments(use_holder_cutoff="false"),
+    ):
+        with pytest.raises(TypeError):
+            fn()
+    mem.close()

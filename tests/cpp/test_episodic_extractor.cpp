@@ -5,7 +5,9 @@
 // (seq 1/2/3,location basket/NULL/box,participants ["Sally"]/["Sally"]/["Anne"])。
 #include "starling/extractor/episodic_extractor.hpp"
 #include "starling/extractor/fake_llm_adapter.hpp"
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/store/episodic_event_store.hpp"
+#include "starling/tom/belief_tracker.hpp"
 
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
@@ -265,6 +267,63 @@ TEST(EpisodicExtractor, ParticipantsNotRegisteredThisRound) {
     // actor Alice 注册;participant Bob 本轮不注册(D3:归缺陷 B)。
     EXPECT_EQ(row_count(conn, "cognizers", "canonical_name='Alice'"), 1);
     EXPECT_EQ(row_count(conn, "cognizers", "canonical_name='Bob'"), 0);
+}
+
+TEST(EpisodicExtractor, SourceBoundExtractionInheritsRecordedAudience) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    seed_engram(conn);
+
+    ASSERT_EQ(sqlite3_exec(conn.raw(),
+        "INSERT INTO source_unit_meta("
+        "tenant_id,engram_ref,clause_id,speaker,session_id,audience_json,turn_index,"
+        "observed_at,provenance,content_id) VALUES("
+        "'default','engram-1','c0','alice','s1','[\"alice\",\"bob\"]',0,"
+        "'2026-06-16T10:00:00Z','source_time','')",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+
+    FakeLLMAdapter llm;
+    constexpr const char* kJson = R"JSON([
+      {"actor":"alice","actor_kind":"cognizer","action":"placed","theme":"ledger","location":"vault","participants":["alice"],"time":null}
+    ])JSON";
+    llm.set_default_response(LLMResponse{.raw_xml = kJson, .ok = true});
+
+    EpisodicExtractor ex(conn, llm, *a, /*prompt=*/"{passage}");
+    const auto result = ex.extract(
+        "alice placed ledger in vault", "engram-1",
+        "default", "alice", "2026-06-16T10:00:00Z");
+    ASSERT_EQ(result.event_statement_ids.size(), 1u);
+
+    sqlite3_stmt* st_raw = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(
+        conn.raw(),
+        "SELECT perceived_by_json FROM statements WHERE id=?1",
+        -1, &st_raw, nullptr));
+    sqlite3_bind_text(st_raw, 1, result.event_statement_ids[0].c_str(), -1, SQLITE_TRANSIENT);
+    ASSERT_EQ(sqlite3_step(st_raw), SQLITE_ROW);
+    const std::string perceived = reinterpret_cast<const char*>(sqlite3_column_text(st_raw, 0));
+    sqlite3_finalize(st_raw);
+    EXPECT_EQ(perceived, R"(["alice","bob"])");
+
+    sqlite3_stmt* ev_raw = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(
+        conn.raw(),
+        "SELECT payload_json FROM bus_events WHERE primary_id=?1 AND event_type='statement.written'",
+        -1, &ev_raw, nullptr));
+    sqlite3_bind_text(ev_raw, 1, result.event_statement_ids[0].c_str(), -1, SQLITE_TRANSIENT);
+    ASSERT_EQ(sqlite3_step(ev_raw), SQLITE_ROW);
+    const std::string payload = reinterpret_cast<const char*>(sqlite3_column_text(ev_raw, 0));
+    sqlite3_finalize(ev_raw);
+    EXPECT_NE(payload.find("\"audience_authoritative\":true"), std::string::npos) << payload;
+
+    // Downstream BeliefTracker projects statement.written audience into frontier / presence_log.
+    const auto tick = tom::belief_tracker::tick_one_batch(*a);
+    EXPECT_GE(tick.events_processed, 1);
+    EXPECT_EQ(row_count(conn, "cognizer_presence_log",
+        "engram_id='engram-1' AND cognizer_id='bob'"), 1);
+    cognizer::KnowledgeFrontier frontier(*a);
+    EXPECT_TRUE(frontier.visible_engrams_at("default", "bob", "2026-06-16T10:05:00Z")
+                    .contains("engram-1"));
 }
 
 }  // namespace starling::extractor

@@ -376,4 +376,20 @@ TEST(ToMDepthEstimatorCache, TenantIsolation) {
     EXPECT_EQ(depth, 0);
 }
 
+TEST(ToMDepthEstimatorCache, IgnoresFutureCachedEntryWhenQueryingEarlierAsOf) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+
+    insert_raw_statement(conn, "f1", "tenant-1", "partner-1", "s1", "p", "consolidated", 1, "2026-05-26T10:00:00Z");
+    insert_raw_statement(conn, "f2", "tenant-1", "partner-1", "s2", "p", "consolidated", 1, "2026-05-26T10:01:00Z");
+    insert_raw_statement(conn, "f3", "tenant-1", "partner-1", "s3", "p", "consolidated", 1, "2026-05-26T11:30:00Z");
+
+    // Populate cache at T2 = 12:00:00Z -> depth=2.
+    ASSERT_EQ(estimate(conn, "partner-1", "tenant-1", "2026-05-26T12:00:00Z"), 2);
+
+    // Querying earlier T1 = 11:00:00Z must NOT reuse the 12:00:00Z cache entry!
+    // At 11:00:00Z only f1 and f2 are visible -> depth must be 1, not cached 2.
+    EXPECT_EQ(estimate(conn, "partner-1", "tenant-1", "2026-05-26T11:00:00Z"), 1);
+}
+
 }  // namespace starling::tom::depth_estimator

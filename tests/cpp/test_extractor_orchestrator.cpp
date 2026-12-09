@@ -371,12 +371,31 @@ TEST(ExtractorOrchestrator, NarratedDesireReattributedToSubjectWhenFlagOn) {
     Extractor ex(conn, llm, *a, /*prompt_template=*/"", pol);
     llm.set_default_response(LLMResponse{.raw_xml = kNarratedDesireJson, .ok = true});
 
-    auto r = ex.run("engram-1", {1,2,3}, "narrator", "default", {});
+    auto r = ex.run("engram-1", {1,2,3}, "narrator", "default", {}, "", {"narrator", "Xiao Hong"});
     ASSERT_EQ(r.status, ExtractionRunResult::Status::SUCCESS);
     EXPECT_EQ(row_count(conn, "statements"), 1);
     // Re-attributed to the subject (cognizer-resolved desirer), not llm_holder.
     EXPECT_EQ(single_holder_id(conn), "Xiao Hong");
     EXPECT_EQ(row_count(conn, "statements", "holder_id='narrator'"), 0);
+}
+
+TEST(ExtractorOrchestrator, SoloNarratedDesireNotReattributedWithoutWitness) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    seed_engram(conn, "engram-solo");
+
+    FakeLLMAdapter llm;
+    ValidationPolicy pol;
+    pol.attribute_first_order_mental_to_holder = true;
+    Extractor ex(conn, llm, *a, /*prompt_template=*/"", pol);
+    llm.set_default_response(LLMResponse{.raw_xml = kNarratedDesireJson, .ok = true});
+
+    auto r = ex.run("engram-solo", {1,2,3}, "narrator", "default", {});
+    ASSERT_EQ(r.status, ExtractionRunResult::Status::SUCCESS);
+    EXPECT_EQ(row_count(conn, "statements"), 1);
+    // Without affirmative witness/audience for Xiao Hong, ownership and witness stay with narrator.
+    EXPECT_EQ(single_holder_id(conn), "narrator");
+    EXPECT_EQ(row_count(conn, "statements", "holder_id='Xiao Hong'"), 0);
 }
 
 // Flag ON but the LLM marked the statement second-order (nesting_depth=2):

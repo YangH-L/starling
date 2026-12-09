@@ -205,18 +205,18 @@ def _seed(db_path: str, case: Case) -> None:
             "subject_kind,subject_id,predicate,object_kind,object_value,"
             "canonical_object_hash,canonical_object_hash_version,modality,"
             "polarity,confidence,observed_at,salience,affect_json,activation,"
-            "last_accessed,provenance,evidence_json,consolidation_state,"
+            "last_accessed,provenance,evidence_json,perceived_by_json,consolidation_state,"
             "review_status,nesting_depth,created_at,updated_at) VALUES("
             "'PEER1','default','peer','FIRST_PERSON','entity','item',?,'str',?,"
             "'h-peer1','v1','BELIEVES','POS',0.8,?,0.6,'{}',0.0,?,'user_input',"
-            "'[{\"engram_id\":\"eng-peer1\"}]','consolidated','approved',0,?,?)",
+            "'[{\"engram_id\":\"eng-peer1\"}]','[\"observer\",\"peer\"]','consolidated','approved',0,?,?)",
             (case.predicate, case.l1, _NOW, _NOW, _NOW, _NOW))
         c.execute(
             "INSERT INTO bus_events(event_id,tenant_id,event_type,primary_id,"
             "aggregate_id,outbox_sequence,idempotency_key,payload_json,"
             "created_at) VALUES('ev-peer1','default','statement.written',"
             "'PEER1','PEER1',900001,'ik-peer1',"
-            "'{\"stmt_id\":\"PEER1\",\"engram_ref_id\":\"eng-peer1\"}',?)",
+            "'{\"stmt_id\":\"PEER1\",\"engram_ref_id\":\"eng-peer1\",\"audience_authoritative\":true}',?)",
             (_NOW,))
         # observer's updated knowledge: subject=item -> L2 (the move/swap).
         # Different holder, so it must NOT leak into peer's modeled belief.

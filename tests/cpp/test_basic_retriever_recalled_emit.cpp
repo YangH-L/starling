@@ -5,6 +5,7 @@
 #include "starling/persistence/sqlite_handles.hpp"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
 #include <memory>
@@ -166,6 +167,31 @@ TEST_F(BasicRetrieverRecalledEmitTest, DistinctQueryIdsAreDistinctEvents) {
     ASSERT_EQ(r2.rows.size(), 1u);
 
     EXPECT_EQ(count_recalled_events(*adapter_), 2);
+}
+
+TEST_F(BasicRetrieverRecalledEmitTest, QuotedHolderNameProducesValidOutboxJsonPayload) {
+    const std::string quoted_holder = R"(a"b\c)";
+    insert_stmt(*adapter_, "s-quote", "t1", quoted_holder, "bob", "responsible_for",
+                "auth", "consolidated", "approved", "", "");
+    auto p = std_params("q-quote");
+    p.holder_id = quoted_holder;
+    BasicRetriever r(*adapter_);
+    const auto result = r.run(p);
+    ASSERT_EQ(result.rows.size(), 1u);
+
+    sqlite3_stmt* raw = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(
+        adapter_->connection().raw(),
+        "SELECT payload_json FROM bus_events WHERE event_type='statement.recalled' LIMIT 1",
+        -1, &raw, nullptr), SQLITE_OK);
+    persistence::StmtHandle h{raw};
+    ASSERT_EQ(sqlite3_step(raw), SQLITE_ROW);
+    const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(raw, 0));
+    ASSERT_NE(txt, nullptr);
+    const auto parsed = nlohmann::json::parse(txt);
+    EXPECT_EQ(parsed.at("querier").get<std::string>(), quoted_holder);
+    EXPECT_EQ(parsed.at("perspective").get<std::string>(), quoted_holder);
+    EXPECT_EQ(parsed.at("statement_id").get<std::string>(), "s-quote");
 }
 
 }  // namespace

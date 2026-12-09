@@ -16,11 +16,13 @@
 #include <system_error>
 #include <vector>
 
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/extractor/statement_validator.hpp"
 #include "starling/memory/memory_digest.hpp"
 #include "starling/memory/memory_events.hpp"
 #include "starling/memory/memory_ops.hpp"
 #include "starling/persistence/connection.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/store/episodic_event_store.hpp"
 
 namespace starling::bindings {
@@ -367,6 +369,9 @@ void bind_13_memory_ops(pybind11::module_& m) {
                   p.created_at_iso8601 = input["created_at_iso8601"].cast<std::string>();
                   const std::string raw = input["payload"].cast<py::bytes>();
                   p.payload.assign(raw.begin(), raw.end());
+                  if (input.contains("audience") && !input["audience"].is_none()) {
+                      p.audience = input["audience"].cast<std::vector<std::string>>();
+                  }
                   params.push_back(std::move(p));
               }
               const starling::memoryops::RememberPrompts prompts{
@@ -405,7 +410,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& tenant_id, const std::string& holder_id,
              const std::string& interlocutor, const std::string& adapter_name,
              const std::string& source_prefix, const std::string& created_at_iso8601,
-             const py::bytes& payload) {
+             const py::bytes& payload,
+             const std::optional<std::vector<std::string>>& audience) {
               starling::memoryops::RememberParams params;
               params.tenant_id          = tenant_id;
               params.holder_id          = holder_id;
@@ -413,6 +419,9 @@ void bind_13_memory_ops(pybind11::module_& m) {
               params.adapter_name       = adapter_name;
               params.source_prefix      = source_prefix;
               params.created_at_iso8601 = created_at_iso8601;
+              if (audience) {
+                  params.audience = *audience;
+              }
               {   // bytes → vector 须持 GIL
                   const std::string raw = payload;
                   params.payload.assign(raw.begin(), raw.end());
@@ -426,7 +435,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
           },
           py::arg("adapter"), py::arg("tenant_id"), py::arg("holder_id"),
           py::arg("interlocutor"), py::arg("adapter_name"), py::arg("source_prefix"),
-          py::arg("created_at_iso8601"), py::arg("payload"));
+          py::arg("created_at_iso8601"), py::arg("payload"),
+          py::arg("audience") = py::none());
 
     m.def("memory_extract_llm",
           [](starling::persistence::SqliteAdapter& adapter,
@@ -528,11 +538,15 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& interlocutor,
              const starling::memoryops::RememberPrepared& prepared,
              const starling::memoryops::RememberLlmBundle& extracted,
-             const starling::extractor::ValidationPolicy& policy) {
+             const starling::extractor::ValidationPolicy& policy,
+             const std::optional<std::vector<std::string>>& audience) {
               starling::memoryops::RememberParams params;
               params.tenant_id = tenant_id;
               params.holder_id = holder_id;
               params.interlocutor = interlocutor;
+              if (audience) {
+                  params.audience = *audience;
+              }
               starling::memoryops::RememberOutcome result;
               {
                   py::gil_scoped_release release;
@@ -554,7 +568,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
           py::arg("adapter"), py::arg("llm"), py::arg("tenant_id"),
           py::arg("holder_id"), py::arg("interlocutor"), py::arg("prepared"),
           py::arg("extracted"),
-          py::arg("policy") = starling::extractor::ValidationPolicy{});
+          py::arg("policy") = starling::extractor::ValidationPolicy{},
+          py::arg("audience") = py::none());
 
     m.def("memory_remember_all",
           [](starling::persistence::SqliteAdapter& adapter,
@@ -566,7 +581,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& interlocutor, const std::string& adapter_name,
              const std::string& source_prefix, const std::string& created_at_iso8601,
              const py::bytes& payload,
-             const starling::extractor::ValidationPolicy& policy) {
+             const starling::extractor::ValidationPolicy& policy,
+             const std::optional<std::vector<std::string>>& audience) {
               starling::memoryops::RememberParams params;
               params.tenant_id = tenant_id;
               params.holder_id = holder_id;
@@ -574,6 +590,9 @@ void bind_13_memory_ops(pybind11::module_& m) {
               params.adapter_name = adapter_name;
               params.source_prefix = source_prefix;
               params.created_at_iso8601 = created_at_iso8601;
+              if (audience) {
+                  params.audience = *audience;
+              }
               {
                   const std::string raw = payload;
                   params.payload.assign(raw.begin(), raw.end());
@@ -603,7 +622,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
           py::arg("tenant_id"), py::arg("holder_id"), py::arg("interlocutor"),
           py::arg("adapter_name"), py::arg("source_prefix"),
           py::arg("created_at_iso8601"), py::arg("payload"),
-          py::arg("policy") = starling::extractor::ValidationPolicy{});
+          py::arg("policy") = starling::extractor::ValidationPolicy{},
+          py::arg("audience") = py::none());
 
     m.def("memory_tick_all",
           [](starling::persistence::SqliteAdapter& adapter,
@@ -649,6 +669,10 @@ void bind_13_memory_ops(pybind11::module_& m) {
               return std::map<std::string, int>{
                   {"embedded", out.embedded},
                   {"failed", out.failed},
+                  {"source_embedded", out.source_embedded},
+                  {"source_failed", out.source_failed},
+                  {"exhausted", out.exhausted},
+                  {"source_exhausted", out.source_exhausted},
               };
           },
           py::arg("adapter"), py::arg("worker"), py::arg("now_iso"),
@@ -699,9 +723,9 @@ void bind_13_memory_ops(pybind11::module_& m) {
           },
           py::arg("adapter"), py::arg("tenant"), py::arg("stmt_id"), py::arg("now_iso"));
 
-    // sub-project A phase 6 Task 6.1:暴露 EpisodicEventStore::latest_event_location。
-    // 主题 theme 的最高 seq 事件的 location(地面真值「当前所在」),无事件返回 ""。
-    // 纯本地 SQLite 读(无网络),薄绑定转发到核心层单属主 store。
+    // Trusted tenant-wide location lookup: UTC occurrence (observation fallback),
+    // then local order within a source. Empty on no location or an unresolved tie.
+    // This is a local SQLite read, not a viewer-aware ground-truth query.
     m.def("latest_event_location",
           [](starling::persistence::Connection& conn, const std::string& tenant,
              const std::string& theme) {
@@ -759,13 +783,17 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& interlocutor, const std::string& adapter_name,
              const std::string& source_prefix, const std::string& key,
              const std::string& text, const std::string& epoch_iso,
-             const starling::extractor::ValidationPolicy& policy) {
+             const starling::extractor::ValidationPolicy& policy,
+             const std::optional<std::vector<std::string>>& audience) {
               starling::memoryops::RememberParams base;
               base.tenant_id     = tenant_id;
               base.holder_id     = holder_id;
               base.interlocutor  = interlocutor;
               base.adapter_name  = adapter_name;
               base.source_prefix = source_prefix;
+              if (audience) {
+                  base.audience = *audience;
+              }
               // payload 与 created_at_iso8601 由 remember_event 从 key+text 与
               // epoch+seq 推出,这里不填。
               const starling::memoryops::RememberPrompts prompts{
@@ -796,7 +824,8 @@ void bind_13_memory_ops(pybind11::module_& m) {
           py::arg("tenant_id"), py::arg("holder_id"), py::arg("interlocutor"),
           py::arg("adapter_name"), py::arg("source_prefix"), py::arg("key"),
           py::arg("text"), py::arg("epoch_iso"),
-          py::arg("policy") = starling::extractor::ValidationPolicy{});
+          py::arg("policy") = starling::extractor::ValidationPolicy{},
+          py::arg("audience") = py::none());
 
     // remember_event 的三段(修复轮 1,F1):服务端只在 begin 与 finish 持引擎锁,extract(纯 LLM)在锁外。
     // RememberEventBegun 是不透明句柄,只在三段之间传递;done 不为 None 时(committed 重入)后两段不用调。
@@ -814,19 +843,23 @@ void bind_13_memory_ops(pybind11::module_& m) {
              const std::string& tenant_id, const std::string& holder_id,
              const std::string& interlocutor, const std::string& adapter_name,
              const std::string& source_prefix, const std::string& key,
-             const std::string& text, const std::string& epoch_iso) {
+             const std::string& text, const std::string& epoch_iso,
+             const std::optional<std::vector<std::string>>& audience) {
               starling::memoryops::RememberParams base;
               base.tenant_id     = tenant_id;
               base.holder_id     = holder_id;
               base.interlocutor  = interlocutor;
               base.adapter_name  = adapter_name;
               base.source_prefix = source_prefix;
+              if (audience) {
+                  base.audience = *audience;
+              }
               const py::gil_scoped_release release;
               return starling::memoryops::remember_event_begin(adapter, base, key, text, epoch_iso);
           },
           py::arg("adapter"), py::arg("tenant_id"), py::arg("holder_id"), py::arg("interlocutor"),
           py::arg("adapter_name"), py::arg("source_prefix"), py::arg("key"), py::arg("text"),
-          py::arg("epoch_iso"));
+          py::arg("epoch_iso"), py::arg("audience") = py::none());
 
     m.def("memory_remember_event_extract",
           // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
@@ -891,6 +924,77 @@ void bind_13_memory_ops(pybind11::module_& m) {
           },
           py::arg("adapter"), py::arg("tenant"), py::arg("holder"), py::arg("key"));
 
+    m.def("memory_retain_shared_source_event",
+          // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+          [](starling::persistence::SqliteAdapter& adapter,
+             const std::string& tenant_id, const std::string& key,
+             const std::vector<std::string>& allowed_holders,
+             const std::string& turns_json, const std::string& created_at,
+             const std::string& epoch_iso, bool allow_observer_only,
+             const std::string& required_holder, bool advance_holder_cutoff,
+             bool legacy_v1_replay_only) {
+              starling::memoryops::SharedSourceEventOutcome outcome_res;
+              {
+                  py::gil_scoped_release release;
+                  outcome_res = starling::memoryops::retain_shared_source_event(
+                      adapter, tenant_id, key, allowed_holders, turns_json,
+                      created_at, epoch_iso, allow_observer_only, required_holder,
+                      advance_holder_cutoff, legacy_v1_replay_only);
+              }
+              return py::dict("outcome"_a = outcome_res.outcome,
+                              "engram_refs"_a = outcome_res.engram_refs,
+                              "unit_content_ids"_a = outcome_res.unit_content_ids,
+                              "resolved_audience"_a = outcome_res.resolved_audience,
+                              "documents"_a = outcome_res.documents,
+                              "turns"_a = outcome_res.turns,
+                              "audience_rows"_a = outcome_res.audience_rows,
+                              "seq"_a = outcome_res.seq,
+                              "created_at"_a = outcome_res.created_at);
+          },
+          py::arg("adapter"), py::arg("tenant_id"), py::arg("key"),
+          py::arg("allowed_holders"), py::arg("turns_json"),
+          py::arg("created_at") = std::string(),
+          py::arg("epoch_iso") = std::string("2026-01-01T00:00:00Z"),
+          py::arg("allow_observer_only") = false,
+          py::arg("required_holder") = std::string(),
+          py::arg("advance_holder_cutoff") = false,
+          py::arg("legacy_v1_replay_only") = false);
+
+    m.def("memory_resolve_source_units",
+          // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+          [](starling::persistence::SqliteAdapter& adapter,
+             starling::cognizer::KnowledgeFrontier& frontier,
+             const std::string& tenant_id, const std::string& holder,
+             const std::vector<std::string>& content_ids,
+             const std::string& as_of_iso8601, bool use_holder_cutoff) {
+              std::map<std::string, std::optional<starling::memoryops::ResolvedSourceUnit>> resolved;
+              {
+                  py::gil_scoped_release release;
+                  resolved = starling::memoryops::resolve_source_units(
+                      adapter, frontier, tenant_id, holder, content_ids,
+                      as_of_iso8601, use_holder_cutoff);
+              }
+              py::dict out;
+              for (const auto& [cid, unit] : resolved) {
+                  if (!unit.has_value()) {
+                      out[py::str(cid)] = py::str("missing");
+                  } else {
+                      out[py::str(cid)] = py::dict(
+                          "content_id"_a = unit->content_id,
+                          "engram_ref"_a = unit->engram_ref,
+                          "clause_id"_a = unit->clause_id,
+                          "speaker"_a = unit->speaker,
+                          "text"_a = unit->text,
+                          "observed_at"_a = unit->observed_at,
+                          "provenance"_a = unit->provenance);
+                  }
+              }
+              return out;
+          },
+          py::arg("adapter"), py::arg("frontier"), py::arg("tenant_id"),
+          py::arg("holder"), py::arg("content_ids"), py::arg("as_of_iso8601"),
+          py::arg("use_holder_cutoff") = false);
+
     // library 的逻辑摘要与语句的内容 id(memoryops::digest / content_ids)。规范化与
     // 哈希都在 C++,这里只转发。纯本地 SQLite 读,无网络;digest 随库大小线性变长,
     // 所以 C++ 调用期间释放 GIL。
@@ -929,6 +1033,26 @@ void bind_13_memory_ops(pybind11::module_& m) {
     // .errno 与 .filename。
     // 只译 filesystem_error;完整性检查失败(runtime_error)与 SQLite 层错误
     // (persistence::SqliteError,runtime_error 的子类)照常走默认的 RuntimeError。
+    m.def("normalize_utc_timestamp",
+          [](const std::string& raw, bool require_tz) {
+              const auto norm = starling::persistence::normalize_utc_timestamp(raw, require_tz);
+              if (!norm.has_value()) {
+                  throw std::invalid_argument("invalid ISO-8601 timestamp");
+              }
+              return *norm;
+          },
+          py::arg("raw"), py::arg("require_tz") = false);
+
+    m.def("canonical_utc_timestamp_key",
+          [](const std::string& raw) {
+              const auto key = starling::persistence::canonical_utc_timestamp_key(raw);
+              if (!key.has_value()) {
+                  throw std::invalid_argument("invalid ISO-8601 timestamp");
+              }
+              return *key;
+          },
+          py::arg("raw"));
+
     m.def("memory_backup_to",
           [](starling::persistence::SqliteAdapter& adapter, const std::string& dest) {
               struct FsFailure {
