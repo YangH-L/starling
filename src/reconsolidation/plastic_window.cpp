@@ -77,27 +77,33 @@ OpenResult open_or_append(persistence::Connection& conn,
     sqlite3* db = conn.raw();
     OpenResult result;
 
-    // Check for existing window
-    std::string current_status;
+    // Look up the window and reject terminal statements even if their old
+    // window was closed or never opened. The low-level API still allows a
+    // missing statement (legacy callers can create the window before it exists).
+    bool window_open = false;
     {
         sqlite3_stmt* raw = nullptr;
         const char* sql =
-            "SELECT status FROM reconsolidation_windows "
-            "WHERE stmt_id = ?1 AND tenant_id = ?2";
+            "SELECT EXISTS(SELECT 1 FROM reconsolidation_windows "
+            "              WHERE stmt_id = ?1 AND tenant_id = ?2 AND status = 'open'), "
+            "       EXISTS(SELECT 1 FROM statements WHERE id = ?1 AND tenant_id = ?2 "
+            "              AND consolidation_state IN ('archived', 'forgotten'))";
         if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
             throw make_sqlite_error(db, "open_or_append: prepare SELECT");
         }
         StmtHandle h(raw);
         bind_sv(h.get(), 1, stmt_id);
         bind_sv(h.get(), 2, tenant_id);
-        int rc = sqlite3_step(h.get());
-        if (rc == SQLITE_ROW) {
-            current_status = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
+        if (sqlite3_step(h.get()) != SQLITE_ROW) {
+            throw make_sqlite_error(db, "open_or_append: SELECT step");
         }
-        // SQLITE_DONE means no row
+        if (sqlite3_column_int(h.get(), 1) != 0) {
+            return result;
+        }
+        window_open = sqlite3_column_int(h.get(), 0) != 0;
     }
 
-    if (current_status == "open") {
+    if (window_open) {
         // Append pending evidence
         const std::string evidence_id = random_hex_32();
         {

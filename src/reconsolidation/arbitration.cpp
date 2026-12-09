@@ -228,12 +228,14 @@ void apply_mild_contradict(persistence::Connection& conn, std::string_view stmt_
                            std::string_view now_iso) {
     sqlite3* db = conn.raw();
 
-    // Read current confidence + confidence_history_json
+    // Protect the terminal check and the write in both standalone and nested use.
+    SavepointGuard savepoint(db, "mild_contradict");
     double old_conf = 0.0;
     std::string history_json;
     {
         const char* sel_sql =
-            "SELECT confidence, confidence_history_json FROM statements "
+            "SELECT confidence, confidence_history_json, "
+            "       consolidation_state IN ('archived', 'forgotten') FROM statements "
             "WHERE id=? AND tenant_id=?";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db, sel_sql, -1, &raw, nullptr) != SQLITE_OK)
@@ -243,6 +245,9 @@ void apply_mild_contradict(persistence::Connection& conn, std::string_view stmt_
         bind_sv(h.get(), 2, tenant_id);
         if (sqlite3_step(h.get()) != SQLITE_ROW)
             throw make_sqlite_error(db, "apply_mild_contradict: statement not found");
+        if (sqlite3_column_int(h.get(), 2) != 0) {
+            return;
+        }
         old_conf = sqlite3_column_double(h.get(), 0);
         const auto* txt = sqlite3_column_text(h.get(), 1);
         history_json = txt ? reinterpret_cast<const char*>(txt) : "[]";
@@ -287,6 +292,7 @@ void apply_mild_contradict(persistence::Connection& conn, std::string_view stmt_
             // idempotency_key UNIQUE collision — skip duplicate
         }
     }
+    savepoint.release();
 }
 
 // ── apply_severe_contradict ──────────────────────────────────────────────────

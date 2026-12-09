@@ -20,7 +20,9 @@ public:
     std::optional<EpisodicEventRow> get(std::string_view statement_id, std::string_view tenant);
     // OCCURRED events about a theme (statements.object_value), ordered by seq, then event_time.
     std::vector<EpisodicEventRow> events_for_theme(std::string_view tenant, std::string_view theme_id);
-    // Highest-seq event's location for a theme (ground-truth current state), "" if none.
+    // Latest OCCURRED location for a theme: explicit UTC event time, then
+    // observation time and local sequence. Unknown or tied locations return "".
+    // This is a tenant-wide legacy read, not a viewer-specific observation.
     std::string latest_event_location(std::string_view tenant, std::string_view theme_id);
 private:
     persistence::Connection& conn_;

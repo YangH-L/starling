@@ -723,9 +723,9 @@ void bind_13_memory_ops(pybind11::module_& m) {
           },
           py::arg("adapter"), py::arg("tenant"), py::arg("stmt_id"), py::arg("now_iso"));
 
-    // sub-project A phase 6 Task 6.1:暴露 EpisodicEventStore::latest_event_location。
-    // 主题 theme 的最高 seq 事件的 location(地面真值「当前所在」),无事件返回 ""。
-    // 纯本地 SQLite 读(无网络),薄绑定转发到核心层单属主 store。
+    // Trusted tenant-wide location lookup: UTC occurrence (observation fallback),
+    // then local order within a source. Empty on no location or an unresolved tie.
+    // This is a local SQLite read, not a viewer-aware ground-truth query.
     m.def("latest_event_location",
           [](starling::persistence::Connection& conn, const std::string& tenant,
              const std::string& theme) {

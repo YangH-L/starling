@@ -520,9 +520,12 @@ class MemoryCore:
             use_holder_cutoff=use_cutoff)
 
     def latest_event_location(self, theme: str) -> str:
-        """sub-project A phase 6:主题 `theme` 最高 seq 的 OCCURRED 事件 location
-        (地面真值「当前所在」),无事件返回 ""。薄转发到核心层
-        `EpisodicEventStore::latest_event_location`(纯本地 SQLite 读)。"""
+        """Forward a trusted tenant-wide lookup to EpisodicEventStore.
+
+        Uses explicit UTC occurrence (falling back to observation time), then
+        order within one source. Absent or irreconcilable results are empty;
+        the query is neither viewer-scoped nor a ground-truth guarantee.
+        """
         return _core.latest_event_location(self.conn, self.tenant, theme)
 
     def next_seq(self) -> int:
