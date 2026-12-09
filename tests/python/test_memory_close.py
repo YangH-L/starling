@@ -103,6 +103,7 @@ def test_every_guarded_method_raises_memory_closed_after_close(tmp_path):
         "remember_event": lambda: mem.remember_event("e#0", "bob:hi", interlocutor="bob"),
         "abandon_event": lambda: mem.abandon_event("e#0"),
         "render_working_set": lambda: mem.render_working_set("bob"),
+        "observe": lambda: mem.observe("x", allowed_holders=["alice"], now="2026-01-01T00:00:00Z"),
     }
     public = {name for name, member in inspect.getmembers(starling.Memory, inspect.isfunction)
               if not name.startswith("_") and name not in {"open", "close"}}
