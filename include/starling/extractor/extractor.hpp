@@ -1,6 +1,7 @@
 #pragma once
 
 #include "starling/extractor/existing_ref_map.hpp"
+#include "starling/extractor/extraction_outcome.hpp"
 #include "starling/extractor/claim_contract.hpp"
 #include "starling/extractor/json_parser.hpp"
 #include "starling/extractor/llm_adapter.hpp"
@@ -35,6 +36,7 @@ struct ExtractionRunResult {
     std::vector<std::string>                accepted_statement_ids;
     std::vector<std::string>                rejected_fragments;   // serialized JSON
     std::string                             run_id;               // pipeline_run.id
+    ExtractionChannelOutcome                channel_outcome;
 };
 
 // extract_llm 产出的逐 attempt 记录(LLM + parse 段);persist() 重放它们写

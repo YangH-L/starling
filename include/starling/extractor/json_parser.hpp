@@ -4,6 +4,7 @@
 #include "starling/extractor/extracted_statement.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +21,7 @@ struct ParseError {
 struct ParseResult {
     std::vector<ExtractedStatement> statements;
     std::vector<ParseError>         errors;
+    std::optional<std::size_t>       candidate_count; // decoded rows before filtering
 };
 
 // Parses the LLM's JSON-array extraction output into ExtractedStatement list.

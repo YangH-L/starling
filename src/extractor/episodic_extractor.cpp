@@ -87,22 +87,39 @@ EpisodicLlmResult EpisodicExtractor::extract_llm(std::string_view passage) {
     out.prompt_body = prompt_body;
     out.prompt_input_hash = prompt_input_hash;
     out.response = resp;
+    auto& diagnostic = out.diagnostic;
+    diagnostic.attempt = 1;
+    diagnostic.status = "failed";
     if (!resp.ok) {
+        diagnostic.error_kind = "transport_failure";
+        diagnostic.error_detail = resp.error;
         return out;  // best-effort：适配器失败即 ok=false、零事件。
     }
 
     const std::string_view arr_text = extract_array(resp.raw_xml);
     if (arr_text.empty()) {
+        diagnostic.error_kind = "not_json_array";
+        diagnostic.error_detail = "no top-level JSON array found";
         return out;
     }
     nlohmann::json arr;
     try {
         arr = nlohmann::json::parse(arr_text);
-    } catch (const std::exception&) {
-        return out;  // 解析失败。
-    }
-    if (!arr.is_array() || arr.empty()) {
+    } catch (const std::exception& e) {
+        diagnostic.error_kind = "json_parse_error";
+        diagnostic.error_detail = e.what();
         return out;
+    }
+    if (!arr.is_array()) {
+        diagnostic.error_kind = "not_json_array";
+        diagnostic.error_detail = "top level is not an array";
+        return out;
+    }
+    diagnostic.terminal = true;
+    diagnostic.candidate_count = arr.size();
+    diagnostic.status = "empty";
+    if (arr.empty()) {
+        return out;  // Keep the legacy ok=false / no-transaction path for [].
     }
 
     out.ok = true;  // 非空合法数组:persist 将开事务(即使下面全 incomplete)。
@@ -154,6 +171,8 @@ EpisodicLlmResult EpisodicExtractor::extract_llm(std::string_view passage) {
         }
         out.events.push_back(std::move(event));
     }
+    diagnostic.retained_count = out.events.size();
+    diagnostic.status = out.events.empty() ? "filtered" : "candidates";
     return out;
 }
 
@@ -181,7 +200,19 @@ EpisodicExtractionResult EpisodicExtractor::persist(
         const std::vector<std::string>& audience) {
 
     EpisodicExtractionResult result;
+    auto& channel = result.channel_outcome;
+    const auto& diagnostic = llm_result.diagnostic;
+    if (diagnostic.attempt > 0) {
+        channel.attempts.push_back(diagnostic);
+    }
     if (!llm_result.ok) {
+        if (diagnostic.status == "empty") {
+            channel.complete();
+        } else {
+            channel.status = "failed";
+            channel.failure_kind = diagnostic.attempt > 0 ? diagnostic.error_kind : "no_terminal_attempt";
+            channel.failure_detail = diagnostic.error_detail;
+        }
         return result;  // 镜像单体 early-return:无合法数组 → 不开事务、零写。
     }
     auto validate_identity = [](std::string_view value, const char* label) {
@@ -197,6 +228,10 @@ EpisodicExtractionResult EpisodicExtractor::persist(
     }
     const std::vector<std::string> explicit_audience = canonicalize_audience(audience);
 
+    const auto candidates = diagnostic.candidate_count.value_or(llm_result.events.size());
+    if (candidates > llm_result.events.size()) {
+        channel.filtered_by_reason["parse_row_rejected"] = candidates - llm_result.events.size();
+    }
     persistence::TransactionGuard guard(conn_);
     StatementWriter writer(conn_);
     store::EpisodicEventStore ep_store(conn_);
@@ -269,8 +304,12 @@ EpisodicExtractionResult EpisodicExtractor::persist(
                                           audience_authoritative);
         std::string stmt_id;
         if (std::holds_alternative<StatementWriteAccepted>(outcome)) {
+            ++channel.stored_count;
             stmt_id = std::get<StatementWriteAccepted>(outcome).stmt_id;
         } else {
+            // The writer retains the duplicate for review as a new row.
+            ++channel.stored_count;
+            ++channel.stored_review_duplicates;
             stmt_id = std::get<StatementWriteChunkDuplicate>(outcome).stmt_id;
         }
         result.event_statement_ids.push_back(stmt_id);
@@ -291,6 +330,7 @@ EpisodicExtractionResult EpisodicExtractor::persist(
         }
     }
 
+    channel.complete();
     guard.commit();
     return result;
 }

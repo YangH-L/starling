@@ -12,6 +12,7 @@
 //
 // prompt_template 由调用方注入(prompt 是配置数据,单一源在
 // python/starling/extractor/episodic_prompt.py),"{passage}" 字面替换。
+#include "starling/extractor/extraction_outcome.hpp"
 #include "starling/extractor/llm_adapter.hpp"
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
@@ -25,6 +26,7 @@ namespace starling::extractor {
 struct EpisodicExtractionResult {
     // 本次写入的 OCCURRED 语句 id,按叙事顺序(seq 升序)。
     std::vector<std::string> event_statement_ids;
+    ExtractionChannelOutcome channel_outcome;
 };
 
 // 相①(extract_llm)产物:解析好、待落库的单个事件。actor/participants 仍是 raw
@@ -53,6 +55,7 @@ struct EpisodicLlmResult {
     std::string prompt_body;
     std::string prompt_input_hash;
     LLMResponse response{};
+    ExtractionAttemptDiagnostic diagnostic;
 };
 
 // Stable JSON receipt for the episodic extraction channel.  It retains the

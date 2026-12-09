@@ -276,11 +276,15 @@ def _call(fn):
 
 def _facade_steps(mem, fake: FakeOpenAI) -> list:
     """同一组调用，对 Memory 与 RemoteMemory 一字不差地跑。结果规范化：statement_ids 换成 content_ids（UUID 两边不同），
-    engram_ref 去掉（engram UUID），其余字段原样。"""
+    engram_ref 和通道 run_id 去掉（各库独立生成），其余字段原样。"""
     def norm(result):
         fields = dict(vars(result))
         ids = fields.pop("statement_ids")
         fields.pop("engram_ref")
+        fields["channel_outcomes"] = {
+            name: {k: v for k, v in channel.items() if k != "run_id"}
+            for name, channel in fields["channel_outcomes"].items()
+        }
         mapping = mem.content_ids(ids) if ids else {}
         fields["content_ids"] = [mapping[sid] for sid in ids]
         return fields
@@ -369,6 +373,9 @@ def _raw_close_keeps_the_handle_open(service, fake: FakeOpenAI) -> None:
         held = _join(thread, box)
         fake.configure(hold_keys=[])
         assert held.status_code == 200, held.text
+        channels = held.json()["result"]["channel_outcomes"]
+        assert set(channels) == {"belief", "general_fact", "episodic"}
+        assert channels["belief"]["stored_count"] == 1 and channels["belief"]["run_id"]
         assert raw.post(f"{API}/close", json={"handle_id": handle, "timeout_s": 5.0}).status_code == 200
         raw.post(f"{API}/disconnect", json={"session_id": session})
 

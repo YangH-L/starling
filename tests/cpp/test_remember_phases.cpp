@@ -67,6 +67,23 @@ public:
     std::vector<std::string> prompts;
 };
 
+class ScriptedLLMAdapter final : public extractor::LLMAdapter {
+public:
+    extractor::LLMResponse extract(std::string_view prompt, std::string_view) override {
+        const auto index = prompts.size();
+        prompts.emplace_back(prompt);
+        return responses.at(index);
+    }
+
+    std::vector<extractor::LLMResponse> responses;
+    std::vector<std::string> prompts;
+};
+
+constexpr const char* kFiltered =
+    R"([{"subject":"Alice","predicate":"responsible_for","object":"web","confidence":0.1}])";
+constexpr const char* kEvent =
+    R"([{"actor":"Alice","action":"moved","theme":"the ball"}])";
+
 }  // namespace
 
 TEST(RememberPhases, PhasedEqualsMonolith) {
@@ -102,6 +119,7 @@ TEST(RememberPhases, CommitShortCircuitsWhenShouldNotExtract) {
     const int before = row_count(pa->connection(), "statements");
     const auto r = remember_commit(*pa, pllm, rp("x"), no_store, empty);
     EXPECT_EQ(r.outcome, "no_store");
+    EXPECT_TRUE(r.channel_outcomes.empty());
     EXPECT_TRUE(r.statement_ids.empty());
     EXPECT_FALSE(r.extraction_failed);
     EXPECT_EQ(row_count(pa->connection(), "statements"), before);   // 零 persist
@@ -115,6 +133,13 @@ TEST(RememberPhases, FailedExtractionStillPersistsAttemptRows) {
     EXPECT_EQ(llm.attempts.size(), 3u);
     const auto r = remember_commit(*pa, pllm, rp("hi"), prepared, llm);
     EXPECT_TRUE(r.extraction_failed);
+    const auto& channel = r.channel_outcomes.at("belief");
+    EXPECT_EQ(channel.status, "failed");
+    EXPECT_EQ(channel.failure_kind, "transport_failure");
+    ASSERT_EQ(channel.attempts.size(), 3u);
+    EXPECT_TRUE(channel.attempts.front().retry_scheduled);
+    EXPECT_FALSE(channel.attempts.back().retry_scheduled);
+    EXPECT_FALSE(channel.attempts.back().candidate_count.has_value());
     EXPECT_EQ(row_count(pa->connection(), "extraction_attempt", "status='failed'"), 3);
 }
 
@@ -182,6 +207,7 @@ TEST(RememberPhases, CommitAllIsNoOpWhenTenantClearedDuringExtract) {
 
     const auto out = remember_commit_all(*pa, pllm, p, prepared, extracted);
     EXPECT_EQ(out.outcome, "source_missing");
+    EXPECT_TRUE(out.channel_outcomes.empty());
     EXPECT_TRUE(out.engram_ref.empty());
     EXPECT_TRUE(out.statement_ids.empty());
     EXPECT_FALSE(out.extraction_failed);
@@ -235,7 +261,18 @@ TEST(RememberPhases, GeneralFactChannelDoesNotRetryEmptyAndIsAttributed) {
     EXPECT_EQ(bundle.belief.channel, "belief");
     EXPECT_EQ(bundle.general_fact.channel, "general_fact");
 
-    (void)remember_commit_all(*adapter, llm, params, prepared, bundle);
+    const auto result = remember_commit_all(*adapter, llm, params, prepared, bundle);
+    EXPECT_FALSE(result.extraction_failed);
+    EXPECT_TRUE(result.statement_ids.empty());
+    for (const auto* name : {"belief", "general_fact", "episodic"}) {
+        const auto& channel = result.channel_outcomes.at(name);
+        EXPECT_EQ(channel.status, "empty");
+        EXPECT_TRUE(channel.failure_kind.empty());
+        ASSERT_EQ(channel.attempts.size(), std::string_view(name) == "belief" ? 3u : 1u);
+        EXPECT_EQ(channel.attempts.back().candidate_count, 0u);
+        EXPECT_TRUE(channel.attempts.back().terminal);
+        EXPECT_FALSE(channel.attempts.back().retry_scheduled);
+    }
     auto& conn = adapter->connection();
     EXPECT_EQ(row_count(conn, "extraction_attempt", "status='empty'"), 4);
     // 两路的 empty 行落在两个不同的 chunk key 下。
@@ -248,6 +285,149 @@ TEST(RememberPhases, GeneralFactChannelDoesNotRetryEmptyAndIsAttributed) {
     EXPECT_EQ(row_count(conn,
         "extraction_attempt a JOIN governance_pipeline_run p ON p.id=a.pipeline_run_id",
         "a.status='empty' AND json_extract(p.metadata_json,'$.channel')='general_fact'"), 1);
+}
+
+TEST(RememberPhases, EmptyRetryIsSentWithFullConversationAndThenStored) {
+    auto adapter = make_adapter();
+    ScriptedLLMAdapter llm;
+    llm.responses = {{.raw_xml = "[]", .ok = true}, ok_json()};
+    const std::string text = "Bob: I own auth.\nAlice: 我会跟进。";
+    const auto result = remember(*adapter, llm, "BELIEF::{convo}", rp(text));
+    const auto& channel = result.channel_outcomes.at("belief");
+    EXPECT_EQ(llm.prompts, (std::vector<std::string>{"BELIEF::" + text, "BELIEF::" + text}));
+    EXPECT_EQ(channel.status, "stored");
+    EXPECT_EQ(channel.stored_count, 1u);
+    ASSERT_EQ(result.statement_ids.size(), 1u);
+    ASSERT_EQ(channel.attempts.size(), 2u);
+    EXPECT_EQ(channel.attempts[0].status, "empty");
+    EXPECT_EQ(channel.attempts[0].candidate_count, 0u);
+    EXPECT_FALSE(channel.attempts[0].terminal);
+    EXPECT_TRUE(channel.attempts[0].retry_scheduled);
+    EXPECT_EQ(channel.attempts[1].status, "candidates");
+    EXPECT_EQ(channel.attempts[1].candidate_count, 1u);
+    EXPECT_TRUE(channel.attempts[1].terminal);
+    EXPECT_FALSE(channel.attempts[1].retry_scheduled);
+    EXPECT_FALSE(channel.run_id.empty());
+    EXPECT_EQ(row_count(adapter->connection(), "statements"), 1);
+}
+
+TEST(RememberPhases, NonterminalEmptyDoesNotMaskExhaustedFailuresInChannelOutcome) {
+    auto adapter = make_adapter();
+    ScriptedLLMAdapter llm;
+    llm.responses = {{.raw_xml = "[]", .ok = true},
+                     {.raw_xml = "not json", .ok = true},
+                     {.ok = false, .error = "scripted upstream failure"}};
+    const auto result = remember(*adapter, llm, "{convo}", rp("Bob owns auth."));
+    const auto& channel = result.channel_outcomes.at("belief");
+    EXPECT_EQ(channel.status, "failed");
+    EXPECT_EQ(channel.failure_kind, "transport_failure");
+    EXPECT_EQ(channel.failure_detail, "scripted upstream failure");
+    EXPECT_FALSE(result.extraction_failed); // legacy aggregate preserved
+    EXPECT_TRUE(result.statement_ids.empty());
+    ASSERT_EQ(channel.attempts.size(), 3u);
+    EXPECT_EQ(channel.attempts[0].status, "empty");
+    EXPECT_EQ(channel.attempts[1].error_kind, "not_json_array");
+    EXPECT_TRUE(channel.attempts[1].retry_scheduled);
+    EXPECT_EQ(channel.attempts[2].status, "failed");
+    EXPECT_FALSE(channel.attempts[2].retry_scheduled);
+}
+
+TEST(RememberPhases, StoresFiltersAndFailsIndependentlyAcrossChannels) {
+    auto adapter = make_adapter();
+    ScriptedLLMAdapter llm;
+    const auto mixed = std::string(kJson).substr(0, std::string_view(kJson).size() - 1)
+        + "," + std::string(kFiltered).substr(1);
+    llm.responses = {{.raw_xml = mixed, .ok = true},
+                     {.raw_xml = kFiltered, .ok = true},
+                     {.raw_xml = "[invalid]", .ok = true}};
+    const auto result = remember_all(*adapter, llm, rp("dialogue"),
+                                    {"BELIEF::{convo}", "EPISODIC::{passage}", "GENERAL::{convo}"});
+    const auto& belief = result.channel_outcomes.at("belief");
+    EXPECT_EQ(belief.status, "partial");
+    EXPECT_EQ(belief.stored_count, 1u);
+    EXPECT_EQ(belief.filtered_by_reason.at("below_minimum_confidence"), 1u);
+    ASSERT_EQ(belief.attempts.size(), 1u);
+    EXPECT_EQ(belief.attempts.front().candidate_count, 2u);
+    EXPECT_EQ(belief.attempts.front().retained_count, 2u);
+
+    const auto& general = result.channel_outcomes.at("general_fact");
+    EXPECT_EQ(general.status, "filtered");
+    EXPECT_EQ(general.filtered_by_reason.at("below_minimum_confidence"), 1u);
+    ASSERT_EQ(general.attempts.size(), 1u);
+    EXPECT_EQ(general.attempts.front().status, "candidates");
+
+    const auto& episodic = result.channel_outcomes.at("episodic");
+    EXPECT_EQ(episodic.status, "failed");
+    EXPECT_EQ(episodic.failure_kind, "json_parse_error");
+    ASSERT_EQ(episodic.attempts.size(), 1u);
+    EXPECT_FALSE(episodic.attempts.front().candidate_count.has_value());
+    EXPECT_FALSE(result.extraction_failed); // episodic best effort is unchanged
+    EXPECT_EQ(row_count(adapter->connection(), "statements"), 1);
+
+    llm.responses.push_back({.raw_xml = mixed, .ok = true});
+    const auto replay = remember(*adapter, llm, "BELIEF::{convo}", rp("dialogue"));
+    const auto& replay_channel = replay.channel_outcomes.at("belief");
+    EXPECT_EQ(replay_channel.status, "partial");  // one prior success, one rejection
+    EXPECT_EQ(replay_channel.replayed_count, 1u);
+    EXPECT_EQ(replay_channel.filtered_by_reason.at("below_minimum_confidence"), 1u);
+    EXPECT_EQ(replay_channel.stored_count, 0u);
+    EXPECT_EQ(row_count(adapter->connection(), "statements"), 1);
+}
+
+TEST(RememberPhases, LenientlyDiscardedRowsAreFilteredRatherThanEmpty) {
+    auto adapter = make_adapter();
+    extractor::FakeLLMAdapter llm;
+    llm.set_default_response({.raw_xml = "[{}]", .ok = true});
+    const auto result = remember_all(*adapter, llm, rp("dialogue"), {});
+    EXPECT_TRUE(result.statement_ids.empty());
+    for (const auto* name : {"belief", "general_fact", "episodic"}) {
+        const auto& channel = result.channel_outcomes.at(name);
+        EXPECT_EQ(channel.status, "filtered");
+        EXPECT_EQ(channel.filtered_by_reason.at("parse_row_rejected"), 1u);
+        ASSERT_FALSE(channel.attempts.empty());
+        EXPECT_EQ(channel.attempts.back().status, "filtered");
+        EXPECT_EQ(channel.attempts.back().candidate_count, 1u);
+        EXPECT_EQ(channel.attempts.back().retained_count, 0u);
+    }
+    EXPECT_EQ(result.channel_outcomes.at("belief").attempts.size(), 3u); // same parser-driven budget
+    EXPECT_EQ(result.channel_outcomes.at("general_fact").attempts.size(), 1u);
+}
+
+TEST(RememberPhases, ContentReplayDistinguishesNoopFromStoredReviewDuplicate) {
+    auto adapter = make_adapter();
+    ScriptedLLMAdapter llm;
+    for (int i = 0; i < 2; ++i) {
+        llm.responses.push_back(ok_json());
+        llm.responses.push_back({.raw_xml = "[]", .ok = true});
+        llm.responses.push_back({.raw_xml = kEvent, .ok = true});
+    }
+    const auto params = rp("Bob owns auth. Alice moved the ball.");
+    const auto first = remember_all(*adapter, llm, params, {});
+    // The write pump can produce derived rows; this receipt concerns the two
+    // directly extracted statements, not changes in downstream projections.
+    const std::string extracted = "provenance='user_input'";
+    ASSERT_EQ(row_count(adapter->connection(), "statements", extracted), 2);
+    const auto second = remember_all(*adapter, llm, params, {});
+    EXPECT_EQ(first.statement_ids.size(), 2u);
+    EXPECT_EQ(second.outcome, "idempotent");
+    for (const auto* name : {"belief", "episodic"}) {
+        EXPECT_EQ(first.channel_outcomes.at(name).status, "stored");
+        EXPECT_EQ(second.channel_outcomes.at(name).attempts.size(), 1u);
+    }
+    const auto& belief = second.channel_outcomes.at("belief");
+    EXPECT_EQ(belief.status, "idempotent");
+    EXPECT_EQ(belief.stored_count, 0u);
+    EXPECT_EQ(belief.stored_review_duplicates, 0u);
+    EXPECT_EQ(belief.replayed_count, 1u);
+    const auto& episodic = second.channel_outcomes.at("episodic");
+    EXPECT_EQ(episodic.status, "stored");
+    EXPECT_EQ(episodic.stored_count, 1u);
+    EXPECT_EQ(episodic.stored_review_duplicates, 1u);
+    EXPECT_EQ(episodic.replayed_count, 0u);
+    EXPECT_EQ(second.channel_outcomes.at("general_fact").status, "empty");
+    EXPECT_EQ(row_count(adapter->connection(), "statements", extracted), 3);
+    EXPECT_EQ(row_count(adapter->connection(), "statements", extracted + " AND review_status='review_requested'"), 1);
+    EXPECT_EQ(row_count(adapter->connection(), "episodic_events"), 2);
 }
 
 TEST(RememberPhases, BeliefChunkKeyIsUnchangedForExistingRows) {

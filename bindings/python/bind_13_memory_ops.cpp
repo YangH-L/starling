@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "starling/cognizer/knowledge_frontier.hpp"
@@ -81,9 +82,42 @@ starling::extractor::TokenSink make_token_sink(const py::object& on_token) {
     return sink;
 }
 
-// remember_event 一族返回给 Python 的 dict(与 memory_remember_event 的键一致)。持 GIL 时调用。
+// Errors from an adapter or JSON parser may contain arbitrary bytes. A new
+// diagnostic must not make a successful commit throw during DTO conversion.
+py::str diagnostic_text(const std::string& value) {
+    PyObject* text = PyUnicode_DecodeUTF8(value.data(), static_cast<Py_ssize_t>(value.size()), "replace");
+    if (text == nullptr) { throw py::error_already_set(); }
+    return py::reinterpret_steal<py::str>(text);
+}
+
+// Keep single-phase, split and keyed remember on one return shape. Called with GIL held.
 py::dict remember_outcome_dict(const starling::memoryops::RememberOutcome& result) {
     using namespace pybind11::literals;
+    py::dict channel_outcomes;
+    for (const auto& [name, channel] : result.channel_outcomes) {
+        py::list attempts;
+        for (const auto& attempt : channel.attempts) {
+            attempts.append(py::dict("attempt"_a = attempt.attempt,
+                                     "batch_index"_a = attempt.batch_index,
+                                     "status"_a = attempt.status,
+                                     "terminal"_a = attempt.terminal,
+                                     "retry_scheduled"_a = attempt.retry_scheduled,
+                                     "candidate_count"_a = attempt.candidate_count,
+                                     "retained_count"_a = attempt.retained_count,
+                                     "error_kind"_a = attempt.error_kind,
+                                     "error_detail"_a = diagnostic_text(attempt.error_detail)));
+        }
+        channel_outcomes.attr("__setitem__")(
+            py::str(name),
+            py::dict(
+                "status"_a = channel.status, "run_id"_a = channel.run_id,
+                "stored_count"_a = channel.stored_count, "replayed_count"_a = channel.replayed_count,
+                "stored_review_duplicates"_a = channel.stored_review_duplicates,
+                "filtered_by_reason"_a = channel.filtered_by_reason,
+                "failure_kind"_a = channel.failure_kind,
+                "failure_detail"_a = diagnostic_text(channel.failure_detail),
+                "skip_reason"_a = channel.skip_reason, "attempts"_a = attempts));
+    }
     return py::dict("engram_ref"_a = result.engram_ref,
                     "statement_ids"_a = result.statement_ids,
                     "outcome"_a = result.outcome,
@@ -94,7 +128,8 @@ py::dict remember_outcome_dict(const starling::memoryops::RememberOutcome& resul
                     "source_preserved"_a = result.source_preserved,
                     "structured_claims_persisted"_a = result.structured_claims_persisted,
                     "accepted_by_predicate"_a = result.accepted_by_predicate,
-                    "rejected_by_predicate"_a = result.rejected_by_predicate);
+                    "rejected_by_predicate"_a = result.rejected_by_predicate,
+                    "channel_outcomes"_a = channel_outcomes);
 }
 
 }  // namespace
@@ -127,17 +162,7 @@ void bind_13_memory_ops(pybind11::module_& m) {
                   py::gil_scoped_release release;
                   r = starling::memoryops::remember(adapter, llm, prompt_template, p, policy);
               }
-              return py::dict("engram_ref"_a = r.engram_ref,
-                              "statement_ids"_a = r.statement_ids,
-                              "outcome"_a = r.outcome,
-                              "extraction_failed"_a = r.extraction_failed,
-                              "failure_category"_a = r.failure_category,
-                              "failure_detail"_a = r.failure_detail,
-                              "catalog_version"_a = r.catalog_version,
-                              "source_preserved"_a = r.source_preserved,
-                              "structured_claims_persisted"_a = r.structured_claims_persisted,
-                              "accepted_by_predicate"_a = r.accepted_by_predicate,
-                              "rejected_by_predicate"_a = r.rejected_by_predicate);
+              return remember_outcome_dict(r);
           },
           py::arg("adapter"), py::arg("llm"), py::arg("prompt_template"),
           py::arg("tenant_id"), py::arg("holder_id"), py::arg("interlocutor"),
@@ -383,20 +408,10 @@ void bind_13_memory_ops(pybind11::module_& m) {
               }
               py::list result;
               for (const auto& outcome : outcomes) {
-                  result.append(py::dict(
-                      "holder_id"_a = outcome.holder_id,
-                      "engram_ref"_a = outcome.engram_ref,
-                      "statement_ids"_a = outcome.statement_ids,
-                      "outcome"_a = outcome.outcome,
-                      "extraction_failed"_a = outcome.extraction_failed,
-                      "failure_category"_a = outcome.failure_category,
-                      "failure_detail"_a = outcome.failure_detail,
-                      "catalog_version"_a = outcome.catalog_version,
-                      "source_preserved"_a = outcome.source_preserved,
-                      "structured_claims_persisted"_a = outcome.structured_claims_persisted,
-                      "accepted_by_predicate"_a = outcome.accepted_by_predicate,
-                      "rejected_by_predicate"_a = outcome.rejected_by_predicate,
-                      "receipt"_a = outcome.receipt));
+                  auto row = remember_outcome_dict(outcome);
+                  row.attr("__setitem__")("holder_id", outcome.holder_id);
+                  row.attr("__setitem__")("receipt", outcome.receipt);
+                  result.append(std::move(row));
               }
               return result;
           },
@@ -483,17 +498,7 @@ void bind_13_memory_ops(pybind11::module_& m) {
                   result = starling::memoryops::remember_commit(
                       adapter, llm, params, prepared, llm_result, policy);
               }
-              return py::dict("engram_ref"_a = result.engram_ref,
-                              "statement_ids"_a = result.statement_ids,
-                              "outcome"_a = result.outcome,
-                              "extraction_failed"_a = result.extraction_failed,
-                              "failure_category"_a = result.failure_category,
-                              "failure_detail"_a = result.failure_detail,
-                              "catalog_version"_a = result.catalog_version,
-                              "source_preserved"_a = result.source_preserved,
-                              "structured_claims_persisted"_a = result.structured_claims_persisted,
-                              "accepted_by_predicate"_a = result.accepted_by_predicate,
-                              "rejected_by_predicate"_a = result.rejected_by_predicate);
+              return remember_outcome_dict(result);
           },
           py::arg("adapter"), py::arg("llm"), py::arg("tenant_id"), py::arg("holder_id"),
           py::arg("interlocutor"),
@@ -553,17 +558,7 @@ void bind_13_memory_ops(pybind11::module_& m) {
                   result = starling::memoryops::remember_commit_all(
                       adapter, llm, params, prepared, extracted, policy);
               }
-              return py::dict("engram_ref"_a = result.engram_ref,
-                              "statement_ids"_a = result.statement_ids,
-                              "outcome"_a = result.outcome,
-                              "extraction_failed"_a = result.extraction_failed,
-                              "failure_category"_a = result.failure_category,
-                              "failure_detail"_a = result.failure_detail,
-                              "catalog_version"_a = result.catalog_version,
-                              "source_preserved"_a = result.source_preserved,
-                              "structured_claims_persisted"_a = result.structured_claims_persisted,
-                              "accepted_by_predicate"_a = result.accepted_by_predicate,
-                              "rejected_by_predicate"_a = result.rejected_by_predicate);
+              return remember_outcome_dict(result);
           },
           py::arg("adapter"), py::arg("llm"), py::arg("tenant_id"),
           py::arg("holder_id"), py::arg("interlocutor"), py::arg("prepared"),
@@ -605,17 +600,7 @@ void bind_13_memory_ops(pybind11::module_& m) {
                   result = starling::memoryops::remember_all(
                       adapter, llm, params, prompts, policy);
               }
-              return py::dict("engram_ref"_a = result.engram_ref,
-                              "statement_ids"_a = result.statement_ids,
-                              "outcome"_a = result.outcome,
-                              "extraction_failed"_a = result.extraction_failed,
-                              "failure_category"_a = result.failure_category,
-                              "failure_detail"_a = result.failure_detail,
-                              "catalog_version"_a = result.catalog_version,
-                              "source_preserved"_a = result.source_preserved,
-                              "structured_claims_persisted"_a = result.structured_claims_persisted,
-                              "accepted_by_predicate"_a = result.accepted_by_predicate,
-                              "rejected_by_predicate"_a = result.rejected_by_predicate);
+              return remember_outcome_dict(result);
           },
           py::arg("adapter"), py::arg("llm"), py::arg("belief_prompt"),
           py::arg("episodic_prompt"), py::arg("general_fact_prompt"),
@@ -807,17 +792,7 @@ void bind_13_memory_ops(pybind11::module_& m) {
                   result = starling::memoryops::remember_event(
                       adapter, llm, base, prompts, key, text, epoch_iso, policy);
               }
-              return py::dict("engram_ref"_a = result.engram_ref,
-                              "statement_ids"_a = result.statement_ids,
-                              "outcome"_a = result.outcome,
-                              "extraction_failed"_a = result.extraction_failed,
-                              "failure_category"_a = result.failure_category,
-                              "failure_detail"_a = result.failure_detail,
-                              "catalog_version"_a = result.catalog_version,
-                              "source_preserved"_a = result.source_preserved,
-                              "structured_claims_persisted"_a = result.structured_claims_persisted,
-                              "accepted_by_predicate"_a = result.accepted_by_predicate,
-                              "rejected_by_predicate"_a = result.rejected_by_predicate);
+              return remember_outcome_dict(result);
           },
           py::arg("adapter"), py::arg("llm"), py::arg("belief_prompt"),
           py::arg("episodic_prompt"), py::arg("general_fact_prompt"),

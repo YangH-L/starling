@@ -64,7 +64,10 @@ struct RememberOutcome {
     bool source_preserved = false;
     bool structured_claims_persisted = false;
     std::string failure_detail;
-    std::string receipt;                      // native three-channel receipt
+    std::string receipt;                      // native three-channel extraction evidence (holders)
+    // Authoritative stage diagnostics; an absent channel was not persisted.
+    // Aggregate fields above retain legacy semantics for callers and event state.
+    std::map<std::string, extractor::ExtractionChannelOutcome> channel_outcomes;
 };
 
 // 方案2 三相拆分(2026-07-12,remember extraction 出锁):prepare(engram 写)/

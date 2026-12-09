@@ -145,6 +145,47 @@ std::string extraction_failure_detail(const ExtractionLlmResult& result) {
     return {};
 }
 
+// Describe the calls already made; the ledger remains the durable, span-keyed
+// audit and this diagnostic view does not drive retry or dedup decisions.
+ExtractionChannelOutcome describe_extraction(const ExtractionLlmResult& result) {
+    ExtractionChannelOutcome out;
+    for (std::size_t i = 0; i < result.attempts.size(); ++i) {
+        const auto& rec = result.attempts.at(i);
+        ExtractionAttemptDiagnostic diagnostic;
+        diagnostic.attempt = rec.attempt;
+        diagnostic.batch_index = rec.batch_index;
+        diagnostic.terminal = rec.terminal;
+        diagnostic.retry_scheduled = i + 1 < result.attempts.size()
+            && rec.batch_index == result.attempts.at(i + 1).batch_index;
+        diagnostic.candidate_count = rec.parse.candidate_count;
+        if (!rec.parse.errors.empty()) {
+            const auto& error = rec.parse.errors.front();
+            diagnostic.status = "failed";
+            diagnostic.error_kind = error.kind;
+            diagnostic.error_detail = error.field_path.empty() ? error.detail
+                : error.field_path + ": " + error.detail;
+        } else if (!rec.resp.ok || !rec.parsed) {
+            diagnostic.status = "failed";
+            diagnostic.error_kind = truncated(rec.resp) ? "truncation_failure" : "transport_failure";
+            diagnostic.error_detail = rec.resp.error;
+        } else {
+            diagnostic.retained_count = rec.parse.statements.size();
+            if (!diagnostic.candidate_count) {
+                diagnostic.candidate_count = diagnostic.retained_count;
+            }
+            if (diagnostic.retained_count > 0) {
+                diagnostic.status = "candidates";
+            } else if (*diagnostic.candidate_count > 0) {
+                diagnostic.status = "filtered";
+            } else {
+                diagnostic.status = "empty";
+            }
+        }
+        out.attempts.push_back(std::move(diagnostic));
+    }
+    return out;
+}
+
 void finalize_claim_result(ExtractionLlmResult& result) {
     if (!result.semantic_claim_contract) { return;
 }
@@ -751,6 +792,8 @@ ExtractionRunResult Extractor::persist(
         validate_identity(member, "audience member");
     }
     ExtractionRunResult result;
+    result.channel_outcome = describe_extraction(llm_result);
+    auto& channel = result.channel_outcome;
     ExtractionLlmResult checked = llm_result;
     llm_result.persistence_error.clear();
     checked.persistence_error.clear();
@@ -844,6 +887,7 @@ ExtractionRunResult Extractor::persist(
     const std::string run_started_event_id = emit_pipeline_event(
         conn_, "pipeline.run_started", holder_tenant_id, run_id, std::nullopt);
     result.run_id = run_id;
+    channel.run_id = run_id;
 
     const std::int32_t chunk_index = 0;  // M0.4: 1 chunk per Engram
     // chunk 级 attempt 行(empty/failed)的键。belief 保持原键，与 1478029 及更早写下的
@@ -869,6 +913,7 @@ ExtractionRunResult Extractor::persist(
         engram_observed_at = source_engram->created_at_iso8601;
     }
 
+    bool completed_extraction = false;
     int persisted_attempt_index = 0;
     for (const auto& rec : checked.attempts) {
         ++persisted_attempt_index;
@@ -933,6 +978,19 @@ ExtractionRunResult Extractor::persist(
                                       run_started_event_id, attempt_suffix);
             }
             continue;
+        }
+
+        if (rec.terminal) {
+            completed_extraction = true;
+            // A successfully decoded response can contain rows discarded by the
+            // existing lenient parser or structured admission. Intermediate
+            // retries stay in attempts and do not affect the terminal counts.
+            const auto retained = rec.parse.statements.size();
+            const auto candidates = rec.parse.candidate_count.value_or(retained);
+            if (candidates > retained) {
+                channel.filtered_by_reason[policy_.semantic_claim_contract
+                    ? "semantic_rejection" : "parse_row_rejected"] += candidates - retained;
+            }
         }
 
         // 旧路径上 parse 成功但没有语句(模型回 `[]`):单独记 status=empty,便于统计
@@ -1042,6 +1100,7 @@ ExtractionRunResult Extractor::persist(
             const ValidationOutcome v = validate_extracted_statement(stmt, policy_);
             if (!v.ok()) {
                 any_rejected_this_attempt = true;
+                ++channel.filtered_by_reason[v.error_kind];
                 continue;
             }
             if (v.review_status_override.has_value()) {
@@ -1074,6 +1133,7 @@ ExtractionRunResult Extractor::persist(
             // constraint on the attempt row.
             if (written_span_keys.find(span_key) == written_span_keys.end()
                     && extraction_span_key_already_succeeded(conn_, span_key)) {
+                ++channel.replayed_count;
                 if (ledger.record_attempt(run_id, span_key, attempt,
                                           ExtractionStatus::Noop,
                                           /*raw_output=*/{},
@@ -1098,6 +1158,7 @@ ExtractionRunResult Extractor::persist(
                 }
             }();
             if (std::holds_alternative<StatementWriteAccepted>(outcome)) {
+                ++channel.stored_count;
                 result.accepted_statement_ids.push_back(
                     std::get<StatementWriteAccepted>(outcome).stmt_id);
                 written_span_keys.insert(span_key);
@@ -1117,6 +1178,10 @@ ExtractionRunResult Extractor::persist(
                                             stmt.predicate, stmt.object_value);
                 }
             } else {
+                // ChunkDuplicate inserts a new review_requested row; only a
+                // ledger noop above leaves the underlying table unchanged.
+                ++channel.stored_count;
+                ++channel.stored_review_duplicates;
                 result.accepted_statement_ids.push_back(
                     std::get<StatementWriteChunkDuplicate>(outcome).stmt_id);
             }
@@ -1161,6 +1226,25 @@ ExtractionRunResult Extractor::persist(
         ledger.finish_run(run_id, PipelineStatus::Finished);
         emit_pipeline_event(conn_, "pipeline.run_completed",
                             holder_tenant_id, run_id, run_started_event_id);
+    }
+
+    if (!llm_result.persistence_error.empty()) {
+        channel.status = "failed";
+        channel.failure_kind = "persistence_failure";
+        channel.failure_detail = llm_result.persistence_error;
+    } else if (!batch_failure.empty() || !completed_extraction) {
+        // A legal but nonterminal [] does not make exhausted technical retries
+        // successful. Keep legacy status/writer behavior separate from this view.
+        channel.status = "failed";
+        if (!channel.attempts.empty() && channel.attempts.back().status == "failed") {
+            channel.failure_kind = channel.attempts.back().error_kind;
+            channel.failure_detail = channel.attempts.back().error_detail;
+        } else {
+            channel.failure_kind = batch_failure.empty() ? "no_terminal_attempt" : "batch_integrity_failure";
+            channel.failure_detail = batch_failure;
+        }
+    } else {
+        channel.complete();
     }
 
     guard.commit();

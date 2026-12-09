@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 
 #include <sqlite3.h>
@@ -178,9 +179,10 @@ RememberOutcome remember_commit(persistence::SqliteAdapter& adapter,
 
     extractor::Extractor extr(adapter.connection(), llm, adapter,
                               /*prompt_template=*/"", policy);
-    const auto run = extr.persist(prepared.engram_ref, params.holder_id, params.tenant_id,
-                                  params.interlocutor, llm_result, params.audience);
-    result.statement_ids     = run.accepted_statement_ids;
+    auto run = extr.persist(prepared.engram_ref, params.holder_id, params.tenant_id,
+                            params.interlocutor, llm_result, params.audience);
+    result.statement_ids     = std::move(run.accepted_statement_ids);
+    result.channel_outcomes.emplace(llm_result.channel, std::move(run.channel_outcome));
     result.extraction_failed = (run.status == extractor::ExtractionRunResult::Status::FAILED);
     result.source_preserved = !prepared.engram_ref.empty();
     result.structured_claims_persisted = !result.statement_ids.empty();
@@ -294,12 +296,13 @@ RememberOutcome remember_commit_all(
 
     extractor::EpisodicExtractor episodic(
         adapter.connection(), llm, adapter, /*prompt_template=*/"");
-    const auto event_result = episodic.persist(
+    auto event_result = episodic.persist(
         out.engram_ref, params.tenant_id, params.holder_id,
         prepared.created_at_iso8601, extracted.episodic, params.audience);
     out.statement_ids.insert(out.statement_ids.end(),
                              event_result.event_statement_ids.begin(),
                              event_result.event_statement_ids.end());
+    out.channel_outcomes.emplace("episodic", std::move(event_result.channel_outcome));
     if (!event_result.event_statement_ids.empty()) {
         try {
             // Perception is a rebuildable projection; failure must not reject
@@ -314,6 +317,7 @@ RememberOutcome remember_commit_all(
         adapter, llm, params, prepared, extracted.general_fact, general_policy);
     out.statement_ids.insert(out.statement_ids.end(),
                              gf.statement_ids.begin(), gf.statement_ids.end());
+    out.channel_outcomes.merge(gf.channel_outcomes);
     out.extraction_failed = out.extraction_failed || gf.extraction_failed;
     if (out.failure_detail.empty()) { out.failure_detail = gf.failure_detail;
 }

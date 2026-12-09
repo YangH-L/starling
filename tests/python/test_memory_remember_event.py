@@ -57,6 +57,14 @@ def test_same_key_same_text_returns_stored_ids_without_extraction(tmp_path):
     again = mem.remember_event(KEY, "bob:hi", interlocutor="bob")
     assert again.outcome == "idempotent" and not again.extraction_failed
     assert again.statement_ids == first.statement_ids
+    assert first.channel_outcomes["belief"]["status"] == "stored"
+    assert set(again.channel_outcomes) == set(first.channel_outcomes)
+    for channel in again.channel_outcomes.values():
+        assert channel["status"] == "idempotent" and channel["skip_reason"] == "event_replay"
+        assert channel["attempts"] == [] and channel["stored_count"] == 0
+    # The split service ingress exposes the same no-extraction receipt.
+    assert mem._core.remember_event_begin(KEY, "bob:hi", interlocutor="bob").done[
+        "channel_outcomes"] == again.channel_outcomes
     assert _count(tmp_path, "SELECT COUNT(*) FROM statements") == n
     assert mem.next_seq() == 1
 

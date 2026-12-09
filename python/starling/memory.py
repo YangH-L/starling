@@ -141,6 +141,8 @@ class RememberResult:
     structured_claims_persisted: bool = False
     accepted_by_predicate: dict = field(default_factory=dict)
     rejected_by_predicate: dict = field(default_factory=dict)
+    # Per-call diagnostics include opaque run IDs; keep legacy equality.
+    channel_outcomes: dict = field(default_factory=dict, compare=False)
 
 
 @dataclass
