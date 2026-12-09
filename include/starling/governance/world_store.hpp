@@ -133,7 +133,7 @@ struct WorldRecord {
     std::string retention_group, fork_of_world, fork_of_snapshot;
     std::string settings_json;                                    // 不透明文本，Task 3 定模式
     std::map<std::string, std::string> labels;
-    std::int64_t holders = 0, statements = 0;                     // 统计缓存
+    std::int64_t holders = 0, statements = 0, source_units = 0;       // 统计缓存
     std::string last_write_at, stats_at;
 };
 
@@ -164,6 +164,7 @@ struct NewWorld {
     // holders、statements、last_write_at，stats_at 取 now_iso。没填（create_world）时这几列取默认值（0 / 空串）。
     std::int64_t holders = 0;
     std::int64_t statements = 0;
+    std::int64_t source_units = 0;
     std::string last_write_at;
     bool has_stats = false;
     // 仅测试用：create_populated 算统计之前调用；抛异常即模拟「world_stats 失败」（裁定 R38）。为空时不调用。
@@ -225,6 +226,7 @@ struct WorldStats {
     std::string world_time;           // 见 snapshot_world_time
     std::int64_t holders = 0;         // statements 里该租户的 COUNT(DISTINCT holder_id)
     std::string last_write_at;        // statements 里该租户的 MAX(created_at)；没有行时为空串
+    std::int64_t source_units = 0;    // source_unit_meta 里该租户的 COUNT(*)；表不存在为 0
 };
 // 只读打开 db_path（mode=ro；freeze 见 persistence::ReadOnlyFreeze，裁定 R36：调用方手里有记录时传
 // read_only_freeze_for(rec)，登记前的新目录传 Frozen，其余默认 Shared）。库文件不存在时返回全 0 的统计，不抛异常。

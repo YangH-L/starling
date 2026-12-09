@@ -78,7 +78,8 @@ def test_roundtrip_disappointment(tmp_path):
     )
     try:
         mem.remember(
-            "Xiao Ming wants a computer; on his birthday he receives a bicycle."
+            "Xiao Ming wants a computer; on his birthday he receives a bicycle.",
+            audience=["narrator", "Xiao Ming"],
         )
         mem.tick()
 

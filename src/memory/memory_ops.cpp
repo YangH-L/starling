@@ -8,6 +8,7 @@
 #include <set>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -26,7 +27,9 @@
 #include "starling/extractor/episodic_extractor.hpp"
 #include "starling/governance/tick_load_shedding.hpp"
 #include "starling/governance/write_gate.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/projection/projection_maintainer.hpp"
 #include "starling/replay/replay_scheduler.hpp"
 #include "starling/retrieval/retrieval_planner.hpp"
@@ -56,6 +59,26 @@ RememberOutcome source_missing_outcome(const RememberParams& params) {
     return out;
 }
 
+void validate_remember_params(const RememberParams& params) {
+    if (params.tenant_id.empty() ||
+        persistence::detail::has_disallowed_control_bytes(params.tenant_id)) {
+        throw std::invalid_argument("remember_prepare: tenant_id must be nonempty and valid");
+    }
+    if (params.holder_id.empty() ||
+        params.holder_id.starts_with("__system_tenant__:") ||
+        persistence::detail::has_disallowed_control_bytes(params.holder_id)) {
+        throw std::invalid_argument("remember_prepare: holder_id must be nonempty and valid");
+    }
+    if (persistence::detail::has_disallowed_control_bytes(params.interlocutor)) {
+        throw std::invalid_argument("remember_prepare: interlocutor contains disallowed control bytes");
+    }
+    for (const auto& member : params.audience) {
+        if (persistence::detail::has_disallowed_control_bytes(member)) {
+            throw std::invalid_argument("remember_prepare: audience member contains disallowed control bytes");
+        }
+    }
+}
+
 }  // namespace
 
 std::string engram_source_item_id(std::string_view source_prefix,
@@ -67,6 +90,7 @@ std::string engram_source_item_id(std::string_view source_prefix,
 
 RememberPrepared remember_prepare(persistence::SqliteAdapter& adapter,
                                   const RememberParams& params) {
+    validate_remember_params(params);
     governance::require_write_admission(adapter);   // 门前抛 = 零 DB 写
     evidence::EngramInput engram_input;
     engram_input.tenant_id              = params.tenant_id;
@@ -140,6 +164,7 @@ RememberOutcome remember_commit(persistence::SqliteAdapter& adapter,
                                 const RememberPrepared& prepared,
                                 const extractor::ExtractionLlmResult& llm_result,
                                 const extractor::ValidationPolicy& policy) {
+    validate_remember_params(params);
     RememberOutcome result;
     result.holder_id = params.holder_id;
     result.outcome    = prepared.outcome;
@@ -155,7 +180,7 @@ RememberOutcome remember_commit(persistence::SqliteAdapter& adapter,
     extractor::Extractor extr(adapter.connection(), llm, adapter,
                               /*prompt_template=*/"", policy);
     auto run = extr.persist(prepared.engram_ref, params.holder_id, params.tenant_id,
-                            params.interlocutor, llm_result);
+                            params.interlocutor, llm_result, params.audience);
     result.statement_ids     = std::move(run.accepted_statement_ids);
     result.channel_outcomes.emplace(llm_result.channel, std::move(run.channel_outcome));
     result.extraction_failed = (run.status == extractor::ExtractionRunResult::Status::FAILED);
@@ -250,6 +275,7 @@ RememberOutcome remember_commit_all(
         const RememberPrepared& prepared,
         const RememberLlmBundle& extracted,
         const extractor::ValidationPolicy& policy) {
+    validate_remember_params(params);
     RememberOutcome out;
     out.holder_id = params.holder_id;
     out.outcome = prepared.outcome;
@@ -272,7 +298,7 @@ RememberOutcome remember_commit_all(
         adapter.connection(), llm, adapter, /*prompt_template=*/"");
     auto event_result = episodic.persist(
         out.engram_ref, params.tenant_id, params.holder_id,
-        prepared.created_at_iso8601, extracted.episodic);
+        prepared.created_at_iso8601, extracted.episodic, params.audience);
     out.statement_ids.insert(out.statement_ids.end(),
                              event_result.event_statement_ids.begin(),
                              event_result.event_statement_ids.end());
@@ -844,14 +870,50 @@ EmbedPendingOutcome embed_pending(persistence::SqliteAdapter& adapter,
                                   std::string_view now_iso) {
     auto& conn = adapter.connection();
     EmbedPendingOutcome out;
-    // 每个继续循环的批次至少把一行永久置为 embedded(不再被扫描),积压有限,所以必然终止。
+    // 每个继续循环的批次至少把一行(语句或左脑来源单元)永久置为 embedded(不再被扫描),
+    // 积压有限,所以必然终止。
     while (true) {
         const auto stats = worker.tick_one_batch(conn, now_iso);
         out.embedded += stats.embedded;
         out.failed += stats.failed;
-        if (stats.embedded == 0) {
+        out.source_embedded += stats.source_embedded;
+        out.source_failed += stats.source_failed;
+        if (stats.embedded == 0 && stats.source_embedded == 0) {
             break;
         }
+    }
+    auto count_stmt_exhausted = [&]() -> int {
+        if (!persistence::detail::table_exists(conn.raw(), "statement_vectors") ||
+            !persistence::detail::table_exists(conn.raw(), "statements")) {
+            return 0;
+        }
+        persistence::Stmt query(
+            conn.raw(),
+            "SELECT COUNT(*) FROM statement_vectors v "
+            "JOIN statements s ON s.id = v.stmt_id AND s.tenant_id = v.tenant_id "
+            "WHERE v.status = 'failed' AND v.retry_count >= ?1 "
+            "  AND s.consolidation_state NOT IN ('archived','forgotten')");
+        query.bind(worker.max_retry());
+        return query.step_row() ? sqlite3_column_int(query.raw(), 0) : 0;
+    };
+    auto count_source_exhausted = [&]() -> int {
+        if (!persistence::detail::table_exists(conn.raw(), "source_unit_vectors") ||
+            !persistence::detail::table_exists(conn.raw(), "engrams")) {
+            return 0;
+        }
+        persistence::Stmt query(
+            conn.raw(),
+            "SELECT COUNT(*) FROM source_unit_vectors v "
+            "JOIN engrams e ON e.id = v.engram_ref AND e.tenant_id = v.tenant_id "
+            "WHERE v.status = 'failed' AND v.retry_count >= ?1 "
+            "  AND e.erased_at IS NULL AND e.retention_mode = 'audit_retain' "
+            "  AND e.payload_inline IS NOT NULL");
+        query.bind(worker.max_retry());
+        return query.step_row() ? sqlite3_column_int(query.raw(), 0) : 0;
+    };
+    out.exhausted = count_stmt_exhausted();
+    if (worker.has_source_index()) {
+        out.source_exhausted = count_source_exhausted();
     }
     return out;
 }
@@ -887,6 +949,18 @@ ClearTenantOutcome clear_tenant(persistence::SqliteAdapter& adapter,
         Step{.table = "source_documents", .sql = "DELETE FROM source_documents WHERE tenant_id=?1"},
         // 0038:写入收据。engram_ref 只是文本列,无外键,排在哪里都不影响删除顺序。
         Step{.table = "events", .sql = "DELETE FROM events WHERE tenant_id=?1"},
+        // 0041: 左脑共享感知写入幂等收据。与 events 同等正交，无外键。
+        Step{.table = "shared_source_events",
+             .sql = "DELETE FROM shared_source_events WHERE tenant_id=?1",},
+        // 0042: 读水位线、历史承诺状态迁移表、回填未决账本、zvec 后备成员表。
+        Step{.table = "holder_read_cutoffs",
+             .sql = "DELETE FROM holder_read_cutoffs WHERE tenant_id=?1",},
+        Step{.table = "source_unit_backfill_unresolved",
+             .sql = "DELETE FROM source_unit_backfill_unresolved WHERE tenant_id=?1",},
+        Step{.table = "commitment_transitions",
+             .sql = "DELETE FROM commitment_transitions WHERE tenant_id=?1",},
+        Step{.table = "zvec_vectors",
+             .sql = "DELETE FROM zvec_vectors WHERE tenant_id=?1",},
         // 0037：左脑原文元数据与派生向量，均引用 engrams 故必须排在它之前。
         Step{.table = "source_unit_vectors",
              .sql = "DELETE FROM source_unit_vectors WHERE tenant_id=?1",},
@@ -962,14 +1036,17 @@ ClearTenantOutcome clear_tenant(persistence::SqliteAdapter& adapter,
     {
         persistence::TransactionGuard transaction(conn);
         if (index != nullptr) {
-            persistence::Stmt select_ids(
-                conn.raw(), "SELECT stmt_id FROM statement_vectors WHERE tenant_id=?1");
+            const bool has_zvec_vectors =
+                persistence::detail::table_exists(conn.raw(), "zvec_vectors");
+            const char* id_sql = has_zvec_vectors
+                ? "SELECT stmt_id FROM statement_vectors WHERE tenant_id=?1 "
+                  "UNION SELECT stmt_id FROM zvec_vectors WHERE tenant_id=?1"
+                : "SELECT stmt_id FROM statement_vectors WHERE tenant_id=?1";
+            persistence::Stmt select_ids(conn.raw(), id_sql);
             select_ids.bind(tenant_id);
             while (select_ids.step_row()) {
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                const auto* stmt_id = reinterpret_cast<const char*>(
-                    sqlite3_column_text(select_ids.raw(), 0));
-                if (stmt_id != nullptr) { vector_ids.emplace_back(stmt_id); }
+                const std::string sid = persistence::detail::column_text_exact(select_ids.raw(), 0);
+                if (!sid.empty()) { vector_ids.push_back(sid); }
             }
         }
         for (const auto& step : kSteps) {
@@ -984,13 +1061,44 @@ ClearTenantOutcome clear_tenant(persistence::SqliteAdapter& adapter,
     }
     // 外部索引非事务性:只在 SQLite 提交后动它,回滚时不会出现「行在、向量没了」。
     if (index != nullptr) {
+        std::unordered_set<std::string> failed_stmt_ids;
         for (const auto& stmt_id : vector_ids) {
             try {
                 index->remove(conn, stmt_id, tenant_id);
                 ++out.vectors_removed;
             } catch (const std::exception&) {
                 ++out.vector_remove_failed;
+                failed_stmt_ids.insert(stmt_id);
             }
+        }
+        if (!vector_ids.empty() && persistence::detail::table_exists(conn.raw(), "zvec_vectors") &&
+            persistence::detail::column_exists(conn.raw(), "zvec_vectors", "deleted")) {
+            if (failed_stmt_ids.empty()) {
+                persistence::Stmt cleanup_tombstones(
+                    conn.raw(), "DELETE FROM zvec_vectors WHERE tenant_id=?1 AND deleted=1");
+                cleanup_tombstones.bind(tenant_id);
+                cleanup_tombstones.step_done();
+            } else {
+                persistence::Stmt del_one(
+                    conn.raw(),
+                    "DELETE FROM zvec_vectors WHERE tenant_id=?1 AND stmt_id=?2 AND deleted=1");
+                for (const auto& sid : vector_ids) {
+                    if (!failed_stmt_ids.contains(sid)) {
+                        sqlite3_reset(del_one.raw());
+                        del_one.bind(tenant_id, sid);
+                        del_one.step_done();
+                    }
+                }
+            }
+        }
+        std::size_t ext_failed = 0;
+        try {
+            out.vectors_removed += static_cast<std::int64_t>(
+                index->clear_tenant_external(tenant_id, &ext_failed, &failed_stmt_ids));
+            out.vector_remove_failed += static_cast<std::int64_t>(ext_failed);
+        } catch (const std::exception&) {
+            out.vector_remove_failed +=
+                static_cast<std::int64_t>(ext_failed > 0 ? ext_failed : 1U);
         }
     }
     return out;
@@ -1051,6 +1159,7 @@ bool integrity_ok(const std::filesystem::path& path) {
                 (raw != nullptr ? sqlite3_errmsg(raw) : "alloc failure"),
             code);
     }
+    persistence::register_sqlite_functions(handle.get());
     persistence::Stmt check(handle.get(), "PRAGMA integrity_check");
     if (!check.step_row()) { return false; }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)

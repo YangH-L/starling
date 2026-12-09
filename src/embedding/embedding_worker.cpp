@@ -15,6 +15,7 @@
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "starling/vector/pattern_separator.hpp"
 #include "starling/vector/vector_math.hpp"
 #include "starling/vector/source_vector_index.hpp"
@@ -95,8 +96,7 @@ struct PendingRow {
 };
 
 std::string col_text(sqlite3_stmt* s, int i) {
-    const char* t = reinterpret_cast<const char*>(sqlite3_column_text(s, i));
-    return t ? t : "";
+    return persistence::detail::column_text_exact(s, i);
 }
 
 // Mark a transient embed failure: UPSERT status='failed', bump retry_count.
@@ -208,6 +208,7 @@ EmbeddingHealth frozen_embedding_health(const std::filesystem::path& path, int d
     const int code = sqlite3_open_v2(uri.c_str(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr);
     persistence::SqliteHandle db(raw);
     if (code != SQLITE_OK) throw make_sqlite_error(db.get(), "embedding health: frozen open");
+    persistence::register_sqlite_functions(db.get());
     return read_health(db.get(), dim, model, max_retry);
 }
 
@@ -475,9 +476,13 @@ EmbeddingStats EmbeddingWorker::tick_source_units(persistence::Connection& conn,
     std::vector<SourcePending> pending;
     {
         const char* sql =
-            "SELECT tenant_id, engram_ref, clause_id FROM source_unit_vectors"
-            " WHERE status = 'pending' OR (status = 'failed' AND retry_count < ?1)"
-            " ORDER BY tenant_id, engram_ref, clause_id LIMIT ?2";
+            "SELECT v.tenant_id, v.engram_ref, v.clause_id "
+            "FROM source_unit_vectors v "
+            "JOIN engrams e ON e.id = v.engram_ref AND e.tenant_id = v.tenant_id "
+            "WHERE (v.status = 'pending' OR (v.status = 'failed' AND v.retry_count < ?1)) "
+            "  AND e.erased_at IS NULL AND e.retention_mode = 'audit_retain' "
+            "  AND e.payload_inline IS NOT NULL "
+            "ORDER BY v.tenant_id, v.engram_ref, v.clause_id LIMIT ?2";
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK) {
             throw make_sqlite_error(conn.raw(), "embedding_worker: source scan prepare");
@@ -559,39 +564,111 @@ EmbeddingStats EmbeddingWorker::tick_source_units(persistence::Connection& conn,
         ++stats.source_failed;
     };
 
-    // 4. 逐条嵌入并写回。
+    const auto json_string_or = [](const nlohmann::json& obj, const char* key,
+                                 std::string_view fallback = {}) {
+        const auto found_key = obj.find(key);
+        if (found_key != obj.end() && found_key->is_string()) {
+            return found_key->get<std::string>();
+        }
+        return std::string(fallback);
+    };
+
+    // 4. 先解析本批待嵌入单元的原文与元数据；payload 损坏或文本为空的单元直接标记失败，
+    // 不混入批量请求。
+    struct EmbeddableUnit {
+        SourcePending row;
+        starling::vector::SourceUnitMeta meta;
+        std::string text;
+    };
+    std::vector<EmbeddableUnit> embeddable;
+    embeddable.reserve(pending.size());
+    std::vector<std::string> texts;
+    texts.reserve(pending.size());
+
     for (const auto& row : pending) {
         const auto units = units_for(row);
         const auto found = std::ranges::find_if(units, [&](const nlohmann::json& unit) {
-            return unit.value("clause_id", std::string()) == row.clause_id;
+            return json_string_or(unit, "clause_id") == row.clause_id;
         });
         if (found == units.end()) {
             mark_source_failed(row);   // unit 已不在 payload 里（擦除/重建中）
             continue;
         }
-        // v3 用 utterance，v1/v2 用 text；两者取其一，缺了就用整行原文。
-        std::string text = found->value("utterance", std::string());
+        // v3/v4 用 utterance，v1/v2 用 text；两者取其一，缺了就判失败。
+        std::string text = json_string_or(*found, "utterance");
         if (text.empty()) {
-            text = found->value("text", std::string());
+            text = json_string_or(*found, "text");
         }
         if (text.empty()) {
             mark_source_failed(row);
             continue;
         }
+        starling::vector::SourceUnitMeta meta;
+        meta.speaker = json_string_or(*found, "speaker");
+        meta.session_id = json_string_or(*found, "session_id");
+        meta.observed_at = json_string_or(*found, "observed_at");
+        meta.provenance = json_string_or(*found, "provenance", "source_time");
+        texts.push_back(text);
+        embeddable.push_back(EmbeddableUnit{
+            .row = row,
+            .meta = std::move(meta),
+            .text = std::move(text),
+        });
+    }
+    if (embeddable.empty()) {
+        return stats;
+    }
+
+    // 5. 批量嵌入（与 tick_one_batch 对齐的双层退避）：
+    //    - 瞬态端点错误（EmbeddingError：429/5xx/network）整批标失败并递增重试，不发逐行风暴；
+    //    - 永久/结构性批失败或返回条数不匹配，退回逐行 embed() 隔离毒单元。
+    std::vector<std::optional<EmbeddingResult>> embeds(embeddable.size());
+    bool batched = false;
+    try {
+        std::vector<EmbeddingResult> results = embedder_.embed_batch(texts);
+        if (results.size() == embeddable.size()) {
+            for (std::size_t pos = 0; pos < results.size(); ++pos) {
+                embeds[pos] = std::move(results[pos]);
+            }
+            batched = true;
+        }
+    } catch (const EmbeddingError&) {
+        for (const auto& item : embeddable) {
+            mark_source_failed(item.row);
+        }
+        return stats;
+    } catch (const std::exception&) {
+        batched = false;
+    }
+    if (!batched) {
+        for (std::size_t pos = 0; pos < embeddable.size(); ++pos) {
+            try {
+                embeds[pos] = embedder_.embed(std::string_view(embeddable[pos].text));
+            } catch (const std::exception&) {
+                mark_source_failed(embeddable[pos].row);
+            }
+        }
+    }
+
+    // 6. 写回嵌入成功的单元。
+    for (std::size_t pos = 0; pos < embeddable.size(); ++pos) {
+        const auto& maybe_result = embeds[pos];
+        if (!maybe_result.has_value()) {
+            continue;
+        }
+        const auto& item = embeddable[pos];
+        const EmbeddingResult& result = *maybe_result;
+        starling::vector::SourceUnitKey key;
+        key.tenant_id = item.row.tenant_id;
+        key.engram_ref = item.row.engram_ref;
+        key.clause_id = item.row.clause_id;
         try {
-            const EmbeddingResult result = embedder_.embed(std::string_view(text));
-            starling::vector::SourceUnitKey key;
-            key.tenant_id = row.tenant_id;
-            key.engram_ref = row.engram_ref;
-            key.clause_id = row.clause_id;
-            starling::vector::SourceUnitMeta meta;
-            meta.speaker = found->value("speaker", std::string());
-            meta.session_id = found->value("session_id", std::string());
-            meta.observed_at = found->value("observed_at", std::string());
-            source_index_->upsert(conn, key, meta, result.vector, result.model, result.dim);
+            source_index_->upsert(conn, key, item.meta, result.vector, result.model, result.dim);
             ++stats.source_embedded;
+        } catch (const persistence::SqliteError&) {
+            throw;
         } catch (const std::exception&) {
-            mark_source_failed(row);
+            mark_source_failed(item.row);
         }
     }
     return stats;

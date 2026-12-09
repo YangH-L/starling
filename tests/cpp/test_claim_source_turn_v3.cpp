@@ -133,4 +133,46 @@ TEST(ClaimContractV3, DuplicateAudienceMembersCollapsed) {
     EXPECT_EQ(units[0]["audience"].size(), 2u);
 }
 
+TEST(ClaimContractV3, DecodesSchema40StoredV3WithoutTimezoneWhileRejectingOnWrite) {
+    auto bad_write = v3_turn();
+    bad_write["observed_at"] = "2026-05-26T10:00:00";
+    EXPECT_THROW(claim_source_turn_payload(Json::array({bad_write}).dump(), false), std::runtime_error);
+
+    const std::string stored_v3 =
+        "@starling/source-turn-v3 {\"speaker\":\"alice\",\"text\":\"archived s40\","
+        "\"audience\":[\"alice\",\"bob\"],\"session_id\":\"scene-s40\",\"turn_index\":0,"
+        "\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-05-26T10:00:00\"}";
+    const auto units = Json::parse(claim_source_units(stored_v3));
+    ASSERT_EQ(units.size(), 1u);
+    EXPECT_EQ(units[0]["observed_at"], "2026-05-26T10:00:00");
+    EXPECT_EQ(units[0]["utterance"], "archived s40");
+}
+
+TEST(ClaimContractV3, PreservesNineFractionalNanosecondDigitsInObservedAt) {
+    auto t1 = v3_turn();
+    t1["observed_at"] = "2026-06-01T02:00:00.123456789Z";
+    auto t2 = v3_turn();
+    t2["turn_index"] = 4;
+    t2["observed_at"] = "9999-12-31T23:59:59.5Z";
+    const auto payload = claim_source_turn_payload(Json::array({t1, t2}).dump(), false);
+    const auto units = Json::parse(claim_source_units(payload));
+    ASSERT_EQ(units.size(), 2u);
+    EXPECT_EQ(units[0]["observed_at"], "2026-06-01T02:00:00.123456789Z");
+    EXPECT_EQ(units[1]["observed_at"], "9999-12-31T23:59:59.5Z");
+}
+
+TEST(ClaimContractV3, StoredEscapedNulOnTurnZeroDoesNotBreakSecondTurnDecode) {
+    const std::string stored_two_turns =
+        "@starling/source-turn-v3 {\"speaker\":\"alice\",\"text\":\"turn\\u0000zero\","
+        "\"audience\":[\"alice\",\"bob\"],\"session_id\":\"s-nul\",\"turn_index\":0,"
+        "\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-05-20T14:30:00\"}\n"
+        "@starling/source-turn-v3 {\"speaker\":\"bob\",\"text\":\"clean turn one\","
+        "\"audience\":[\"alice\",\"bob\"],\"session_id\":\"s-nul\",\"turn_index\":1,"
+        "\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-05-20T14:31:00\"}";
+    const auto units = Json::parse(claim_source_units(stored_two_turns));
+    ASSERT_EQ(units.size(), 2u);
+    EXPECT_EQ(units[0]["utterance"].get<std::string>(), std::string("turn\0zero", 9));
+    EXPECT_EQ(units[1]["utterance"].get<std::string>(), "clean turn one");
+}
+
 }  // namespace starling::extractor

@@ -21,6 +21,7 @@
 #include "starling/vector/source_vector_index.hpp"
 
 #include <memory>
+#include <stdexcept>
 
 namespace starling::retrieval {
 
@@ -64,6 +65,10 @@ struct PlannerQuery {
     AbstentionConfig abstention;
     std::optional<TemporalEvidenceRequest> temporal_evidence; // 默认关闭，只读来源顺序视图。
     std::optional<SourceLaneDeps>          source_lane;       // 默认 nullopt = 左脑关闭
+    bool include_volatile = false;
+    bool filter_source_by_tau = false;
+    bool strict_semantic = false;
+    bool use_holder_cutoff = false;
 };
 
 struct PlannerEntryOut {
@@ -85,6 +90,13 @@ struct SourceEntryOut {
     double      score = 0.0;      // 余弦相似度，不是 RRF 分
     double      rrf_score = 0.0;
     std::int64_t rrf_rank = 0;
+    std::string content_id;       // 64-hex deterministic source unit identity
+};
+
+class RecallDegradedError : public std::runtime_error {
+ public:
+    explicit RecallDegradedError(const std::string& what)
+        : std::runtime_error(what) {}
 };
 
 // 左脑 lane 的配置校验；不合法即 throw std::invalid_argument。

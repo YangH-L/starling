@@ -1,5 +1,8 @@
 #pragma once
+#include <cstddef>
+#include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/retrieval/semantic_retriever.hpp"
@@ -14,9 +17,60 @@ std::string grounded_source_answer_prompt(const std::string& question,
 std::string compact_source_answer_prompt(const std::string& question,
                                         const std::string& source_block);
 
+// Deterministic 64-char lowercase hex SHA-256 identity of a source unit.
+std::string source_unit_content_id(std::string_view session_id,
+                                   std::int64_t turn_index,
+                                   std::string_view speaker,
+                                   std::string_view text,
+                                   const std::vector<std::string>& sorted_audience,
+                                   std::string_view observed_at,
+                                   std::string_view provenance);
+
+// Legacy compatibility variant that hashes the raw stored observed_at string
+// without normalizing explicit timezone offsets or fractional precision.
+std::string legacy_raw_source_unit_content_id(std::string_view session_id,
+                                              std::int64_t turn_index,
+                                              std::string_view speaker,
+                                              std::string_view text,
+                                              const std::vector<std::string>& sorted_audience,
+                                              std::string_view observed_at,
+                                              std::string_view provenance);
+
+struct SourceTurnRetainStats {
+    std::size_t documents = 0;
+    std::size_t turns = 0;
+    std::size_t audience_rows = 0;
+    std::vector<std::string> engram_refs;
+    std::vector<std::string> unit_content_ids;
+};
+
+SourceTurnRetainStats retain_source_turns_stats(
+    persistence::SqliteAdapter& adapter,
+    const std::string& tenant_id,
+    const std::vector<std::string>& allowed_holders,
+    const std::string& turns_json,
+    const std::string& created_at,
+    bool preserve_invalid_time = false,
+    bool allow_observer_only = false,
+    const std::string& required_holder = {});
+
+// Pre-expanded variant used by shared source event intake after group:* tokens
+// have been resolved and persisted once, guaranteeing no second group expansion.
+SourceTurnRetainStats retain_preexpanded_source_turns_stats(
+    persistence::SqliteAdapter& adapter,
+    const std::string& tenant_id,
+    const std::vector<std::string>& allowed_holders,
+    const std::string& turns_json,
+    const std::string& created_at,
+    bool preserve_invalid_time = false,
+    bool allow_observer_only = false,
+    const std::string& required_holder = {});
+
 std::string retain_source_turns(persistence::SqliteAdapter& adapter,
     const std::string& tenant_id, const std::vector<std::string>& allowed_holders,
-    const std::string& turns_json, const std::string& created_at, bool preserve_invalid_time = false);
+    const std::string& turns_json, const std::string& created_at,
+    bool preserve_invalid_time = false, bool allow_observer_only = false,
+    const std::string& required_holder = {});
 
 // Return the tenant-scoped holder allowlist used by observer evaluations.
 // The SQL enumeration stays native so Python bindings do not reimplement

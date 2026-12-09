@@ -12,9 +12,9 @@ def test_grounding_end_to_end():
     m = Memory.open(db, agent="self", tenant_id="default",
                     llm=make_stub_llm(default_response=_JSON))
     # self asserts (statement.written queued; holder=self, scope_parties={bob,self})
-    m.remember("I think Bob is responsible for auth.", interlocutor="bob")
+    m.remember("I think Bob is responsible for auth.", interlocutor="bob", audience=["self", "bob"])
     # bob restates the SAME proposition with DISTINCT text (holder=bob → other party)
-    m.remember("Yes, Bob handles authentication.", holder="bob", interlocutor="self")
+    m.remember("Yes, Bob handles authentication.", holder="bob", interlocutor="self", audience=["self", "bob"])
     # flush the subscriber: S1 assert(asserted_unack) → S2 same-prop other-party → acknowledge(grounded) + rebuild
     m.tick("2026-06-06T10:00:00Z")
     ws = m.render_working_set("bob")

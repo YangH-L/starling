@@ -18,6 +18,7 @@
 #include "starling/persistence/sqlite_helpers.hpp"
 #include "starling/persistence/connection.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 
 #include <sqlite3.h>
 
@@ -47,22 +48,25 @@ using starling::persistence::StmtHandle;
 // event_time_end (spec §10: "用 observed_at + 默认窗口"). 24h.
 constexpr int kDefaultDeadlineWindowMinutes = 24 * 60;
 
-// Add minutes to an ISO-8601 UTC timestamp (mirrors plastic_window.cpp). Returns
-// the input unchanged if it doesn't parse, so a malformed observed_at can't crash.
+// Add minutes to an ISO-8601 timestamp while preserving offsets and subsecond
+// fractions. Returns the input unchanged if it doesn't parse.
 std::string add_minutes_to_iso(const std::string& iso, int minutes) {
-    std::tm tm{};
-    int y, mo, d, h, mi, s;
-    if (std::sscanf(iso.c_str(), "%d-%d-%dT%d:%d:%dZ",
-                    &y, &mo, &d, &h, &mi, &s) != 6)
+    const auto norm = persistence::normalize_utc_timestamp(iso, /*require_tz=*/false);
+    if (!norm.has_value()) {
         return iso;
-    tm.tm_year = y - 1900; tm.tm_mon = mo - 1; tm.tm_mday = d;
-    tm.tm_hour = h; tm.tm_min = mi; tm.tm_sec = s;
-    std::time_t epoch = timegm(&tm) + static_cast<std::time_t>(minutes) * 60;
-    std::tm out{};
-    gmtime_r(&epoch, &out);
-    return std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-                       out.tm_year + 1900, out.tm_mon + 1, out.tm_mday,
-                       out.tm_hour, out.tm_min, out.tm_sec);
+    }
+    if (const auto shifted = persistence::shift_utc_timestamp(
+            *norm, static_cast<std::int64_t>(minutes) * 60, /*require_tz=*/false)) {
+        return *shifted;
+    }
+    if (minutes >= 0) {
+        constexpr std::string_view kMaxUtc = "9999-12-31T23:59:59.999999999Z";
+        if (persistence::try_compare_timestamps(*norm, kMaxUtc).value_or(0) >= 0) {
+            return {};
+        }
+        return std::string(kMaxUtc);
+    }
+    return "0001-01-01T00:00:00Z";
 }
 
 // 32 random hex chars for new trigger ids (mirrors arbitration.cpp).
@@ -289,7 +293,10 @@ std::vector<ExpiredCommitment> collect_expired_active_commitments(
     std::vector<ExpiredCommitment> rows;
     const char* sql =
         "SELECT stmt_id, tenant_id FROM commitments "
-        "WHERE state='ACTIVE' AND deadline IS NOT NULL AND deadline <= ?";
+        "WHERE state='ACTIVE' AND deadline IS NOT NULL AND deadline <> '' "
+        "AND starling_ts_key(?1) IS NOT NULL "
+        "AND starling_ts_key(deadline) IS NOT NULL "
+        "AND starling_ts_key(deadline) <= starling_ts_key(?1)";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
         return rows;
@@ -330,14 +337,25 @@ CommitmentStateRow read_commitment_state(persistence::Connection& conn,
     return r;
 }
 
-// Mark a trigger fired.
-void mark_trigger_fired(persistence::Connection& conn, std::string_view id) {
-    const char* sql = "UPDATE commitment_triggers SET status='fired' WHERE id=?";
+// Mark a trigger fired along with its exact firing timestamp when column is present.
+void mark_trigger_fired(persistence::Connection& conn,
+                        std::string_view trigger_id,
+                        std::string_view now_iso) {
+    const bool has_fired_at =
+        persistence::detail::column_exists(conn.raw(), "commitment_triggers", "fired_at");
+    const char* sql = has_fired_at
+        ? "UPDATE commitment_triggers SET status='fired', fired_at=?1 WHERE id=?2"
+        : "UPDATE commitment_triggers SET status='fired' WHERE id=?1";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(conn.raw(), sql, -1, &raw, nullptr) != SQLITE_OK)
         return;
     StmtHandle h(raw);
-    bind_sv(h.get(), 1, id);
+    if (has_fired_at) {
+        bind_sv(h.get(), 1, now_iso);
+        bind_sv(h.get(), 2, trigger_id);
+    } else {
+        bind_sv(h.get(), 1, trigger_id);
+    }
     sqlite3_step(h.get());
 }
 
@@ -431,7 +449,7 @@ void PolicyEngine::run_post_write(persistence::Connection& conn,
             if (evaluate_trigger(conn, t.kind, t.spec_json, tctx)) {
                 emit_event(conn, "commitment.fire", t.commitment_stmt_id,
                            t.commitment_stmt_id, t.tenant_id, "{}");
-                mark_trigger_fired(conn, t.id);
+                mark_trigger_fired(conn, t.id, now_iso);
             }
         }
     }
@@ -455,7 +473,7 @@ PolicyTickStats PolicyEngine::tick(persistence::Connection& conn,
             if (evaluate_trigger(conn, "time", t.spec_json, tctx)) {
                 emit_event(conn, "commitment.fire", t.commitment_stmt_id,
                            t.commitment_stmt_id, t.tenant_id, "{}");
-                mark_trigger_fired(conn, t.id);
+                mark_trigger_fired(conn, t.id, now_iso);
                 ++stats.fired;
             }
         }

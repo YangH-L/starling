@@ -31,17 +31,17 @@ def _seed_multi_holder(db_path: str) -> None:
             "subject_kind,subject_id,predicate,object_kind,object_value,"
             "canonical_object_hash,canonical_object_hash_version,modality,"
             "polarity,confidence,observed_at,salience,affect_json,activation,"
-            "last_accessed,provenance,evidence_json,consolidation_state,"
+            "last_accessed,provenance,evidence_json,perceived_by_json,consolidation_state,"
             "review_status,nesting_depth,created_at,updated_at) VALUES("
             "'BOB1','default','bob','FIRST_PERSON','entity','launch','status',"
             "'str','on track','h-bob1','v1','BELIEVES','POS',0.8,?,0.6,'{}',"
-            "0.0,?,'user_input','[{\"engram_id\":\"eng-b1\"}]','consolidated',"
+            "0.0,?,'user_input','[{\"engram_id\":\"eng-b1\"}]','[\"alice\",\"bob\"]','consolidated',"
             "'approved',0,?,?)", (NOW, NOW, NOW, NOW))
         conn.execute(
             "INSERT INTO bus_events(event_id,tenant_id,event_type,primary_id,"
             "aggregate_id,outbox_sequence,idempotency_key,payload_json,created_at)"
             " VALUES('ev-bob1','default','statement.written','BOB1','BOB1',"
-            "900001,'ik-bob1','{\"stmt_id\":\"BOB1\",\"engram_ref_id\":\"eng-b1\"}',?)",
+            "900001,'ik-bob1','{\"stmt_id\":\"BOB1\",\"engram_ref_id\":\"eng-b1\",\"audience_authoritative\":true}',?)",
             (NOW,))
         conn.commit()
     finally:
@@ -53,20 +53,20 @@ _STMT_COLS = (
     "predicate,object_kind,object_value,canonical_object_hash,"
     "canonical_object_hash_version,modality,polarity,confidence,observed_at,"
     "salience,affect_json,activation,last_accessed,provenance,evidence_json,"
-    "consolidation_state,review_status,nesting_depth,created_at,updated_at"
+    "perceived_by_json,consolidation_state,review_status,nesting_depth,created_at,updated_at"
 )
 
 
 def _ins_stmt(conn, *, id, holder, subject_kind, subject_id, object_kind,
-              object_value, depth, observed):
+              object_value, depth, observed, perceived_by='["alice","bob"]'):
     """Insert one consolidated/approved statement row."""
     conn.execute(
         f"INSERT INTO statements({_STMT_COLS}) VALUES("
         "?,?,?,'FIRST_PERSON',?,?,'believes',?,?,?,'v1','BELIEVES','POS',0.8,?,"
-        "0.6,'{}',0.0,?,'user_input',?,'consolidated','approved',?,?,?)",
+        "0.6,'{}',0.0,?,'user_input',?,?,'consolidated','approved',?,?,?)",
         (id, "default", holder, subject_kind, subject_id, object_kind,
          object_value, "h-" + id, observed, observed,
-         '[{"engram_id":"eng-' + id + '"}]', depth, observed, observed))
+         '[{"engram_id":"eng-' + id + '"}]', perceived_by, depth, observed, observed))
 
 
 def _seed_partner_depth2_chain(db_path: str) -> None:
@@ -93,11 +93,17 @@ def _seed_partner_depth2_chain(db_path: str) -> None:
         _ins_stmt(conn, id="D2", holder="bob", subject_kind="cognizer",
                   subject_id="peer", object_kind="statement", object_value="D1",
                   depth=2, observed="2026-06-12T09:02:00Z")
+        for eid, ts in (("eng-DL0", "2026-06-12T09:00:30Z"),
+                        ("eng-D1", "2026-06-12T09:01:00Z")):
+            conn.execute(
+                "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel) "
+                "VALUES(?,?,?,?,?,'default')",
+                (f"alice:{eid}", "default", "alice", eid, ts))
         conn.execute(
             "INSERT INTO bus_events(event_id,tenant_id,event_type,primary_id,"
             "aggregate_id,outbox_sequence,idempotency_key,payload_json,created_at)"
             " VALUES('ev-d2','default','statement.written','D2','D2',"
-            "900001,'ik-d2','{\"stmt_id\":\"D2\",\"engram_ref_id\":\"eng-D2\"}',?)",
+            "900001,'ik-d2','{\"stmt_id\":\"D2\",\"engram_ref_id\":\"eng-D2\",\"audience_authoritative\":true}',?)",
             (NOW,))
         conn.commit()
     finally:
@@ -130,11 +136,18 @@ def _seed_partner_depth3_chain(db_path: str) -> None:
         _ins_stmt(conn, id="T3", holder="bob", subject_kind="cognizer",
                   subject_id="peer", object_kind="statement", object_value="T2",
                   depth=3, observed="2026-06-12T09:03:00Z")
+        for eid, ts in (("eng-TL0", "2026-06-12T09:00:30Z"),
+                        ("eng-T1", "2026-06-12T09:01:00Z"),
+                        ("eng-T2", "2026-06-12T09:02:00Z")):
+            conn.execute(
+                "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel) "
+                "VALUES(?,?,?,?,?,'default')",
+                (f"alice:{eid}", "default", "alice", eid, ts))
         conn.execute(
             "INSERT INTO bus_events(event_id,tenant_id,event_type,primary_id,"
             "aggregate_id,outbox_sequence,idempotency_key,payload_json,created_at)"
             " VALUES('ev-t3','default','statement.written','T3','T3',"
-            "900001,'ik-t3','{\"stmt_id\":\"T3\",\"engram_ref_id\":\"eng-T3\"}',?)",
+            "900001,'ik-t3','{\"stmt_id\":\"T3\",\"engram_ref_id\":\"eng-T3\",\"audience_authoritative\":true}',?)",
             (NOW,))
         conn.commit()
     finally:

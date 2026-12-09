@@ -106,6 +106,7 @@ add_executable(starling_tests
     test_rate_limiter_tom.cpp
     test_depth_estimator_cache.cpp
     test_mentalizing.cpp
+    test_mentalizing_visible.cpp
     test_faux_pas.cpp
     test_belief_tracker.cpp
     test_forgetting_curve.cpp
@@ -160,6 +161,7 @@ add_executable(starling_tests
     test_working_set.cpp
     test_memory_ops.cpp
     test_memory_events.cpp
+    test_shared_source_events.cpp
     test_memory_digest.cpp
     test_converse_phases.cpp
     test_remember_phases.cpp
@@ -175,6 +177,7 @@ add_executable(starling_tests
     test_planner_source_lane.cpp
     test_evidence_answer.cpp
     test_tom_second_order.cpp
+    test_second_order_multi.cpp
     test_store_foundation.cpp
     test_statement_store.cpp
     test_meta_store.cpp

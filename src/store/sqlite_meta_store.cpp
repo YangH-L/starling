@@ -12,6 +12,7 @@ namespace starling::store {
 
 using persistence::StmtHandle;
 using persistence::detail::bind_sv;
+using persistence::detail::column_text_exact;
 using persistence::detail::make_sqlite_error;
 
 namespace {
@@ -27,8 +28,7 @@ constexpr const char* kCols =
 
 retrieval::StatementRow read_row(sqlite3_stmt* h) {
     auto t = [&](int i) -> std::string {
-        const auto* p = sqlite3_column_text(h, i);
-        return p ? std::string(reinterpret_cast<const char*>(p)) : std::string();
+        return column_text_exact(h, i);
     };
     retrieval::StatementRow r;
     r.id = t(0); r.tenant_id = t(1); r.holder_id = t(2); r.holder_perspective = t(3);
@@ -109,17 +109,39 @@ std::vector<retrieval::StatementRow> SqliteMetaStore::query_statements(
         sql += " AND salience >= ?";
         binds.push_back(std::to_string(f.salience_ge));
     }
+    if (!f.holder_id.empty()) {
+        sql += " AND (perceived_by_json IS NULL OR perceived_by_json = ''"
+               "      OR (json_valid(perceived_by_json) AND json_type(perceived_by_json) = 'array'"
+               "          AND (json_array_length(perceived_by_json) = 0"
+               "               OR EXISTS (SELECT 1 FROM json_each(perceived_by_json) AS _pb"
+               "                          WHERE _pb.value = ?))))";
+        binds.push_back(f.holder_id);
+    }
     if (!f.as_of_iso8601.empty()) {
-        sql += " AND (valid_from IS NULL OR valid_from <= ?)"
-               " AND (valid_to   IS NULL OR valid_to   >  ?)";
+        sql += " AND starling_ts_key(?) IS NOT NULL"
+               " AND (observed_at IS NULL OR observed_at = ''"
+               "      OR (starling_ts_key(observed_at) IS NOT NULL AND starling_ts_key(observed_at) <= starling_ts_key(?)))"
+               " AND (valid_from IS NULL OR valid_from = ''"
+               "      OR (starling_ts_key(valid_from) IS NOT NULL AND starling_ts_key(valid_from) <= starling_ts_key(?)))"
+               " AND (valid_to IS NULL OR valid_to = ''"
+               "      OR (starling_ts_key(valid_to) IS NOT NULL AND starling_ts_key(valid_to) > starling_ts_key(?)))";
+        binds.push_back(f.as_of_iso8601);
+        binds.push_back(f.as_of_iso8601);
         binds.push_back(f.as_of_iso8601);
         binds.push_back(f.as_of_iso8601);
     }
     // order_by 白名单(防注入:只接受固定值)。
     if (f.order_by == "observed_at ASC" || f.order_by == "observed_at DESC" ||
         f.order_by == "salience DESC"   || f.order_by == "created_at ASC" ||
-        f.order_by == "salience DESC, created_at ASC")
-        sql += " ORDER BY " + f.order_by;
+        f.order_by == "salience DESC, created_at ASC") {
+        if (f.order_by == "observed_at ASC") {
+            sql += " ORDER BY starling_ts_key(observed_at) ASC, observed_at ASC";
+        } else if (f.order_by == "observed_at DESC") {
+            sql += " ORDER BY starling_ts_key(observed_at) DESC, observed_at DESC";
+        } else {
+            sql += " ORDER BY " + f.order_by;
+        }
+    }
     if (f.limit > 0) sql += " LIMIT " + std::to_string(f.limit);
 
     sqlite3_stmt* raw = nullptr;

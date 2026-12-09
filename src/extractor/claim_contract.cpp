@@ -1,4 +1,6 @@
 #include "starling/extractor/claim_contract.hpp"
+#include "starling/persistence/sqlite_helpers.hpp"
+#include "starling/persistence/timestamp_util.hpp"
 #include "claim_scope.hpp"
 #include "starling/extractor/extractor.hpp"
 #include "starling/crypto/sha256.hpp"
@@ -7,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <regex>
 #include <ranges>
 #include <set>
@@ -123,18 +126,33 @@ constexpr std::string_view tolerant_turn_prefix = "@starling/source-turn-v2 ";
 // v3（形态 S）：新增必填 audience / session_id / turn_index / provenance，
 // 使听众成为写入即固定的权威元数据。旧 v1/v2 仍可解析（audience 回填为 {speaker}）。
 constexpr std::string_view turns_v3_prefix = "@starling/source-turn-v3 ";
+// v4（M5 共享感知）：与 v3 同形，但允许无 speaker（""）或 speaker 不在 audience 的观察者话轮。
+constexpr std::string_view turns_v4_prefix = "@starling/source-turn-v4 ";
 bool valid_utc_time(const std::string& value);
+std::optional<std::string> normalize_utc_components(std::string_view value, bool require_tz) {
+    if (require_tz) {
+        return persistence::normalize_utc_timestamp(value, /*require_tz=*/true);
+    }
+    const auto parsed = persistence::canonical_utc_timestamp_key(value);
+    if (!parsed.has_value()) {
+        return std::nullopt;
+    }
+    // Note: date-only YYYY-MM-DD (10 bytes) is accepted in SQL comparisons via canonical_utc_timestamp_key,
+    // while observation time validation keeps requiring an ISO datetime with HH:MM:SS.
+    if (value.size() == 10) {
+        return std::nullopt;
+    }
+    return std::string(value);
+}
 bool valid_observation_time(const std::string& value) {
-    static const std::regex iso(R"(^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})?$)");
-    if (!std::regex_match(value, iso) || value.substr(0,4) == "0000" ||
-        !valid_utc_time(value.substr(0,19) + "Z")) { return false;
+    return normalize_utc_components(value, /*require_tz=*/false).has_value();
 }
-    return value.size() != 25 || (std::stoi(value.substr(20,2)) < 24 && std::stoi(value.substr(23,2)) < 60);
-}
-Json source_turn(const Json& turn, bool preserve_invalid_time = false) {
+Json source_turn(const Json& turn, bool preserve_invalid_time = false,
+                 bool allow_empty_speaker = false) {
     try {
         fields(turn,{"speaker","text","session_id","turn_id","turn_index","observed_at"});
-        Json result = {{"speaker",string_field(turn,"speaker")},{"text",string_field(turn,"text")}};
+        Json result = {{"speaker",string_field(turn,"speaker",!allow_empty_speaker)},
+                       {"text",string_field(turn,"text")}};
         for (const auto* key : {"session_id","turn_id","observed_at"}) {
             const auto value = turn.value(key,Json(nullptr));
             require(value.is_null() || value.is_string(),"source_span_failure",std::string("invalid source turn field: ")+key);
@@ -150,17 +168,31 @@ Json source_turn(const Json& turn, bool preserve_invalid_time = false) {
         return result;
     } catch (const std::exception& e) { throw ContractError("source_span_failure",e.what()); }
 }
-// v3：在 v1/v2 六字段之外，强制 audience（非空字符串数组）、session_id（非空）、
-// turn_index（非负整数）、provenance（source_time | ingest_clock）。
-Json source_turn_v3(const Json& turn) {
+// v3/v4 共享归一化：v3 强制非空 speaker 且 speaker ∈ audience；v4（allow_observer_only=true）
+// 放开这两项，仍强制 audience 非空去重 trim、session_id 非空、turn_index >= 0、provenance 合法。
+Json source_turn_with_audience(const Json& turn, bool allow_observer_only,
+                               bool require_explicit_tz = true,
+                               bool preserve_historical_bytes = false) {
     try {
-        // v3 字段由本函数校验；这里只借用 v1 的通用字段归一化，需先排除 v3 专属字段。
+        // v3/v4 字段由本函数校验；这里只借用 v1 的通用字段归一化，需先排除 audience/provenance。
         Json stripped = turn;
         for (const char* key : {"audience", "provenance"}) {
             stripped.erase(key);
         }
-        Json result = source_turn(stripped, /*preserve_invalid_time=*/false);
+        Json result = source_turn(stripped, /*preserve_invalid_time=*/false,
+                                  /*allow_empty_speaker=*/allow_observer_only);
         fields(turn,{"speaker","text","audience","session_id","turn_index","provenance","turn_id","observed_at"});
+        const std::string raw_speaker = result.at("speaker").get<std::string>();
+        if (!preserve_historical_bytes) {
+            require(raw_speaker.find('\0') == std::string::npos,
+                    "source_span_failure", "speaker contains invalid NUL byte");
+        }
+        if (require_explicit_tz) {
+            require(!persistence::detail::has_disallowed_control_bytes(raw_speaker),
+                    "source_span_failure", "speaker contains invalid control byte");
+            require(result.at("text").get<std::string>().find('\0') == std::string::npos,
+                    "source_span_failure", "text contains invalid NUL byte");
+        }
         const auto& audience = turn.at("audience");
         require(audience.is_array() && !audience.empty(),
                 "source_span_failure","audience must be a non-empty array");
@@ -170,26 +202,56 @@ Json source_turn_v3(const Json& turn) {
         for (const auto& member : audience) {
             require(member.is_string(),"source_span_failure","audience entries must be strings");
             const std::string raw = member.get<std::string>();
+            if (!preserve_historical_bytes) {
+                require(raw.find('\0') == std::string::npos,
+                        "source_span_failure", "audience entries must not contain NUL bytes");
+            }
             std::string who(trim(raw));   // trim 返回 view，必须拷成 string 再存
             require(!who.empty(),"source_span_failure","audience entries must be non-empty strings");
+            if (require_explicit_tz) {
+                const bool raw_has_non_space_ctrl = std::ranges::any_of(raw, [](unsigned char chr) {
+                    return (chr < 0x20U || chr == 0x7FU) && chr != '\t';
+                });
+                require(!raw_has_non_space_ctrl &&
+                            !persistence::detail::has_disallowed_control_bytes(who),
+                        "source_span_failure", "audience entries must not contain invalid control bytes");
+            }
             if (std::ranges::find(members, who) == members.end()) {
                 members.push_back(who);
             }
         }
-        // 说话人必须显式出现在听众里：不做隐式补全，否则存储的 audience 与调用方
-        // 声明的不一致，破坏"写入即固定"的审计前提（安全评审 2026-10-21）。
-        const auto speaker = result.at("speaker").get<std::string>();
-        require(std::ranges::find(members, speaker) != members.end(),
-                "source_span_failure","speaker must be listed in audience");
+        if (allow_observer_only) {
+            if (trim(result.at("speaker").get<std::string>()).empty()) {
+                result["speaker"] = "";
+            }
+        } else {
+            // 说话人必须显式出现在听众里：不做隐式补全，否则存储的 audience 与调用方
+            // 声明的不一致，破坏"写入即固定"的审计前提（安全评审 2026-10-21）。
+            const auto speaker = result.at("speaker").get<std::string>();
+            require(std::ranges::find(members, speaker) != members.end(),
+                    "source_span_failure","speaker must be listed in audience");
+        }
         Json normalized = Json::array();
         for (const auto& who : members) {
             normalized.push_back(who);
         }
-        require(turn.at("session_id").is_string() && !trim(turn.at("session_id").get<std::string>()).empty(),
+        const std::string raw_session = turn.at("session_id").get<std::string>();
+        const std::string session_val(trim(raw_session));
+        require(turn.at("session_id").is_string() && !session_val.empty(),
                 "source_span_failure","session_id must be a non-empty string");
+        if (!preserve_historical_bytes) {
+            require(raw_session.find('\0') == std::string::npos,
+                    "source_span_failure","session_id must not contain NUL bytes");
+        }
+        if (require_explicit_tz) {
+            require(!persistence::detail::has_disallowed_control_bytes(raw_session),
+                    "source_span_failure","session_id must not contain invalid control bytes");
+        }
         const auto& index = turn.at("turn_index");
         require(index.is_number_integer() && (index.is_number_unsigned() || index.get<int64_t>() >= 0),
                 "source_span_failure","turn_index must be a nonnegative integer");
+        require(turn.at("provenance").is_string(),
+                "source_span_failure","provenance must be source_time or ingest_clock");
         const auto provenance = turn.at("provenance").get<std::string>();
         require(provenance == "source_time" || provenance == "ingest_clock",
                 "source_span_failure","provenance must be source_time or ingest_clock");
@@ -197,9 +259,41 @@ Json source_turn_v3(const Json& turn) {
         result.emplace("session_id", turn.at("session_id"));
         result.emplace("turn_index", index);
         result.emplace("provenance", provenance);
+        if (result["observed_at"].is_string()) {
+            const std::string raw_obs = result["observed_at"].get<std::string>();
+            if (require_explicit_tz) {
+                const auto norm = normalize_explicit_utc_time(raw_obs);
+                if (!norm.has_value()) {
+                    throw ContractError(
+                        "source_span_failure",
+                        "observed_at in source-turn v3/v4 must include an explicit UTC or offset timezone");
+                }
+                result["observed_at"] = *norm;
+            } else {
+                // Historical stored v3/v4 turns from schema 40 may lack an explicit timezone suffix;
+                // normalize explicit offsets while preserving valid timezone-less UTC strings cleanly.
+                if (const auto norm = normalize_explicit_utc_time(raw_obs)) {
+                    result["observed_at"] = *norm;
+                } else {
+                    require(valid_observation_time(raw_obs), "source_span_failure",
+                            "invalid source observation timestamp");
+                    result["observed_at"] = raw_obs;
+                }
+            }
+        }
         (void)result.dump();
         return result;
     } catch (const std::exception& e) { throw ContractError("source_span_failure",e.what()); }
+}
+Json source_turn_v3(const Json& turn, bool require_explicit_tz = true,
+                    bool preserve_historical_bytes = false) {
+    return source_turn_with_audience(
+        turn, /*allow_observer_only=*/false, require_explicit_tz, preserve_historical_bytes);
+}
+Json source_turn_v4(const Json& turn, bool require_explicit_tz = true,
+                    bool preserve_historical_bytes = false) {
+    return source_turn_with_audience(
+        turn, /*allow_observer_only=*/true, require_explicit_tz, preserve_historical_bytes);
 }
 Json source_turn_metadata(const Json& unit) {    Json result=Json::object();
     for (const char* key : {"speaker","session_id","turn_id","turn_index","observed_at","raw_observed_at","time_status"})
@@ -238,10 +332,19 @@ Json units(std::string_view payload) {
             const auto sep1=line.find(" | ");
             const auto sep2=sep1==std::string::npos?std::string::npos:line.find(" | ",sep1+3);
             const auto sep3=sep2==std::string::npos?std::string::npos:line.find(" | ",sep2+3);
-            if (text.starts_with(turns_v3_prefix)) {
+            if (text.starts_with(turns_v3_prefix) || text.starts_with(turns_v4_prefix)) {
+                const bool is_v4 = text.starts_with(turns_v4_prefix);
+                const auto prefix = is_v4 ? turns_v4_prefix : turns_v3_prefix;
                 Json turn;
-                try { turn=source_turn_v3(strict_json(text.substr(turns_v3_prefix.size()),false)); }
-                catch (const std::exception& e) { throw ContractError("source_span_failure",e.what()); }
+                try {
+                    const Json parsed = strict_json(text.substr(prefix.size()), false);
+                    turn = is_v4 ? source_turn_v4(parsed, /*require_explicit_tz=*/false,
+                                                /*preserve_historical_bytes=*/true)
+                                 : source_turn_v3(parsed, /*require_explicit_tz=*/false,
+                                                  /*preserve_historical_bytes=*/true);
+                } catch (const std::exception& e) {
+                    throw ContractError("source_span_failure", e.what());
+                }
                 unit.update(source_turn_metadata(turn));
                 unit.emplace("utterance", turn.at("text"));
                 unit.emplace("audience", turn.at("audience"));
@@ -805,23 +908,33 @@ std::string claim_extraction_batch_plan(std::string_view payload, const Validati
 }
 
 
+std::optional<std::string> normalize_explicit_utc_time(std::string_view value) {
+    return normalize_utc_components(value, /*require_tz=*/true);
+}
 bool claim_is_explicit_utc_time(const std::string& value) {
     return valid_utc_time(value) && !value.starts_with("0000");
 }
 nlohmann::json claim_strict_json(std::string_view raw) {return strict_json(raw,false);}
-std::string claim_source_turn_payload(std::string_view turns_json, bool preserve_invalid_time) {
+std::string claim_source_turn_payload(std::string_view turns_json,
+                                      bool preserve_invalid_time,
+                                      bool allow_observer_only,
+                                      bool require_explicit_tz) {
     const auto turns=strict_json(turns_json,false);
     require(turns.is_array(),"source_span_failure","source turns must be an array");
     std::string payload;
     for (const auto& turn:turns) {
         if (!payload.empty()) payload+='\n';
-        // 带 audience 的 turn 走 v3（听众是权威元数据）；否则保持 v1/v2 行为。
+        // 带 audience 的 turn 走 v3/v4（听众是权威元数据）；否则保持 v1/v2 行为。
         if (turn.contains("audience")) {
-            const auto normalized=source_turn_v3(turn);
-            payload+=turns_v3_prefix;
-            payload+=normalized.dump();
+            const auto normalized = allow_observer_only
+                ? source_turn_v4(turn, require_explicit_tz)
+                : source_turn_v3(turn, require_explicit_tz);
+            payload += allow_observer_only ? turns_v4_prefix : turns_v3_prefix;
+            payload += normalized.dump();
             continue;
         }
+        require(!allow_observer_only, "source_span_failure",
+                "v4 observer-only turns require audience");
         const auto normalized=source_turn(turn,preserve_invalid_time);
         const auto& observed=normalized["observed_at"];
         const bool invalid=observed.is_string() && !valid_observation_time(observed.get<std::string>());

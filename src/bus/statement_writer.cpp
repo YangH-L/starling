@@ -20,6 +20,9 @@
 namespace starling::bus {
 
 using persistence::detail::bind_sv;
+using persistence::detail::column_exists;
+using persistence::detail::column_text_exact;
+using persistence::detail::has_disallowed_control_bytes;
 using persistence::detail::iso8601_utc;
 using persistence::detail::make_sqlite_error;
 using starling::persistence::StmtHandle;
@@ -41,25 +44,6 @@ std::string random_id() {
     return oss.str();
 }
 
-// JSON escape for source_hash + UUIDs. P1 vocabulary is ASCII; no \uXXXX needed.
-std::string json_string(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 2);
-    out.push_back('"');
-    for (char c : s) {
-        if      (c == '"') {  out += "\\\"";
-        } else if (c == '\\') { out += "\\\\";
-        } else if (c == '\n') { out += "\\n";
-        } else if (c == '\r') { out += "\\r";
-        } else if (c == '\t') { out += "\\t";
-        } else if (static_cast<unsigned char>(c) < 0x20) { /* skip control */ }
-        else {                out.push_back(c);
-}
-    }
-    out.push_back('"');
-    return out;
-}
-
 std::string source_spans_json(const starling::extractor::ExtractedStatement& s,
                               std::string_view engram_id,
                               const std::string& semantic_claim = "") {
@@ -69,35 +53,28 @@ std::string source_spans_json(const starling::extractor::ExtractedStatement& s,
         span["observed_at"] = nlohmann::json::parse(semantic_claim).at("source_time");
         return nlohmann::json::array({span}).dump();
     }
-    std::string out = "[{";
-    out += "\"engram_ref\":";
-    out += json_string(engram_id);
-    out += ",\"chunk_index\":" + std::to_string(s.chunk_index);
-    out += ",\"observed_at\":" + json_string(s.observed_at);
-    out += ",\"source_hash\":" + json_string(s.source_hash);
-    out += "}]";
-    return out;
+    return nlohmann::json::array({nlohmann::json::object({
+        {"engram_ref", engram_id},
+        {"chunk_index", s.chunk_index},
+        {"observed_at", s.observed_at},
+        {"source_hash", s.source_hash},
+    })}).dump();
 }
 
 std::string evidence_json(std::string_view engram_id, std::string_view content_hash) {
-    std::string out = "[{";
-    out += "\"engram_ref\":" + json_string(engram_id);
-    out += ",\"content_hash\":" + json_string(content_hash);
-    out += ",\"status\":\"active\"";
-    out += "}]";
-    return out;
+    return nlohmann::json::array({nlohmann::json::object({
+        {"engram_ref", engram_id},
+        {"content_hash", content_hash},
+        {"status", "active"},
+    })}).dump();
 }
 
-std::string perceived_by_json(const std::vector<std::string>& items) {
-    std::string out = "[";
-    bool first = true;
+std::string string_array_json(const std::vector<std::string>& items) {
+    nlohmann::json arr = nlohmann::json::array();
     for (const auto& id : items) {
-        if (!first) out.push_back(',');
-        out += json_string(id);
-        first = false;
+        arr.push_back(id);
     }
-    out.push_back(']');
-    return out;
+    return arr.dump();
 }
 
 // Look up an existing APPROVED statement matching the §15.3.2 chunk-duplicate
@@ -148,7 +125,7 @@ std::string find_existing_in_chunk(
 }
     if (rc != SQLITE_ROW) { throw make_sqlite_error(db, "find_existing_in_chunk: step");
 }
-    return reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
+    return column_text_exact(h.get(), 0);
 }
 
 void insert_statement_row(
@@ -161,41 +138,68 @@ void insert_statement_row(
         const std::string& derived_from_json,
         int derived_depth,
         int nesting_depth,
-        const std::string& semantic_claim) {
+        const std::string& semantic_claim,
+        bool audience_authoritative) {
     sqlite3* db = conn.raw();
     const std::string ts = iso8601_utc(std::chrono::system_clock::now());
     const std::string spans = source_spans_json(s, evidence_engram_id, semantic_claim);
     const std::string evid  = evidence_json(evidence_engram_id, evidence_content_hash);
-    const std::string perc  = perceived_by_json(s.perceived_by);
+    const std::string perc  = string_array_json(s.perceived_by);
+    const bool has_auth_col = column_exists(db, "statements", "audience_authoritative");
 
+    const char* sql = has_auth_col
+        ? "INSERT INTO statements("
+          "  id, tenant_id, holder_id, holder_perspective,"
+          "  subject_kind, subject_id, predicate, object_kind, object_value,"
+          "  canonical_object_hash, canonical_object_hash_version,"
+          "  modality, polarity, confidence, observed_at,"
+          "  valid_from, valid_to, event_time_start,"
+          "  salience, affect_json, activation, last_accessed,"
+          "  provenance, evidence_json, source_spans_json, perceived_by_json, scope_parties_json,"
+          "  consolidation_state, review_status,"
+          "  derived_from_json, derived_depth,"
+          "  nesting_depth,"
+          "  created_at, updated_at, semantic_claim_json, event_time_end, audience_authoritative"
+          ") VALUES ("
+          "  ?, ?, ?, ?,"
+          "  ?, ?, ?, ?, ?,"
+          "  ?, 'v1',"
+          "  ?, ?, ?, ?,"
+          "  ?, ?, ?,"
+          "  ?, '{}', 0.0, ?,"
+          "  ?, ?, ?, ?, ?,"
+          "  'volatile', ?,"
+          "  ?, ?,"
+          "  ?,"
+          "  ?, ?, ?, ?, ?"
+          ")"
+        : "INSERT INTO statements("
+          "  id, tenant_id, holder_id, holder_perspective,"
+          "  subject_kind, subject_id, predicate, object_kind, object_value,"
+          "  canonical_object_hash, canonical_object_hash_version,"
+          "  modality, polarity, confidence, observed_at,"
+          "  valid_from, valid_to, event_time_start,"
+          "  salience, affect_json, activation, last_accessed,"
+          "  provenance, evidence_json, source_spans_json, perceived_by_json, scope_parties_json,"
+          "  consolidation_state, review_status,"
+          "  derived_from_json, derived_depth,"
+          "  nesting_depth,"
+          "  created_at, updated_at, semantic_claim_json, event_time_end"
+          ") VALUES ("
+          "  ?, ?, ?, ?,"
+          "  ?, ?, ?, ?, ?,"
+          "  ?, 'v1',"
+          "  ?, ?, ?, ?,"
+          "  ?, ?, ?,"
+          "  ?, '{}', 0.0, ?,"
+          "  ?, ?, ?, ?, ?,"
+          "  'volatile', ?,"
+          "  ?, ?,"
+          "  ?,"
+          "  ?, ?, ?, ?"
+          ")";
     sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(db,
-        "INSERT INTO statements("
-        "  id, tenant_id, holder_id, holder_perspective,"
-        "  subject_kind, subject_id, predicate, object_kind, object_value,"
-        "  canonical_object_hash, canonical_object_hash_version,"
-        "  modality, polarity, confidence, observed_at,"
-        "  valid_from, valid_to, event_time_start,"
-        "  salience, affect_json, activation, last_accessed,"
-        "  provenance, evidence_json, source_spans_json, perceived_by_json, scope_parties_json,"
-        "  consolidation_state, review_status,"
-        "  derived_from_json, derived_depth,"
-        "  nesting_depth,"
-        "  created_at, updated_at, semantic_claim_json, event_time_end"
-        ") VALUES ("
-        "  ?, ?, ?, ?,"
-        "  ?, ?, ?, ?, ?,"
-        "  ?, 'v1',"
-        "  ?, ?, ?, ?,"
-        "  ?, ?, ?,"
-        "  ?, '{}', 0.0, ?,"
-        "  ?, ?, ?, ?, ?,"
-        "  'volatile', ?,"
-        "  ?, ?,"
-        "  ?,"
-        "  ?, ?, ?, ?"
-        ")",
-        -1, &raw, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK) {
         throw make_sqlite_error(db, "StatementWriter::write: prepare INSERT statements");
     }
     StmtHandle h(raw);
@@ -247,7 +251,7 @@ void insert_statement_row(
     if (s.scope_parties.empty()) {
         sqlite3_bind_null(h.get(), i++);
     } else {
-        scope_parties_js = perceived_by_json(s.scope_parties);  // reuse JSON-array-of-strings serializer
+        scope_parties_js = string_array_json(s.scope_parties);
         bind_sv(h.get(), i++, scope_parties_js);
     }
     bind_sv(h.get(), i++, schema::to_string(effective_review_status));
@@ -266,6 +270,9 @@ void insert_statement_row(
         } else { bind_sv(h.get(), i++, event.at("end").get_ref<const std::string&>());
 }
     }
+    if (has_auth_col) {
+        sqlite3_bind_int(h.get(), i++, audience_authoritative ? 1 : 0);
+    }
 
     if (sqlite3_step(h.get()) != SQLITE_DONE) {
         throw make_sqlite_error(db, "StatementWriter::write: step INSERT statements");
@@ -281,20 +288,21 @@ std::string statement_written_payload(
         std::string_view canonical_object_hash,
         std::string_view review_status,
         std::string_view extraction_span_key,
-        std::string_view evidence_engram_id) {
-    std::string out = "{";
-    out += "\"stmt_id\":"               + json_string(stmt_id);
-    out += ",\"tenant_id\":"            + json_string(tenant_id);
-    out += ",\"holder_id\":"            + json_string(holder_id);
-    out += ",\"holder_perspective\":"   + json_string(holder_perspective);
-    out += ",\"predicate\":"            + json_string(predicate);
-    out += ",\"canonical_object_hash\":"+ json_string(canonical_object_hash);
-    out += ",\"consolidation_state\":\"volatile\"";
-    out += ",\"review_status\":"        + json_string(review_status);
-    out += ",\"extraction_span_key\":"  + json_string(extraction_span_key);
-    out += ",\"engram_ref_id\":"        + json_string(evidence_engram_id);
-    out += "}";
-    return out;
+        std::string_view evidence_engram_id,
+        bool audience_authoritative) {
+    return nlohmann::json::object({
+        {"stmt_id", stmt_id},
+        {"tenant_id", tenant_id},
+        {"holder_id", holder_id},
+        {"holder_perspective", holder_perspective},
+        {"predicate", predicate},
+        {"canonical_object_hash", canonical_object_hash},
+        {"consolidation_state", "volatile"},
+        {"review_status", review_status},
+        {"extraction_span_key", extraction_span_key},
+        {"engram_ref_id", evidence_engram_id},
+        {"audience_authoritative", audience_authoritative},
+    }).dump();
 }
 
 }  // namespace
@@ -303,7 +311,27 @@ StatementWriteOutcome StatementWriter::write(
         const starling::extractor::ExtractedStatement& s,
         std::string_view evidence_engram_id,
         std::string_view extraction_span_key,
-        std::optional<std::string> causation_parent_event_id) {
+        std::optional<std::string> causation_parent_event_id,
+        bool audience_authoritative) {
+
+    auto validate_identity = [](std::string_view value, const char* label) {
+        if (has_disallowed_control_bytes(value)) {
+            throw std::invalid_argument(
+                std::string("StatementWriter: ") + label + " contains disallowed control bytes");
+        }
+    };
+    validate_identity(s.holder_tenant_id, "tenant_id");
+    validate_identity(s.holder_id, "holder_id");
+    if (s.subject_kind == "cognizer") {
+        validate_identity(s.subject_id, "subject_id");
+    }
+    validate_identity(evidence_engram_id, "evidence_engram_id");
+    for (const auto& perceiver : s.perceived_by) {
+        validate_identity(perceiver, "perceived_by");
+    }
+    for (const auto& party : s.scope_parties) {
+        validate_identity(party, "scope_parties");
+    }
 
     const std::string stmt_id = random_id();
 
@@ -323,8 +351,8 @@ StatementWriteOutcome StatementWriter::write(
         bind_sv(h.get(), 1, evidence_engram_id);
         bind_sv(h.get(), 2, s.holder_tenant_id);
         if (sqlite3_step(h.get()) == SQLITE_ROW) {
-            content_hash = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0));
-            source_time = reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 1));
+            content_hash = column_text_exact(h.get(), 0);
+            source_time = column_text_exact(h.get(), 1);
         }
     }
 
@@ -369,15 +397,7 @@ StatementWriteOutcome StatementWriter::write(
     int derived_depth = 0;
     std::string derived_from_json = "[]";
     if (!s.derived_from.empty()) {
-        std::ostringstream oss;
-        oss << "[";
-        for (size_t k = 0; k < s.derived_from.size(); ++k) {
-            if (k != 0U) { oss << ",";
-}
-            oss << json_string(s.derived_from[k]);
-        }
-        oss << "]";
-        derived_from_json = oss.str();
+        derived_from_json = string_array_json(s.derived_from);
 
         // Look up max(derived_depth) among parent rows in the current tenant.
         std::string in_clause;
@@ -396,9 +416,8 @@ StatementWriteOutcome StatementWriter::write(
         StmtHandle q(q_raw);
         bind_sv(q.get(), 1, s.holder_tenant_id);
         for (size_t k = 0; k < s.derived_from.size(); ++k) {
-            sqlite3_bind_text(q.get(), static_cast<int>(k + 2),
-                              s.derived_from[k].c_str(), -1, SQLITE_TRANSIENT);
-}
+            bind_sv(q.get(), static_cast<int>(k + 2), s.derived_from[k]);
+        }
         int max_parent_depth = 0;
         // MAX() returns SQL NULL when no matching parent rows exist; sqlite3_column_int
         // reports NULL as 0, so the child gets depth=1. Orphan parents are tolerated
@@ -415,7 +434,8 @@ StatementWriteOutcome StatementWriter::write(
     const int nesting_depth = tom::nesting_depth_writer::compute_nesting_depth(conn_, s);
 
     insert_statement_row(conn_, stmt_id, s, evidence_engram_id, content_hash, effective,
-                         derived_from_json, derived_depth, nesting_depth, semantic_claim);
+                         derived_from_json, derived_depth, nesting_depth, semantic_claim,
+                         audience_authoritative);
 
     // Build and append the bus_events row.
     const std::string canonical_key = std::string(extraction_span_key);
@@ -441,7 +461,7 @@ StatementWriteOutcome StatementWriter::write(
         schema::to_string(s.holder_perspective),
         s.predicate, s.canonical_object_hash,
         schema::to_string(effective), extraction_span_key,
-        evidence_engram_id);
+        evidence_engram_id, audience_authoritative);
 
     OutboxWriter writer(conn_);
     writer.append(ev);

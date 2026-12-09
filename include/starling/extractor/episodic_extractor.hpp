@@ -92,7 +92,8 @@ public:
         std::string_view engram_ref,
         std::string_view tenant,
         std::string_view agent_self,
-        std::string_view now);
+        std::string_view now,
+        const std::vector<std::string>& audience = {});
 
     // 相①(锁外,零 DB 无 TransactionGuard):build_prompt + LLM + 解析数组 + 逐事件
     // 抽 raw 字段 + 完整性过滤 + 密集 seq + 纯计算 normalize_theme/canonicalize_object。
@@ -107,7 +108,8 @@ public:
         std::string_view tenant,
         std::string_view agent_self,
         std::string_view now,
-        const EpisodicLlmResult& llm_result);
+        const EpisodicLlmResult& llm_result,
+        const std::vector<std::string>& audience = {});
 
     // {passage} 字面替换(无占位符则在末尾追加 passage)。镜像
     // Extractor::build_prompt 的 {convo} 处理。prompt_template_ 为空时(单测路径)

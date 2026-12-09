@@ -8,13 +8,16 @@
 //
 // 状态机与查询放在 C++(Starling CLAUDE.md 的边界);Python 绑定只转发,门面只把
 // 行包成 PendingEvent。
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/extractor/llm_adapter.hpp"
 #include "starling/extractor/statement_validator.hpp"
 #include "starling/memory/memory_ops.hpp"
@@ -201,5 +204,54 @@ void abandon_event(persistence::SqliteAdapter& adapter,
                    std::string_view tenant,
                    std::string_view holder,
                    std::string_view key);
+
+struct SharedSourceEventOutcome {
+    std::string outcome;
+    std::vector<std::string> engram_refs;
+    std::vector<std::string> unit_content_ids;
+    std::vector<std::string> resolved_audience;
+    std::size_t documents = 0;
+    std::size_t turns = 0;
+    std::size_t audience_rows = 0;
+    std::int64_t seq = 0;
+    std::string created_at;
+};
+
+// M5 left-brain atomic idempotent source-turn ingest backed by shared_source_events (0041)
+// and unified world-level logical clock next_seq().
+SharedSourceEventOutcome retain_shared_source_event(
+    persistence::SqliteAdapter& adapter,
+    std::string_view tenant_id,
+    std::string_view key,
+    const std::vector<std::string>& allowed_holders,
+    std::string_view turns_json,
+    std::string_view created_at,
+    std::string_view epoch_iso = "2026-01-01T00:00:00Z",
+    bool allow_observer_only = false,
+    std::string_view required_holder = "",
+    bool advance_holder_cutoff = false,
+    bool legacy_v1_replay_only = false);
+
+struct ResolvedSourceUnit {
+    std::string content_id;
+    std::string engram_ref;
+    std::string clause_id;
+    std::string speaker;
+    std::string text;
+    std::string observed_at;
+    std::string provenance;
+};
+
+// Resolve 64-hex content_ids or unique 12-hex lowercase prefixes strictly within holder's
+// visible frontier as of as_of_iso8601. Throws std::invalid_argument("ambiguous_source_prefix")
+// when >1 distinct visible content_id shares a 12-hex prefix.
+std::map<std::string, std::optional<ResolvedSourceUnit>> resolve_source_units(
+    persistence::SqliteAdapter& adapter,
+    cognizer::KnowledgeFrontier& frontier,
+    std::string_view tenant_id,
+    std::string_view holder,
+    const std::vector<std::string>& content_ids,
+    std::string_view as_of_iso8601,
+    bool use_holder_cutoff = false);
 
 }  // namespace starling::memoryops

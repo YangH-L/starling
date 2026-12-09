@@ -1294,4 +1294,24 @@ TEST(ClaimSourceRecovery, TolerancePreservesValidPayloadAndRejectsWrongTypes) {
         EXPECT_THROW(claim_source_turn_payload(Json::array({{{"speaker","Ada"},{"text","hello"},{"observed_at",value}}}).dump(),true),std::exception);
     }
 }
+TEST(ClaimContractV3, NormalizesActioFractionalAndOffsetTimestamp) {
+    const auto norm = normalize_explicit_utc_time("2026-07-02T12:00:00.250000+02:00");
+    ASSERT_TRUE(norm.has_value());
+    EXPECT_EQ(*norm, "2026-07-02T10:00:00.25Z");
+    EXPECT_FALSE(normalize_explicit_utc_time("2026-07-02T12:00:00.250000").has_value());
+
+    const auto payload = claim_source_turn_payload(Json::array({{
+        {"speaker", "alice"},
+        {"text", "Actio timestamp parity"},
+        {"audience", {"alice"}},
+        {"session_id", "s-actio"},
+        {"turn_index", 0},
+        {"provenance", "source_time"},
+        {"turn_id", nullptr},
+        {"observed_at", "2026-07-02T12:00:00.250000+02:00"},
+    }}).dump());
+    const auto units = Json::parse(claim_source_units(payload));
+    ASSERT_EQ(units.size(), 1u);
+    EXPECT_EQ(units[0]["observed_at"], "2026-07-02T10:00:00.25Z");
+}
 }

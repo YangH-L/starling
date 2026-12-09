@@ -846,13 +846,59 @@ class WorldPool:
         with self._lock:
             return sorted(self._closing)
 
+    def backfill_closed_source_units(self, rec: dict) -> dict:
+        """P2 #9: 升级后既有关闭世界的 source_units 初始化为 -1；首次列出时按 world_stats
+        补算并写回注册表缓存，后续列表不再打开库文件。"""
+        if int(rec.get("source_units", 0)) >= 0 or self._registry is None:
+            return rec
+        name = rec["name"]
+        try:
+            lease = self.lease(name, build=False, touch=False)
+        except WorldSwitchError as exc:
+            if exc.code in ("world_busy", "world_not_found"):
+                return rec
+            raise
+        try:
+            with lease as engine:
+                if engine is not None:
+                    db_path, tenant = engine._db_path, engine.tenant
+                    frozen = self._frozen(name)
+                    engine = None
+                    stats = _core.world_stats(db_path, tenant, frozen=frozen)
+                else:
+                    ctx = self.context(name)
+                    stats = _core.world_stats(ctx.db_path, ctx.tenant, frozen=ctx.frozen)
+            self._registry.update_stats(
+                name, stats["holders"], stats["statements"],
+                stats["last_write_at"], self._clock(),
+                source_units=stats["source_units"])
+            return {
+                **rec,
+                "holders": stats["holders"],
+                "statements": stats["statements"],
+                "source_units": stats["source_units"],
+                "last_write_at": stats["last_write_at"],
+            }
+        except Exception:  # noqa: BLE001 — 统计缓存是尽力而为
+            logger.warning("cannot backfill source_units cache for %s", name, exc_info=True)
+            return rec
+
     def list_worlds(self, labels: dict | None = None, offset: int = 0, limit: int = 50) -> dict:
         """注册表的一页 {"worlds": [记录], "total"}（C++ RegistryDb::list：标签全部匹配；写过的世界按最近写入
         last_write_at 降序在前，没写过的在后，同序再按 created_at 降序、name 升序，spec §14；分页参数由 C++ 校验，
-        invalid_world_query）。只读注册表，不开任何世界的库；开着的世界的计数由调用方
-        经 live_stats 现读。"""
+        invalid_world_query）。只读注册表，不开任何世界的库（仅 source_units < 0 的历史升级闭库首次补算一次）；
+        开着的世界的计数由调用方经 live_stats 现读。"""
         reg = self._require_registry()
-        return reg.list(labels=dict(labels or {}), offset=offset, limit=limit)
+        page = reg.list(labels=dict(labels or {}), offset=offset, limit=limit)
+        open_set = set(self.open_worlds())
+        refreshed = []
+        for rec in page["worlds"]:
+            if int(rec.get("source_units", 0)) < 0 and rec["name"] not in open_set:
+                refreshed.append(self.backfill_closed_source_units(rec))
+            else:
+                refreshed.append(rec)
+        page["worlds"] = refreshed
+        return page
 
     def record(self, world: str) -> dict:
         """注册表记录（world_not_found；没有注册表时 worlds_unavailable）。"""
@@ -869,7 +915,7 @@ class WorldPool:
             return _core.world_stats(ctx.db_path, ctx.tenant, frozen=ctx.frozen)
 
     def live_stats(self, world: str) -> dict | None:
-        """开着的世界：{"holders", "statements", "last_write_at"}（C++ world_stats，持一份不建引擎的
+        """开着的世界：{"holders", "statements", "source_units", "last_write_at"}（C++ world_stats，持一份不建引擎的
         租约读库）；关着的返回 None（用注册表的缓存列）。正在关闭时同样 None。"""
         try:
             lease = self.lease(world, build=False, touch=False)   # 列表与去抖的现读：不算活动（R80）
@@ -884,7 +930,7 @@ class WorldPool:
             engine = None
             stats = _core.world_stats(db_path, tenant, frozen=self._frozen(world))
         return {"holders": stats["holders"], "statements": stats["statements"],
-                "last_write_at": stats["last_write_at"]}
+                "source_units": stats["source_units"], "last_write_at": stats["last_write_at"]}
 
     def schema_behind(self, world: str, *, open_only: bool = False) -> bool | None:
         """世界库的 schema 是否落后于本构建（spec §6.3，C++ SqliteAdapter::schema_behind）。开着的世界
@@ -989,7 +1035,8 @@ class WorldPool:
         try:
             stats = _core.world_stats(db_path, tenant, frozen=self._frozen(world))
             self._registry.update_stats(world, stats["holders"], stats["statements"],
-                                        stats["last_write_at"], self._clock())
+                                        stats["last_write_at"], self._clock(),
+                                        source_units=stats["source_units"])
         except Exception:  # noqa: BLE001 — 统计缓存是尽力而为
             logger.warning("cannot write stats cache for %s", world, exc_info=True)
 

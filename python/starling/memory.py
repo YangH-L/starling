@@ -180,10 +180,14 @@ class PendingEvent:
 
 @dataclass
 class EmbedStats:
-    """Counts from `Memory.embed_pending`: statements embedded / statements whose
-    embedding failed (a later call retries failed rows, up to the retry cap)."""
+    """Counts from `Memory.embed_pending`: statements and source units embedded /
+    whose embedding failed (a later call retries failed rows, up to the retry cap)."""
     embedded: int = 0
     failed: int = 0
+    source_embedded: int = 0
+    source_failed: int = 0
+    exhausted: int = 0
+    source_exhausted: int = 0
 
 
 class MemoryClosed(RuntimeError):
@@ -273,9 +277,11 @@ class Memory:
     @_guarded
     def remember(self, text: str, *, holder: Optional[str] = None,
                  interlocutor: Optional[str] = None,
-                 now: Optional[str] = None) -> RememberResult:
+                 now: Optional[str] = None,
+                 audience=None) -> RememberResult:
+        extra = {} if audience is None else {"audience": audience}
         return RememberResult(**self._core.remember(
-            text, holder=holder, interlocutor=interlocutor, now=now))
+            text, holder=holder, interlocutor=interlocutor, now=now, **extra))
 
     @_guarded
     def recall(self, query: str, *, perspective: str = "first_person",
@@ -309,15 +315,19 @@ class Memory:
     def query(self, text: str = "", *, intent: str = "FACT_LOOKUP",
               perspective: str | None = None, target: str | None = None,
               subject: str | None = None, predicate: str | None = None,
-              k: int = 10, now=None) -> dict:
+              k: int = 10, now=None, use_holder_cutoff: bool = False) -> dict:
         """检索规划入口(P3.a1):9 种意图 + Context Pack 8 标签 + 可审计回执。
 
         返回 dict:entries(row/score/label)、context_pack(LLM-ready 文本)、
         abstained、abstention_reason、receipt(完整回执对象)。
         """
+        if not isinstance(use_holder_cutoff, bool):
+            raise TypeError(
+                f"use_holder_cutoff must be a bool, got {type(use_holder_cutoff).__name__}")
+        extra = {} if not use_holder_cutoff else {"use_holder_cutoff": True}
         r = self._core.plan_query(text, intent=intent, perspective=perspective,
                                   target=target, subject=subject,
-                                  predicate=predicate, k=k, now=now)
+                                  predicate=predicate, k=k, now=now, **extra)
         # 左脑原文条目（形态 S §4.6）：与语句条目并列返回，用 kind 区分。
         # 语句条目补 kind="statement" 保持向后兼容——旧调用方读 row/score/label
         # 不受影响。lane 关闭时 source_entries 为空，结构与本改动前等价。
@@ -326,6 +336,7 @@ class Memory:
                          "label": e.label.name, "kind": "statement"}
                         for e in r.entries],
             "source_entries": [{"kind": "source",
+                                "content_id": s.content_id,
                                 "engram_ref": s.engram_ref,
                                 "clause_id": s.clause_id,
                                 "speaker": s.speaker,
@@ -345,11 +356,12 @@ class Memory:
 
     @_guarded
     def latest_event_location(self, theme: str) -> str:
-        """Ground-truth current location of `theme` (sub-project A, episodic).
+        """Latest stored episodic location of ``theme`` in the tenant.
 
-        Returns the location of the highest-seq OCCURRED event about `theme`,
-        or "" if no event mentions it. After remembering "Sally puts her ball
-        in the basket … Anne moves the ball to the box", this returns "box".
+        Orders explicit UTC occurrence (falling back to observation time),
+        then local order within the same source. No location or an unresolved
+        tie returns ``""``. This trusted-host lookup covers the whole tenant
+        and provides neither a viewer's perspective nor guaranteed ground truth.
         """
         return self._core.latest_event_location(theme)
 
@@ -441,7 +453,8 @@ class Memory:
 
     @_guarded
     def remember_event(self, key: str, text: str, *, interlocutor: str,
-                       epoch: str = "2026-01-01T00:00:00Z") -> RememberResult:
+                       epoch: str = "2026-01-01T00:00:00Z",
+                       audience=None) -> RememberResult:
         """Remember `text` once under the caller's stable `key`, idempotently.
 
         A retry with the same key and the same text never extracts twice and
@@ -468,7 +481,7 @@ class Memory:
         when this facade's holder is empty, before anything is written.
         """
         return RememberResult(**self._core.remember_event(
-            key, text, interlocutor=interlocutor, epoch=epoch))
+            key, text, interlocutor=interlocutor, epoch=epoch, audience=audience))
 
     @_guarded
     def abandon_event(self, key: str) -> None:

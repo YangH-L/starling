@@ -12,6 +12,7 @@
 
 #include "starling/bus/bus_event.hpp"
 #include "starling/bus/outbox_writer.hpp"
+#include "starling/cognizer/knowledge_frontier.hpp"
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/sqlite_handles.hpp"
@@ -336,6 +337,230 @@ TEST(BeliefTracker, BatchSizeRespected) {
     // Fourth tick: nothing left.
     auto s4 = tick_one_batch(*adapter, /*batch_size=*/2);
     EXPECT_EQ(s4.events_processed, 0);
+}
+
+TEST(BeliefTracker, EvidenceAppendedNeverGrantsHolderMatchingTenantIdPrivateAccess) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+    insert_engram(conn, "eng-alice-priv", "default", "source_turns");
+
+    {
+        sqlite3_stmt* raw = nullptr;
+        ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(
+            conn.raw(),
+            "INSERT INTO source_documents(tenant_id, holder_id, engram_ref, registered_at) "
+            "VALUES('default', 'alice', 'eng-alice-priv', '2026-06-01T00:00:00Z')",
+            -1, &raw, nullptr));
+        StmtHandle h(raw);
+        ASSERT_EQ(SQLITE_DONE, sqlite3_step(h.get()));
+    }
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    frontier.record_presence_from_statement(
+        "default", {"alice"}, "eng-alice-priv", "2026-06-01T00:00:00Z", conn);
+
+    append_bus_event(conn, "evidence.appended", "eng-alice-priv", "default",
+                     R"({"engram_id":"eng-alice-priv","content_hash":"deadbeef","retention_mode":"audit_retain","source_kind":"user_provided","tenant_id":"default"})",
+                     "ikey-ea-priv");
+    auto stats = tick_one_batch(*adapter);
+    EXPECT_EQ(stats.events_processed, 1);
+
+    // Real holder named "default" (same as tenant_id) must NEVER inherit Alice's private engram.
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_frontier_facts "
+        "WHERE tenant_id='default' AND cognizer_id='default' AND source_engram_id='eng-alice-priv'"),
+        0);
+    const auto vis_default = frontier.visible_engrams_at("default", "default", "2026-06-02T00:00:00Z");
+    EXPECT_FALSE(vis_default.contains("eng-alice-priv"));
+    const auto vis_alice = frontier.visible_engrams_at("default", "alice", "2026-06-02T00:00:00Z");
+    EXPECT_TRUE(vis_alice.contains("eng-alice-priv"));
+
+    // Historical poisoned accessible_source row under cognizer_id='default' is excluded on read AND
+    // quarantined upon migration.
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO cognizer_frontier_facts("
+        "id,tenant_id,cognizer_id,statement_id,source_engram_id,fact_kind,asserted_at,metadata_json"
+        ") VALUES('poison-def','default','default',NULL,'eng-alice-priv','accessible_source',"
+        "'2026-06-01T00:00:00Z','{}')",
+        nullptr, nullptr, nullptr));
+    EXPECT_FALSE(frontier.visible_engrams_at("default", "default", "2026-06-02T00:00:00Z")
+                     .contains("eng-alice-priv"));
+
+    persistence::MigrationRunner(conn.raw()).migrate_to_latest();
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_frontier_facts "
+        "WHERE id='poison-def' OR (cognizer_id='default' AND source_engram_id='eng-alice-priv')"),
+        0);
+}
+
+TEST(BeliefTracker, EvidenceAppendedStampsGrantAtEarliestWitnessTimeNotCreatedAt) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+    insert_engram(conn, "eng-timed", "default", "source_turns");  // created_at = 2026-05-26T00:00:00Z
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    // Witness for holder 'default' is recorded LATER at T2 = 2026-06-10T00:00:00Z.
+    frontier.record_presence_from_statement(
+        "default", {"default"}, "eng-timed", "2026-06-10T00:00:00Z", conn);
+
+    append_bus_event(conn, "evidence.appended", "eng-timed", "default",
+                     R"({"engram_id":"eng-timed","content_hash":"deadbeef","retention_mode":"keep","source_kind":"user_provided","tenant_id":"default"})",
+                     "ikey-ea-timed");
+    const auto stats = tick_one_batch(*adapter);
+    EXPECT_EQ(stats.events_processed, 1);
+
+    sqlite3_stmt* raw = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(
+        conn.raw(),
+        "SELECT asserted_at FROM cognizer_frontier_facts "
+        "WHERE tenant_id='default' AND cognizer_id='default' "
+        "  AND fact_kind='accessible_source' AND source_engram_id='eng-timed'",
+        -1, &raw, nullptr));
+    StmtHandle h(raw);
+    ASSERT_EQ(SQLITE_ROW, sqlite3_step(h.get()));
+    const std::string asserted(reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0)));
+    EXPECT_EQ(asserted, "2026-06-10T00:00:00Z");
+    EXPECT_FALSE(frontier.visible_engrams_at("default", "default", "2026-06-01T00:00:00Z")
+                     .contains("eng-timed"));
+}
+
+TEST(BeliefTracker, LegacyReplayWithInferredInterlocutorEqualSelfRequiresWitness) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+    // Register kind='self' cognizer whose id matches the inferred interlocutor.
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO cognizers(id,tenant_id,kind,canonical_name,canonical_name_normalized,"
+        "external_id,created_at,last_seen_at) VALUES"
+        "('cog-self','default','self','Self','self','','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        nullptr, nullptr, nullptr));
+    insert_engram(conn, "eng-leg-priv", "default", "facade");
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO events(tenant_id,holder_id,key,state,text,text_sha256,engram_ref,"
+        "statement_ids_json,seq,interlocutor,incarnation,audience_json) "
+        "VALUES('default','alice','k-leg','committed','txt','sha','eng-leg-priv','[]',1,'cog-self','inc','')",
+        nullptr, nullptr, nullptr));
+
+    insert_statement_row(conn, "s-leg-priv", "default", "alice", "eng-leg-priv",
+                         R"(["alice","cog-self"])");
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-leg-priv\"}]' WHERE id='s-leg-priv'",
+        nullptr, nullptr, nullptr));
+
+    // Pre-0041 statement.written payload omits audience_authoritative.
+    append_bus_event(conn, "statement.written", "s-leg-priv", "default",
+                     R"({"stmt_id":"s-leg-priv","tenant_id":"default","holder_id":"alice","engram_ref_id":"eng-leg-priv"})",
+                     "ikey-leg-self");
+    const auto stats = tick_one_batch(*adapter);
+    EXPECT_EQ(stats.events_processed, 1);
+    EXPECT_EQ(stats.second_order_written, 0);
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_presence_log WHERE cognizer_id='cog-self' AND engram_id='eng-leg-priv'"),
+        0);
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_frontier_facts WHERE cognizer_id='cog-self' AND source_engram_id='eng-leg-priv'"),
+        0);
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM statements WHERE provenance='tom_inferred' AND holder_id='cog-self'"),
+        0);
+}
+
+TEST(BeliefTracker, EvidenceAppendedNeverReinstatesRejectedInferredAudienceOrBackdatedGrant) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+
+    insert_engram(conn, "eng-inferred-aud", "default", "facade");
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO events(tenant_id,holder_id,key,state,text,text_sha256,engram_ref,"
+        "statement_ids_json,seq,interlocutor,incarnation,audience_json) "
+        "VALUES('default','alice','k-inf','committed','txt','sha','eng-inferred-aud','[]',1,'bob','inc','[\"alice\"]')",
+        nullptr, nullptr, nullptr));
+
+    // Legacy non-authoritative statement (audience_authoritative=0) includes bob in perceived_by_json.
+    insert_statement_row(conn, "s-inf-1", "default", "alice", "eng-inferred-aud",
+                         R"(["alice","bob"])");
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-inferred-aud\"}]', "
+        "audience_authoritative=0 WHERE id='s-inf-1'",
+        nullptr, nullptr, nullptr));
+
+    // Later witness for ordinary holder 'dan' via authoritative source_documents at T2=2026-06-15.
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) "
+        "VALUES('default','dan','eng-inferred-aud','2026-06-15T00:00:00Z')",
+        nullptr, nullptr, nullptr));
+
+    append_bus_event(conn, "evidence.appended", "eng-inferred-aud", "default",
+                     R"({"engram_id":"eng-inferred-aud","content_hash":"deadbeef","retention_mode":"keep","source_kind":"user_provided","tenant_id":"default"})",
+                     "ikey-inf-ea");
+    const auto stats = tick_one_batch(*adapter);
+    EXPECT_EQ(stats.events_processed, 1);
+
+    // P1 #3: Rejected interlocutor 'bob' must NOT receive presence or accessible_source!
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_presence_log WHERE cognizer_id='bob' AND engram_id='eng-inferred-aud'"),
+        0);
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_frontier_facts WHERE cognizer_id='bob' AND source_engram_id='eng-inferred-aud'"),
+        0);
+
+    // P1 #1: 'dan' witness is at T2=2026-06-15 (later than engram.created_at 05-26), so grant MUST be >= T2.
+    sqlite3_stmt* raw = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(
+        conn.raw(),
+        "SELECT asserted_at FROM cognizer_frontier_facts "
+        "WHERE tenant_id='default' AND cognizer_id='dan' AND source_engram_id='eng-inferred-aud' "
+        "  AND fact_kind='accessible_source'",
+        -1, &raw, nullptr));
+    StmtHandle h(raw);
+    ASSERT_EQ(SQLITE_ROW, sqlite3_step(h.get()));
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(sqlite3_column_text(h.get(), 0))),
+              "2026-06-15T00:00:00Z");
+}
+
+TEST(BeliefTracker, StatementWrittenRejectsUndatedIndependentWitnessForAuthoritativePresence) {
+    auto adapter = open_fresh();
+    auto& conn = adapter->connection();
+
+    insert_engram(conn, "eng-undated-sub", "default", "source_turns");
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "UPDATE engrams SET created_at='' WHERE id='eng-undated-sub';"
+        "INSERT INTO source_documents(tenant_id,holder_id,engram_ref,registered_at) VALUES"
+        "('default','alice','eng-undated-sub',''),"
+        "('default','bob','eng-undated-sub','');",
+        nullptr, nullptr, nullptr));
+
+    insert_statement_row(conn, "s-ud-sub", "default", "alice", "eng-undated-sub",
+                         R"(["alice","bob"])");
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(
+        conn.raw(),
+        "UPDATE statements SET evidence_json='[{\"engram_ref\":\"eng-undated-sub\"}]', "
+        "audience_authoritative=0, observed_at='2026-06-05T00:00:00Z' WHERE id='s-ud-sub'",
+        nullptr, nullptr, nullptr));
+
+    append_bus_event(conn, "statement.written", "s-ud-sub", "default",
+                     R"({"stmt_id":"s-ud-sub","tenant_id":"default","holder_id":"alice","engram_ref_id":"eng-undated-sub","observed_at":"2026-06-05T00:00:00Z","audience_authoritative":false})",
+                     "ikey-ud-sub");
+    const auto stats = tick_one_batch(*adapter);
+    EXPECT_EQ(stats.events_processed, 1);
+
+    // P1 #3: Undated witness must NOT be stamped with statement.observed_at as authoritative.
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_presence_log "
+        "WHERE cognizer_id='bob' AND engram_id='eng-undated-sub' AND witness_provenance='authoritative'"),
+        0);
+    EXPECT_EQ(count_rows(conn,
+        "SELECT COUNT(*) FROM cognizer_frontier_facts "
+        "WHERE cognizer_id='bob' AND source_engram_id='eng-undated-sub'"),
+        0);
+    cognizer::KnowledgeFrontier frontier(*adapter);
+    EXPECT_FALSE(frontier.visible_engrams_at("default", "bob", "2026-06-05T00:00:00Z")
+                     .contains("eng-undated-sub"));
 }
 
 }  // namespace

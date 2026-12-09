@@ -61,7 +61,8 @@ std::optional<PerceptionStateRow> PerceptionStateStore::last_known(
     const std::string theme_n = schema::normalize_theme(theme);
     const std::string sql = std::string("SELECT ") + kCols +
         " FROM perception_state WHERE tenant_id=? AND cognizer_id=? AND theme_id=? "
-        "AND state_dim=? AND observed_at<=? ORDER BY position DESC LIMIT 1";
+        "AND state_dim=? AND starling_ts_key(observed_at) <= starling_ts_key(?) "
+        "ORDER BY starling_ts_key(observed_at) DESC, position DESC LIMIT 1";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
         throw make_sqlite_error(db, "PerceptionStateStore::last_known prepare");
@@ -81,7 +82,8 @@ std::vector<PerceptionStateRow> PerceptionStateStore::perceived_for_theme(
     const std::string theme_n = schema::normalize_theme(theme);
     const std::string sql = std::string("SELECT ") + kCols +
         " FROM perception_state WHERE tenant_id=? AND cognizer_id=? AND theme_id=? "
-        "AND observed_at<=? ORDER BY position";
+        "AND starling_ts_key(observed_at) <= starling_ts_key(?) "
+        "ORDER BY starling_ts_key(observed_at), position";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK)
         throw make_sqlite_error(db, "PerceptionStateStore::perceived_for_theme prepare");
@@ -103,8 +105,8 @@ std::string PerceptionStateStore::latest_actual(
     const std::string theme_n = schema::normalize_theme(theme);
     const char* sql =
         "SELECT state_value FROM perception_state "
-        "WHERE tenant_id=? AND theme_id=? AND state_dim=? AND observed_at<=? "
-        "ORDER BY position DESC LIMIT 1";
+        "WHERE tenant_id=? AND theme_id=? AND state_dim=? AND starling_ts_key(observed_at) <= starling_ts_key(?) "
+        "ORDER BY starling_ts_key(observed_at) DESC, position DESC LIMIT 1";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)
         throw make_sqlite_error(db, "PerceptionStateStore::latest_actual prepare");
@@ -124,7 +126,7 @@ std::string PerceptionStateStore::dim_for_theme(
     // content sorts first so a theme with ANY content-dim row resolves to "content".
     const char* sql =
         "SELECT state_dim FROM perception_state "
-        "WHERE tenant_id=? AND theme_id=? AND observed_at<=? "
+        "WHERE tenant_id=? AND theme_id=? AND starling_ts_key(observed_at) <= starling_ts_key(?) "
         "ORDER BY (state_dim='content') DESC LIMIT 1";
     sqlite3_stmt* raw = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)

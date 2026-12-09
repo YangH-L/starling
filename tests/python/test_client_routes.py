@@ -228,8 +228,8 @@ def _strings(value):
 def test_info_has_no_key_or_address(svc):
     client, _clock = svc
     info = _ok(client.post(f"{API}/info", json={}))
-    assert set(info) == {"version", "commit", "protocol", "extraction_config", "default_settings",
-                         "key_set"}                                  # key_set：裁定 R101
+    assert set(info) == {"version", "commit", "protocol", "capabilities", "extraction_config",
+                         "default_settings", "key_set"}                  # key_set：裁定 R101
     assert info["commit"] == _core.build_commit()
     assert info["version"] == _core.__version__ and info["protocol"] == 1
     assert info["extraction_config"]["belief_prompt"]

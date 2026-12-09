@@ -35,6 +35,10 @@ class PendingEvent:
 class EmbedStats:
     embedded: int = 0
     failed: int = 0
+    source_embedded: int = 0
+    source_failed: int = 0
+    exhausted: int = 0
+    source_exhausted: int = 0
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,100 @@ class StatementRow:
     affect_json: str = ""
     semantic_claim_json: str = ""
     source_spans_json: str = ""
+
+
+@dataclass(frozen=True)
+class SharedSourceResult:
+    outcome: str
+    engram_refs: tuple[str, ...] = ()
+    unit_content_ids: tuple[str, ...] = ()
+    documents: int = 0
+    turns: int = 0
+    audience_rows: int = 0
+    seq: int = 0
+    created_at: str = ""
+    resolved_audience: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SourceUnit:
+    content_id: str
+    engram_ref: str
+    clause_id: str
+    speaker: str
+    text: str
+    observed_at: str = ""
+    provenance: str = ""
+
+
+@dataclass(frozen=True)
+class SourceRecallHit:
+    content_id: str
+    engram_ref: str
+    clause_id: str
+    speaker: str
+    text: str
+    score: float
+    session_id: str = ""
+    observed_at: str = ""
+    provenance: str = ""
+    rrf_score: float = 0.0
+    rrf_rank: int = 0
+    kind: str = "source"
+
+
+@dataclass(frozen=True)
+class PlannerRecallResult:
+    results: tuple[dict, ...] = ()
+    source_results: tuple[SourceRecallHit, ...] = ()
+    context_pack: str = ""
+    abstained: bool = False
+    abstention_reason: str = ""
+    receipt: dict = field(default_factory=dict)
+    plan_steps: tuple[dict, ...] = ()
+    scopes_searched: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkingSetBlock:
+    label: str
+    title: str = ""
+    content: str = ""
+    tokens: int = 0
+
+
+@dataclass(frozen=True)
+class WorkingSetResult:
+    render: str = ""
+    blocks: tuple[WorkingSetBlock, ...] = ()
+    truncated: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class NestedBeliefChainLevel:
+    level: int
+    holder_id: str
+    subject_id: str
+    predicate: str
+    object_kind: str
+    object_value: str
+    id: str = ""
+
+
+@dataclass(frozen=True)
+class NestedBeliefResult:
+    content_id: str
+    outer: StatementRow
+    inner: StatementRow
+    chain: tuple[NestedBeliefChainLevel, ...] = ()
+
+
+@dataclass(frozen=True)
+class CommitmentResult:
+    content_id: str
+    stmt: StatementRow
+    state: str = ""
+    deadline: str = ""
 
 
 def from_fields(cls, data: dict):

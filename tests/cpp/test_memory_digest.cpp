@@ -5,11 +5,20 @@
 #include "starling/memory/memory_digest.hpp"
 
 #include "starling/crypto/sha256.hpp"
+#include "starling/embedding/embedding_adapter.hpp"
+#include "starling/embedding/embedding_worker.hpp"
+#include "starling/extractor/fake_llm_adapter.hpp"
+#include "starling/memory/memory_events.hpp"
+#include "starling/memory/memory_ops.hpp"
 #include "starling/persistence/migration_runner.hpp"
 #include "starling/persistence/sqlite_adapter.hpp"
 #include "starling/persistence/stmt.hpp"
+#include "starling/retrieval/source_retriever.hpp"
+#include "starling/vector/source_vector_index.hpp"
+#include "starling/vector/vector_index.hpp"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <map>
 #include <memory>
@@ -287,6 +296,351 @@ TEST(MemoryDigest, DuplicateContentRowsSortDeterministically) {
     insert_statement(b->connection(), {.id = "z-2"});   // 反序插入
     insert_statement(b->connection(), {.id = "z-1"});
     EXPECT_EQ(digest(a->connection(), kTenant), digest(b->connection(), kTenant));
+}
+
+namespace {
+
+constexpr const char* kPerHolderClaims =
+    R"JSON([{"holder":"alice","holder_perspective":"FIRST_PERSON","subject":"Bob","predicate":"responsible_for","object":"auth","modality":"BELIEVES","polarity":"POS","nesting_depth":0}])JSON";
+constexpr const char* kEpoch = "2026-01-01T00:00:00Z";
+
+nlohmann::json make_shared_turn(std::string_view speaker, std::string_view text,
+                                std::string_view session_id, std::int64_t turn_index,
+                                const std::vector<std::string>& audience,
+                                std::string_view observed_at) {
+    return {
+        {"speaker", speaker},
+        {"text", text},
+        {"session_id", session_id},
+        {"turn_index", turn_index},
+        {"audience", audience},
+        {"turn_id", nullptr},
+        {"observed_at", observed_at},
+        {"provenance", "source_time"},
+    };
+}
+
+}  // namespace
+
+// per_holder 模式: events.audience_json='' 且 BeliefTracker 写了 cognizer_presence_log,
+// 左脑表为空时必须产出与旧版 3 键(无 audience_json 列、无左脑表)逐字节一致的摘要。
+TEST(MemoryDigest, PerHolderWithPresenceLogUnchanged) {
+    auto a = make_adapter();
+    auto b = make_adapter();
+    extractor::FakeLLMAdapter llm;
+    llm.set_default_response(extractor::LLMResponse{.raw_xml = kPerHolderClaims, .ok = true});
+
+    RememberParams params;
+    params.tenant_id = std::string(kTenant);
+    params.holder_id = "alice";
+    params.interlocutor = "bob";
+    params.adapter_name = "facade";
+    params.source_prefix = "mem-";
+
+    for (auto* adapter : {a.get(), b.get()}) {
+        const auto res = remember_event(*adapter, llm, params, RememberPrompts{},
+                                        "ev-ph-1", "bob: I handle auth", kEpoch);
+        ASSERT_EQ(res.outcome, "accepted");
+        embedding::StubEmbeddingAdapter emb(8);
+        vector::SqliteBlobVectorIndex idx;
+        embedding::EmbeddingWorker worker(*adapter, emb, idx);
+        ASSERT_EQ(embed_pending(*adapter, worker, "2026-01-01T00:01:00Z").embedded, 1);
+    }
+
+    // BeliefTracker 已在 per_holder 模式下写入 cognizer_presence_log。
+    {
+        persistence::Stmt q(a->connection().raw(),
+                            "SELECT COUNT(*) FROM cognizer_presence_log WHERE tenant_id=?1");
+        q.bind(kTenant);
+        ASSERT_TRUE(q.step_row());
+        EXPECT_GE(sqlite3_column_int64(q.raw(), 0), 1);
+    }
+
+    // 把 b 还原成 0038/0040 历史形态(清掉 presence_log、去掉 0041 audience_json 与左脑表),
+    // 验证 a 的摘要与历史 3 键格式逐字节相等。
+    exec(b->connection(), "DELETE FROM cognizer_presence_log");
+    exec(b->connection(), "DROP TABLE shared_source_events");
+    exec(b->connection(), "DROP TABLE source_unit_vectors");
+    exec(b->connection(), "DROP TABLE source_unit_meta");
+    exec(b->connection(), "ALTER TABLE events DROP COLUMN audience_json");
+
+    const std::string legacy_digest = digest(b->connection(), kTenant);
+    EXPECT_EQ(digest(a->connection(), kTenant), legacy_digest);
+
+    // 往 a 再插一条右脑在场行也不得触发左脑摘要。
+    exec(a->connection(),
+         "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel) "
+         "VALUES('extra:eng','default','carol','right-only-engram','2026-01-01T00:02:00Z','default')");
+    EXPECT_EQ(digest(a->connection(), kTenant), legacy_digest);
+
+    // 对比: 一旦 events.audience_json 非空(例如 hybrid 模式写入), 摘要必须变化。
+    exec(a->connection(), R"(UPDATE events SET audience_json='["alice","bob"]' WHERE key='ev-ph-1')");
+    EXPECT_NE(digest(a->connection(), kTenant), legacy_digest);
+}
+
+// 左脑表非空时纳入 4 个左脑键, 感知全部左脑内容变更并排除墙钟/重试/行身份等簿记列。
+TEST(MemoryDigest, SharedSourceSensitiveAndClockInvariant) {
+    auto a = make_adapter();
+    auto b = make_adapter();
+
+    const auto turns = nlohmann::json::array({
+        make_shared_turn("alice", "the lantern is lit", "scene-1", 0, {"alice", "bob"},
+                         "2026-01-02T00:00:00Z"),
+        make_shared_turn("bob", "meet by the fountain", "scene-1", 1, {"alice", "bob"},
+                         "2026-01-02T00:01:00Z"),
+    });
+
+    const auto out_a = retain_shared_source_event(
+        *a, kTenant, "shared-1", {"alice", "bob"}, turns.dump(), "", kEpoch);
+    const auto out_b = retain_shared_source_event(
+        *b, kTenant, "shared-1", {"alice", "bob"}, turns.dump(), "", kEpoch);
+    ASSERT_EQ(out_a.outcome, "accepted");
+    ASSERT_EQ(out_b.outcome, "accepted");
+    ASSERT_NE(out_a.engram_refs, out_b.engram_refs);
+
+    for (auto* adapter : {a.get(), b.get()}) {
+        embedding::StubEmbeddingAdapter emb(8);
+        vector::SqliteBlobVectorIndex stmt_idx;
+        vector::SqliteSourceVectorIndex source_idx;
+        embedding::EmbeddingWorker worker(*adapter, emb, stmt_idx, {}, &source_idx);
+        ASSERT_EQ(worker.tick_one_batch(adapter->connection(), "2026-01-02T00:05:00Z").source_embedded, 2);
+    }
+
+    const std::string base_a = digest(a->connection(), kTenant);
+    EXPECT_EQ(base_a, digest(b->connection(), kTenant));
+    const std::string empty_three_key =
+        crypto::sha256_hex(R"({"events":[],"statement_vectors":[],"statements":[]})");
+    EXPECT_NE(base_a, empty_three_key);
+
+    // 1. 墙钟/重试/行身份簿记列变更不得影响摘要。
+    exec(b->connection(),
+         "UPDATE source_unit_vectors SET last_attempt_at='2030-05-05T00:00:00Z',"
+         " embedded_at='2031-06-06T00:00:00Z', retry_count=7");
+    exec(b->connection(), "UPDATE shared_source_events SET created_at='2032-07-07T00:00:00Z'");
+    exec(b->connection(), "UPDATE cognizer_presence_log SET id='renamed-' || cognizer_id");
+    EXPECT_EQ(digest(b->connection(), kTenant), base_a);
+
+    // 2. 右脑 cognizer_presence_log(engram_id 不在 source_unit_meta 中)不得污染 source_presence。
+    exec(b->connection(),
+         "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel) "
+         "VALUES('right-p','default','carol','untracked-right-engram','2026-01-02T00:09:00Z','default')");
+    EXPECT_EQ(digest(b->connection(), kTenant), base_a);
+
+    // 3. 左脑 4 张表的真实内容变更都必须改变摘要。
+    // (a) 左脑 cognizer_presence_log
+    const std::string eng_id = out_b.engram_refs.at(0);
+    exec(b->connection(),
+         ("INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel) "
+          "VALUES('left-p','default','carol','" + eng_id + "','2026-01-02T00:02:00Z','default')")
+             .c_str());
+    const std::string after_presence = digest(b->connection(), kTenant);
+    EXPECT_NE(after_presence, base_a);
+
+    // (b) source_unit_vectors 向量内容
+    exec(b->connection(), "UPDATE source_unit_vectors SET index_vector=zeroblob(32) WHERE clause_id='c0'");
+    const std::string after_vec = digest(b->connection(), kTenant);
+    EXPECT_NE(after_vec, after_presence);
+
+    // (c) source_unit_meta 内容
+    exec(b->connection(), "UPDATE source_unit_meta SET speaker='eve' WHERE clause_id='c0'");
+    const std::string after_meta = digest(b->connection(), kTenant);
+    EXPECT_NE(after_meta, after_vec);
+
+    // (d) shared_source_events 内容
+    exec(b->connection(), "UPDATE shared_source_events SET seq=99 WHERE event_key='shared-1'");
+    const std::string after_sse = digest(b->connection(), kTenant);
+    EXPECT_NE(after_sse, after_meta);
+
+    // 4. 其他租户的左脑数据不得进入 kTenant 摘要。
+    (void)retain_shared_source_event(
+        *a, "other", "shared-other", {"carol"},
+        nlohmann::json::array({make_shared_turn("carol", "other tenant", "s-o", 0, {"carol"},
+                                                "2026-01-03T00:00:00Z")})
+            .dump(),
+        "", kEpoch);
+    EXPECT_EQ(digest(a->connection(), kTenant), base_a);
+}
+
+TEST(MemoryDigest, NestedContentIdsAreInvariantAcrossBatchSizesAndOrders) {
+    auto a = make_adapter();
+    auto& conn = a->connection();
+    insert_engram(conn, "eng-n1", "ch-n1");
+
+    // Seed inner -> mid -> outer nested chain in statements.
+    insert_statement(conn, StatementSpec{.id = "inner-1", .object_value = "launch ready", .engram_id = "eng-n1"});
+    persistence::Stmt ins_mid(
+        conn.raw(),
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,subject_kind,"
+        "subject_id,predicate,object_kind,object_value,canonical_object_hash,modality,"
+        "polarity,confidence,observed_at,salience,affect_json,activation,last_accessed,"
+        "provenance,evidence_json,consolidation_state,review_status,nesting_depth,"
+        "created_at,updated_at) VALUES(?1,?2,'bob','first_person','cognizer','alice',"
+        "'believes','statement',?3,'h-mid','believes','pos',0.8,'2026-01-01T00:00:00Z',"
+        "0.5,'{}',0.0,'2026-10-28T00:00:00Z','tom_inferred','[]','consolidated','approved',"
+        "1,'2026-10-28T00:00:00Z','2026-10-28T00:00:00Z')");
+    ins_mid.bind("mid-1", kTenant, "inner-1");
+    ins_mid.step_done();
+
+    persistence::Stmt ins_outer(
+        conn.raw(),
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,subject_kind,"
+        "subject_id,predicate,object_kind,object_value,canonical_object_hash,modality,"
+        "polarity,confidence,observed_at,salience,affect_json,activation,last_accessed,"
+        "provenance,evidence_json,consolidation_state,review_status,nesting_depth,"
+        "created_at,updated_at) VALUES(?1,?2,'carol','first_person','cognizer','bob',"
+        "'believes','statement',?3,'h-out','believes','pos',0.8,'2026-01-01T00:00:00Z',"
+        "0.5,'{}',0.0,'2026-10-28T00:00:00Z','tom_inferred','[]','consolidated','approved',"
+        "2,'2026-10-28T00:00:00Z','2026-10-28T00:00:00Z')");
+    ins_outer.bind("outer-1", kTenant, "mid-1");
+    ins_outer.step_done();
+
+    const std::string cid_outer_only = content_ids(conn, kTenant, {"outer-1"}).at("outer-1");
+    const std::string cid_outer_first = content_ids(conn, kTenant, {"outer-1", "mid-1", "inner-1"}).at("outer-1");
+    const std::string cid_inner_first = content_ids(conn, kTenant, {"inner-1", "mid-1", "outer-1"}).at("outer-1");
+    EXPECT_NE(cid_outer_only, "missing");
+    EXPECT_EQ(cid_outer_first, cid_outer_only);
+    EXPECT_EQ(cid_inner_first, cid_outer_only);
+
+    // Clone into b with completely different statement UUIDs and check full digest equals.
+    auto b = make_adapter();
+    auto& bconn = b->connection();
+    insert_engram(bconn, "eng-n2", "ch-n1");
+    insert_statement(bconn, StatementSpec{.id = "u-inner", .object_value = "launch ready", .engram_id = "eng-n2"});
+    persistence::Stmt b_mid(
+        bconn.raw(),
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,subject_kind,"
+        "subject_id,predicate,object_kind,object_value,canonical_object_hash,modality,"
+        "polarity,confidence,observed_at,salience,affect_json,activation,last_accessed,"
+        "provenance,evidence_json,consolidation_state,review_status,nesting_depth,"
+        "created_at,updated_at) VALUES(?1,?2,'bob','first_person','cognizer','alice',"
+        "'believes','statement',?3,'h-mid','believes','pos',0.8,'2026-01-01T00:00:00Z',"
+        "0.5,'{}',0.0,'2026-10-28T00:00:00Z','tom_inferred','[]','consolidated','approved',"
+        "1,'2026-10-28T00:00:00Z','2026-10-28T00:00:00Z')");
+    b_mid.bind("u-mid", kTenant, "u-inner");
+    b_mid.step_done();
+    persistence::Stmt b_outer(
+        bconn.raw(),
+        "INSERT INTO statements(id,tenant_id,holder_id,holder_perspective,subject_kind,"
+        "subject_id,predicate,object_kind,object_value,canonical_object_hash,modality,"
+        "polarity,confidence,observed_at,salience,affect_json,activation,last_accessed,"
+        "provenance,evidence_json,consolidation_state,review_status,nesting_depth,"
+        "created_at,updated_at) VALUES(?1,?2,'carol','first_person','cognizer','bob',"
+        "'believes','statement',?3,'h-out','believes','pos',0.8,'2026-01-01T00:00:00Z',"
+        "0.5,'{}',0.0,'2026-10-28T00:00:00Z','tom_inferred','[]','consolidated','approved',"
+        "2,'2026-10-28T00:00:00Z','2026-10-28T00:00:00Z')");
+    b_outer.bind("u-outer", kTenant, "u-mid");
+    b_outer.step_done();
+
+    EXPECT_EQ(content_ids(bconn, kTenant, {"u-outer"}).at("u-outer"), cid_outer_only);
+    EXPECT_EQ(digest(a->connection(), kTenant), digest(b->connection(), kTenant));
+}
+
+TEST(MemoryDigest, UpgradedV40AndV41PreserveDigestAndHolderCutoffsAffectDigest) {
+    // 1. P2 #18: Schema 41->42 (and 40->42) migrations preserve identical logical digests
+    //    vs native 42 equivalent writes (normalizing witness_provenance, receipt_version,
+    //    request_sha256, resolved_audience_json, audience_authoritative, and content_id).
+    auto native_db = make_adapter();
+    auto up41_db = make_adapter();
+    for (auto* ad : {native_db.get(), up41_db.get()}) {
+        auto& conn = ad->connection();
+        insert_engram(conn, "eng-mig", "ch-mig");
+        insert_statement(conn, StatementSpec{.id = "s-mig", .object_value = "parity", .engram_id = "eng-mig"});
+        ASSERT_EQ(sqlite3_exec(
+            conn.raw(),
+            "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+            "audience_json,turn_index,observed_at,provenance,content_id) "
+            "VALUES('default','eng-mig','c0','alice','s-mig','[\"alice\"]',0,'2026-01-01T00:00:00Z','source_time','cid-v42');"
+            "INSERT INTO shared_source_events(tenant_id,event_key,payload_sha256,engram_refs_json,"
+            "unit_content_ids_json,documents,turns,audience_rows,seq,created_at,"
+            "resolved_audience_json,receipt_version,request_sha256) "
+            "VALUES('default','ev-mig','sha-1','[\"eng-mig\"]','[]',1,1,1,1,'2026-01-01T00:00:00Z','[]',1,'');"
+            "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) "
+            "VALUES('p-mig','default','alice','eng-mig','2026-01-01T00:00:00Z','default','legacy');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+    }
+
+    // Downgrade up41_db -> v41 and re-migrate to latest.
+    up41_db->connection().exec(
+        "DROP TABLE IF EXISTS holder_read_cutoffs;"
+        "DROP TABLE IF EXISTS commitment_transitions;"
+        "DROP TABLE IF EXISTS source_unit_backfill_unresolved;"
+        "DROP TABLE IF EXISTS zvec_vectors;"
+        "ALTER TABLE shared_source_events DROP COLUMN resolved_audience_json;"
+        "ALTER TABLE shared_source_events DROP COLUMN receipt_version;"
+        "ALTER TABLE shared_source_events DROP COLUMN request_sha256;"
+        "ALTER TABLE statements DROP COLUMN audience_authoritative;"
+        "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;"
+        "ALTER TABLE commitment_triggers DROP COLUMN fired_at;"
+        "DELETE FROM schema_migrations WHERE version >= 42;");
+    persistence::MigrationRunner(up41_db->connection().raw()).migrate_to_latest();
+
+    const std::string base41 = digest(native_db->connection(), kTenant);
+    EXPECT_EQ(base41, digest(up41_db->connection(), kTenant));
+
+    // P1 #2: source_unit_meta.content_id IS hashed in v41+ digests, so changing content_id changes digest!
+    {
+        up41_db->connection().exec(
+            "UPDATE source_unit_meta SET content_id='cid-mutated' WHERE engram_ref='eng-mig'");
+        EXPECT_NE(base41, digest(up41_db->connection(), kTenant));
+    }
+
+    // Genuine v40 -> latest upgrade (before shared_source_events / content_id / witness_provenance existed).
+    auto native40_equiv = make_adapter();
+    auto up40_db = make_adapter();
+    const std::string v40_payload =
+        "@starling/source-turn-v3 {\"speaker\":\"alice\",\"text\":\"parity40\","
+        "\"audience\":[\"alice\"],\"session_id\":\"s-v40\",\"turn_index\":0,"
+        "\"provenance\":\"source_time\",\"turn_id\":null,\"observed_at\":\"2026-01-01T00:00:00Z\"}";
+    const std::string expected_v40_cid = retrieval::legacy_raw_source_unit_content_id(
+        "s-v40", 0, "alice", "parity40", {"alice"}, "2026-01-01T00:00:00Z", "source_time");
+    for (auto* ad : {native40_equiv.get(), up40_db.get()}) {
+        auto& conn = ad->connection();
+        insert_engram(conn, "eng-v40", "ch-v40");
+        {
+            persistence::Stmt pl(conn.raw(),
+                "UPDATE engrams SET payload_inline=?1 WHERE id='eng-v40' AND tenant_id='default'");
+            sqlite3_bind_blob(pl.raw(), 1, v40_payload.data(),
+                              static_cast<int>(v40_payload.size()), SQLITE_TRANSIENT);
+            pl.step_done();
+        }
+        insert_statement(conn, StatementSpec{.id = "s-v40", .object_value = "parity40", .engram_id = "eng-v40"});
+        persistence::Stmt sum_ins(conn.raw(),
+            "INSERT INTO source_unit_meta(tenant_id,engram_ref,clause_id,speaker,session_id,"
+            "audience_json,turn_index,observed_at,provenance,content_id) "
+            "VALUES('default','eng-v40','c0','alice','s-v40','[\"alice\"]',0,'2026-01-01T00:00:00Z','source_time',?1)");
+        sum_ins.bind(expected_v40_cid);
+        sum_ins.step_done();
+        ASSERT_EQ(sqlite3_exec(
+            conn.raw(),
+            "INSERT INTO cognizer_presence_log(id,tenant_id,cognizer_id,engram_id,observed_at,channel,witness_provenance) "
+            "VALUES('p-v40','default','alice','eng-v40','2026-01-01T00:00:00Z','default','legacy');",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+    }
+    up40_db->connection().exec(
+        "DROP TABLE IF EXISTS shared_source_events;"
+        "DROP TABLE IF EXISTS holder_read_cutoffs;"
+        "DROP TABLE IF EXISTS commitment_transitions;"
+        "DROP TABLE IF EXISTS source_unit_backfill_unresolved;"
+        "DROP TABLE IF EXISTS zvec_vectors;"
+        "ALTER TABLE statements DROP COLUMN audience_authoritative;"
+        "ALTER TABLE cognizer_presence_log DROP COLUMN witness_provenance;"
+        "ALTER TABLE commitment_triggers DROP COLUMN fired_at;"
+        "DROP INDEX IF EXISTS idx_source_unit_meta_content_id;"
+        "ALTER TABLE source_unit_meta DROP COLUMN content_id;"
+        "ALTER TABLE events DROP COLUMN audience_json;"
+        "DELETE FROM migration_data_state WHERE name='backfill_source_content_ids_v1';"
+        "DELETE FROM schema_migrations WHERE version >= 41;");
+    const std::string frozen_v40_digest = digest(up40_db->connection(), kTenant);
+    persistence::MigrationRunner(up40_db->connection().raw()).migrate_to_latest();
+    const std::string upgraded_v40_digest = digest(up40_db->connection(), kTenant);
+    EXPECT_EQ(frozen_v40_digest, upgraded_v40_digest);
+    EXPECT_EQ(digest(native40_equiv->connection(), kTenant), upgraded_v40_digest);
+
+    // P2 #17: holder_read_cutoffs changes ARE reflected in library_digest!
+    native_db->connection().exec(
+        "INSERT INTO holder_read_cutoffs(tenant_id,holder_id,cutoff_ts) "
+        "VALUES('default','alice','2026-06-01T00:00:00Z')");
+    EXPECT_NE(digest(native_db->connection(), kTenant), base41);
 }
 
 }  // namespace starling::memoryops
