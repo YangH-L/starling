@@ -48,6 +48,7 @@ from starling import runtime as _runtime
 from starling._memory_core import LLMNotConfigured, MemoryCore
 from starling.dashboard.config import provider_endpoint
 from starling.dashboard.ingest_filter import chunk_dialogue, clean_turns, clean_turns_ts
+from starling.dashboard.queries import open_ro
 
 
 @dataclass(frozen=True)
@@ -873,8 +874,9 @@ class DashboardEngine:
         # fd 峰值 255 坐实此因。同仓库 queries.open_ro 与本文件 _reembed 都是 close 的,
         # 唯独此处漏了。
         try:
-            # 只读 dashboard.db 算 backlog(未 embed 的 statement 数)+ embedded 数
-            with closing(sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True)) as ro:
+            # 经 queries.open_ro(C++ _core.ReadOnlyConnection) 只读世界库算 backlog + embedded，
+            # 绝不用 Python 内置 sqlite3 直连 C++ 持有的 WAL 库（避免双 libsqlite3 触发 WAL -shm SIGBUS）。
+            with open_ro(self._db_path) as ro:
                 backlog = ro.execute(
                     "SELECT COUNT(*) FROM statements s LEFT JOIN statement_vectors v "
                     "ON v.stmt_id=s.id AND v.tenant_id=s.tenant_id "
@@ -926,21 +928,13 @@ class DashboardEngine:
         if self.read_only:
             # 只读世界（spec §6.3）：库只读打开，向量一行不删；换上的嵌入只用于查询。
             return "re-embed skipped: the world is opened read-only; vectors NOT cleared"
-        if not self._rt.adapter.write_admitted():
-            # 前台写门 follow-up(P3.c write-gate):这个 config-save 重嵌是绕过 C++ 核心的
-            # 裸 sqlite 写(DELETE statement_vectors + tick_one_batch),核心门管不到 → host-side
-            # gate,复用 PR #45 的 adapter 钩子。DRAINING/UNREADY 时跳过(不 DELETE),返回
-            # warning(贴合本方法 str|None 契约,config-save 展示)。
-            return ("re-embed skipped: runtime is draining; vectors NOT cleared "
-                    "(writes are rejected during shutdown)")
-        conn = sqlite3.connect(self._db_path)
-        try:
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("DELETE FROM statement_vectors WHERE tenant_id = ?",
-                         (self._core.tenant,))
-            conn.commit()
-        finally:
-            conn.close()
+        with self._lock:
+            if not self._rt.adapter.write_admitted():
+                # 前台写门(P3.c write-gate):DRAINING/UNREADY 时跳过(不 DELETE),返回 warning。
+                return ("re-embed skipped: runtime is draining; vectors NOT cleared "
+                        "(writes are rejected during shutdown)")
+            # 经 C++ SqliteAdapter 单写者连接清向量（不再用 Python sqlite3 另开连接，避免双 libsqlite3 竞态）。
+            self._rt.adapter.clear_statement_vectors(self._core.tenant)
         try:
             self._core.worker.tick_one_batch(_now_iso())
         except Exception as exc:

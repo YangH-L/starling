@@ -2,6 +2,7 @@
 #include "starling/adapter.hpp"
 #include "starling/persistence/connection.hpp"
 #include "starling/profile_capability.hpp"
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -55,6 +56,11 @@ public:
 
     // Throws std::logic_error("adapter closed") after close().
     Connection& connection();
+
+    // Clears all stored statement vectors for `tenant_id` in one transaction on
+    // this adapter's connection, honoring read-only and write-gate guards.
+    // Returns the number of deleted rows.
+    [[nodiscard]] std::int64_t clear_statement_vectors(std::string_view tenant_id);
 
     // Merges the WAL into the main file (PRAGMA wal_checkpoint(TRUNCATE)) and
     // releases the sqlite handle. Idempotent. If the checkpoint throws, the
